@@ -1,4 +1,4 @@
-![alt text](https://github.com/pavelsdk/Phosphour/blob/main/Resources/Branding/PNG/phosphor-engine-white.png "Game engine logo")
+![alt text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/PNG/phosphor-engine-white.png "Game engine logo")
 
 # Development Tools
 [Visual Studio Code (VS Code)](https://code.visualstudio.com/) is the primary development environment used for working on and maintaining the engine.
