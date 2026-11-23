@@ -261,6 +261,7 @@ U64 MemoryLinear_Mark(MemoryLinear* L)
 void MemoryLinear_RewindTo(MemoryLinear* L, U64 Mark)
 {
 	U64 OldTop;
+	U64 PoisonEnd;
 
 	if (L == NULL || Mark > L->Size)
 	{
@@ -272,8 +273,18 @@ void MemoryLinear_RewindTo(MemoryLinear* L, U64 Mark)
 		return; // rewinding forward is a no-op
 	}
 
-	// poison the discarded range before it becomes allocatable again
-	MemoryPoison_Fill(L->Base + Mark, (ISize)(OldTop - Mark), MemoryPoisonFreed);
+	/* poison the discarded range before it becomes allocatable again - but
+	 * only the committed prefix: a failed commit can leave the top beyond
+	 * the committed frontier, and writing there would fault */
+	PoisonEnd = MEMORY_ACQ_LOAD64(&L->Committed);
+	if (PoisonEnd > OldTop)
+	{
+		PoisonEnd = OldTop;
+	}
+	if (Mark < PoisonEnd)
+	{
+		MemoryPoison_Fill(L->Base + Mark, (ISize)(PoisonEnd - Mark), MemoryPoisonFreed);
+	}
 
 	MEMORY_REL_STORE64(&L->Top, Mark);
 	if (GlobalFeatures.Stats)

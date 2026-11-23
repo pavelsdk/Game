@@ -86,6 +86,7 @@ static MemorySlab* GpClassEnsure(MemoryGp* G, U32 Idx)
 	GpClass* C = &G->Classes[Idx];
 	MemorySlab* Cache = (MemorySlab*)MEMORY_ACQ_LOAD64((U64*)&C->Cache);
 	MemorySlab* Mine;
+	MemorySlab* Lost;
 
 	if (Cache != NULL)
 	{
@@ -117,6 +118,7 @@ static MemorySlab* GpClassEnsure(MemoryGp* G, U32 Idx)
 		return NULL;
 	}
 
+	Lost = NULL;
 	AcquireSRWLockExclusive(&G->Lock);
 	if (C->Cache == NULL)
 	{
@@ -124,9 +126,17 @@ static MemorySlab* GpClassEnsure(MemoryGp* G, U32 Idx)
 	}
 	else
 	{
-		Mine = NULL; // lost the race
+		Lost = Mine; // lost the race
+		Mine = NULL;
 	}
 	ReleaseSRWLockExclusive(&G->Lock);
+
+	if (Lost != NULL)
+	{
+		/* never published and never used: give its slot and chunk back
+		 * outside g->lock (the destroy path reports and locks the module) */
+		MemorySlab_Destroy(Lost);
+	}
 
 	if (Mine != NULL)
 	{
@@ -139,6 +149,7 @@ static MemoryBuddy* GpLargeEnsure(MemoryGp* G)
 {
 	MemoryBuddy* B = (MemoryBuddy*)MEMORY_ACQ_LOAD64((U64*)&G->Large);
 	MemoryBuddy* Mine;
+	MemoryBuddy* Lost;
 
 	if (G->LargeDisabled)
 	{
@@ -162,6 +173,7 @@ static MemoryBuddy* GpLargeEnsure(MemoryGp* G)
 		return NULL;
 	}
 
+	Lost = NULL;
 	AcquireSRWLockExclusive(&G->Lock);
 	if (G->Large == NULL)
 	{
@@ -169,9 +181,17 @@ static MemoryBuddy* GpLargeEnsure(MemoryGp* G)
 	}
 	else
 	{
-		Mine = NULL; // lost the race
+		Lost = Mine; // lost the race
+		Mine = NULL;
 	}
 	ReleaseSRWLockExclusive(&G->Lock);
+
+	if (Lost != NULL)
+	{
+		/* never published and never used: release its reservation outside
+		 * g->lock (the destroy path reports) */
+		MemoryBuddy_Destroy(Lost);
+	}
 
 	if (Mine != NULL)
 	{
