@@ -5,3 +5,6 @@
 /.vs
 /.vs/Game.slnx
 *.vsidx
+/.vs
+/.vs/Game.slnx
+*.db
