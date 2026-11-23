@@ -4,7 +4,7 @@
 ![Vulkan API](https://img.shields.io/badge/Vulkan-%23AC162C.svg?style=for-the-badge&logo=vulkan&logoColor=white&logoSize=auto)
 ![C](https://img.shields.io/badge/c-%2300599C.svg?style=for-the-badge&logo=c&logoColor=white)
 
-# Phosphour game engine
+# Phosphor game engine
 Proprietery codebase - DO NOT SHARE
 
 # Coding Rules
