@@ -1,5 +1,9 @@
 ![alt text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/PNG/phosphor-engine-white.png "Game engine logo")
 
+![Windows](https://img.shields.io/badge/Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
+![Vulkan API](https://img.shields.io/badge/Vulkan-%23AC162C.svg?style=for-the-badge&logo=vulkan&logoColor=white&logoSize=auto)
+![C](https://img.shields.io/badge/c-%2300599C.svg?style=for-the-badge&logo=c&logoColor=white)
+
 # Development Tools
 [Visual Studio Code (VS Code)](https://code.visualstudio.com/) is the primary development environment used for working on and maintaining the engine.
 The following VS Code extensions are recommended to maintain a consistent development environment and improve the overall coding experience;
