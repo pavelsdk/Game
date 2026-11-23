@@ -4,11 +4,8 @@
 ![Vulkan API](https://img.shields.io/badge/Vulkan-%23AC162C.svg?style=for-the-badge&logo=vulkan&logoColor=white&logoSize=auto)
 ![C](https://img.shields.io/badge/c-%2300599C.svg?style=for-the-badge&logo=c&logoColor=white)
 
-# Development Tools
-[Visual Studio Code (VS Code)](https://code.visualstudio.com/) is the primary development environment used for working on and maintaining the engine.
-The following VS Code extensions are recommended to maintain a consistent development environment and improve the overall coding experience;
-- [GitHub Theme - Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=GitHub.github-vscode-theme)
-- [VSCode Great Icons - Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=emmanuelbeziat.vscode-great-icons)
+# Phosphour game engine
+Proprietery codebase - DO NOT SHARE
 
 # Coding Rules
 When interacting with, modifying, or extending the engine codebase, strictly follow these conventions:
