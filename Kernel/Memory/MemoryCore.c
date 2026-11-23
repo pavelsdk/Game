@@ -185,11 +185,87 @@ U32 Memory_CaptureStack(void** Frames, U32 Max)
 	return CaptureStackBackTrace(1, Max, Frames, NULL);
 }
 
-/* Poisoning (8 bytes at a time; all sizes are multiples of 4).
+/* Poisoning (8 or 16 bytes at a time; all sizes are multiples of 4).
  * All poison ranges are 4-byte aligned and sized (blocks are 16B aligned;
  * sizes are rounded up to 4) but NOT necessarily 8-byte aligned, so every
- * helper runs a 4-byte head until the pointer is 8-aligned, an 8-byte
- * middle, and a 4-byte tail. */
+ * helper runs a 4-byte head until the pointer is 8-aligned, an 8- or
+ * 16-byte middle, and a 4-byte tail. */
+
+/* 128-bit poison helpers. SSE2 is architecturally guaranteed on x64 and NEON
+ * on ARM64, so the wide paths need no runtime dispatch; every other target
+ * compiles the plain 8-byte pairs. */
+
+#if (defined(_M_X64_) || defined(__x86_64__)) && !defined(MEMORY_NO_SIMD)
+#  define MEMORY_SIMD_SSE2
+#elif (defined(_M_ARM64) || defined(__aarch64__)) && !defined(MEMORY_NO_SIMD)
+#  define MEMORY_SIMD_NEON
+#endif
+
+#if defined(MEMORY_SIMD_SSE2)
+#  if !defined(_MSC_VER)
+#    include <emmintrin.h>
+#  endif
+static __inline void MemorySimdStore16(void* Dst, U64 Pat)
+{
+	_mm_storeu_si128((__m128i*)Dst, _mm_set1_epi64x((I64)Pat));
+}
+
+static __inline Bool MemorySimdEqual16(const void* Src, U64 Pat)
+{
+	__m128i V = _mm_loadu_si128((const __m128i*)Src);
+	__m128i C = _mm_cmpeq_epi32(V, _mm_set1_epi64x((I64)Pat));
+	C = _mm_and_si128(C, _mm_shuffle_epi32(C, _MM_SHUFFLE(2, 3, 0, 1)));
+	return _mm_movemask_epi8(C) == 0xFFFF;
+}
+
+static __inline Bool MemorySimdReuse16(const void* Src, U64 Fresh, U64 Freed)
+{
+	__m128i V = _mm_loadu_si128((const __m128i*)Src);
+	__m128i F = _mm_cmpeq_epi32(V, _mm_set1_epi64x((I64)Fresh));
+	__m128i D = _mm_cmpeq_epi32(V, _mm_set1_epi64x((I64)Freed));
+	__m128i M = _mm_or_si128(F, D);
+	return _mm_movemask_epi8(M) == 0xFFFF;
+}
+#elif defined(MEMORY_SIMD_NEON)
+#  include <arm_neon.h>
+static __inline void MemorySimdStore16(void* Dst, U64 Pat)
+{
+	vst1q_u64((U64*)Dst, vdupq_n_u64(Pat));
+}
+
+static __inline Bool MemorySimdEqual16(const void* Src, U64 Pat)
+{
+	uint64x2_t V = vld1q_u64((const U64*)Src);
+	uint64x2_t E = vceqq_u64(V, vdupq_n_u64(Pat));
+	return (vgetq_lane_u64(E, 0) | vgetq_lane_u64(E, 1)) == ~(U64)0;
+}
+
+static __inline Bool MemorySimdReuse16(const void* Src, U64 Fresh, U64 Freed)
+{
+	uint64x2_t V = vld1q_u64((const U64*)Src);
+	uint64x2_t E = vorrq_u64(vceqq_u64(V, vdupq_n_u64(Fresh)),
+		vceqq_u64(V, vdupq_n_u64(Freed)));
+	return (vgetq_lane_u64(E, 0) | vgetq_lane_u64(E, 1)) == ~(U64)0;
+}
+#else
+static __inline void MemorySimdStore16(void* Dst, U64 Pat)
+{
+	((U64*)Dst)[0] = Pat;
+	((U64*)Dst)[1] = Pat;
+}
+
+static __inline Bool MemorySimdEqual16(const void* Src, U64 Pat)
+{
+	const U64* W = (const U64*)Src;
+	return W[0] == Pat && W[1] == Pat;
+}
+
+static __inline Bool MemorySimdReuse16(const void* Src, U64 Fresh, U64 Freed)
+{
+	const U64* W = (const U64*)Src;
+	return (W[0] == Fresh || W[0] == Freed) && (W[1] == Fresh || W[1] == Freed);
+}
+#endif
 
 void MemoryPoison_Fill(void* P, ISize N, U32 Pattern)
 {
@@ -207,6 +283,11 @@ void MemoryPoison_Fill(void* P, ISize N, U32 Pattern)
 	{
 		*(U32*)(A + I) = Pattern;
 		I += 4;
+	}
+	while (I + 16 <= N)
+	{
+		MemorySimdStore16((void*)(A + I), Pat64);
+		I += 16;
 	}
 	while (I + 8 <= N)
 	{
@@ -239,6 +320,14 @@ Bool MemoryPoison_Check(const void* P, ISize N, U32 Pattern, STR File, int Line,
 			return false;
 		}
 		I += 4;
+	}
+	while (I + 16 <= N)
+	{
+		if (!MemorySimdEqual16((const void*)(A + I), ((U64)Pattern << 32) | Pattern))
+		{
+			break;
+		}
+		I += 16;
 	}
 	while (I + 8 <= N)
 	{
@@ -283,6 +372,14 @@ Bool MemoryPoison_Valid(const void* P, ISize N, U32 Pattern)
 		}
 		I += 4;
 	}
+	while (I + 16 <= N)
+	{
+		if (!MemorySimdEqual16((const void*)(A + I), ((U64)Pattern << 32) | Pattern))
+		{
+			break;
+		}
+		I += 16;
+	}
 	while (I + 8 <= N)
 	{
 		if (*(const U64*)(A + I) != ((U64)Pattern << 32 | Pattern))
@@ -318,6 +415,16 @@ Bool MemoryPoison_ValidReuse(const void* P, ISize N)
 			return false;
 		}
 		I += 4;
+	}
+	while (I + 16 <= N)
+	{
+		if (!MemorySimdReuse16((const void*)(A + I),
+			((U64)MemoryPoisonFresh << 32) | MemoryPoisonFresh,
+			((U64)MemoryPoisonFreed << 32) | MemoryPoisonFreed))
+		{
+			break;
+		}
+		I += 16;
 	}
 	while (I + 8 <= N)
 	{

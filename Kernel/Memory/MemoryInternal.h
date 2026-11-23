@@ -216,7 +216,7 @@ void Memory_Report(STR Fmt, ...);
 void Memory_CopyName(C8 Dst[32], STR Src);
 
 /* Poison pattern fill: n must be a multiple of 4 (all memory blocks are).
- * Fills 8 bytes at a time. */
+ * Fills 8 or 16 bytes at a time. */
 void MemoryPoison_Fill(void* P, ISize N, U32 Pattern);
 
 // Verify n bytes all equal pattern; report + return false on mismatch.
