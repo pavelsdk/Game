@@ -18,6 +18,9 @@
     <ClInclude Include="Kernel.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
+    <ClInclude Include="FileSystem\FileSystem.h">
+      <Filter>Hlavičkové soubory</Filter>
+    </ClInclude>
     <ClInclude Include="Utils\Types.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
@@ -30,6 +33,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Kernel.c">
+      <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="FileSystem\FileSystem.c">
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
     <ClCompile Include="Memory\MemoryBuddy.c">
