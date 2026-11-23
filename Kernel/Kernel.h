@@ -10,9 +10,6 @@
 #define KERNEL_API __declspec(dllimport)
 #endif
 
-//====================================================================
-//					General Kernel Informations
-//====================================================================
 KERNEL_API STR Kernel_GetVersion();
 KERNEL_API STR Kernel_GetBuild();
 KERNEL_API Bool Kernel_IsDeveloperPreview();

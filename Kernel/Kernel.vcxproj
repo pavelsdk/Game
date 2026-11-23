@@ -20,10 +20,18 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Kernel.h" />
+    <ClInclude Include="Memory\Memory.h" />
+    <ClInclude Include="Memory\MemoryInternal.h" />
     <ClInclude Include="Utils\Types.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Kernel.c" />
+    <ClCompile Include="Memory\MemoryBuddy.c" />
+    <ClCompile Include="Memory\MemoryCore.c" />
+    <ClCompile Include="Memory\MemoryGP.c" />
+    <ClCompile Include="Memory\MemoryLinear.c" />
+    <ClCompile Include="Memory\MemoryPool.c" />
+    <ClCompile Include="Memory\MemorySlab.c" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>18.0</VCProjectVersion>
