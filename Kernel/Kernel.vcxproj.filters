@@ -13,6 +13,21 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
+    <Filter Include="ThirdParty">
+      <UniqueIdentifier>{29246E83-85EB-4FBA-A853-B1D2D89CCF74}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\Stb">
+      <UniqueIdentifier>{3A11B4C2-6D8E-4C9A-9F0D-5E1C7B2A8E10}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\Json">
+      <UniqueIdentifier>{4B25C5D3-7E9F-4D0B-8A1E-6F2D8C3B9F21}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\Utf8">
+      <UniqueIdentifier>{5C36D6E4-8FA0-4E1C-9B2F-7A3E9D4CA032}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\Utest">
+      <UniqueIdentifier>{6D47E7F5-9AB1-4F2D-8C3E-8B4FAE5DB143}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Kernel.h">
@@ -33,6 +48,59 @@
     <ClInclude Include="Threading\Threading.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_rect_pack.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_image.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_image_write.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_image_resize2.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_ds.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Stb\stb_sprintf.h">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Json\json.h">
+      <Filter>ThirdParty\Json</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Utf8\utf8.h">
+      <Filter>ThirdParty\Utf8</Filter>
+    </ClInclude>
+    <ClInclude Include="ThirdParty\Utest\utest.h">
+      <Filter>ThirdParty\Utest</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="ThirdParty\README.md">
+      <Filter>ThirdParty</Filter>
+    </None>
+    <None Include="ThirdParty\Stb\LICENSE">
+      <Filter>ThirdParty\Stb</Filter>
+    </None>
+    <None Include="ThirdParty\Stb\LICENSE_STB_IMAGE_RESIZE">
+      <Filter>ThirdParty\Stb</Filter>
+    </None>
+    <None Include="ThirdParty\Stb\LICENSE_STB_SPRINTF">
+      <Filter>ThirdParty\Stb</Filter>
+    </None>
+    <None Include="ThirdParty\Json\LICENSE">
+      <Filter>ThirdParty\Json</Filter>
+    </None>
+    <None Include="ThirdParty\Utf8\LICENSE">
+      <Filter>ThirdParty\Utf8</Filter>
+    </None>
+    <None Include="ThirdParty\Utest\LICENSE">
+      <Filter>ThirdParty\Utest</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Kernel.c">

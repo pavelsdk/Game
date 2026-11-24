@@ -25,6 +25,25 @@
     <ClInclude Include="Memory\MemoryInternal.h" />
     <ClInclude Include="Threading\Threading.h" />
     <ClInclude Include="Utils\Types.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_truetype.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_rect_pack.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_image.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_image_write.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_image_resize2.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_ds.h" />
+    <ClInclude Include="ThirdParty\Stb\stb_sprintf.h" />
+    <ClInclude Include="ThirdParty\Json\json.h" />
+    <ClInclude Include="ThirdParty\Utf8\utf8.h" />
+    <ClInclude Include="ThirdParty\Utest\utest.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="ThirdParty\README.md" />
+    <None Include="ThirdParty\Stb\LICENSE" />
+    <None Include="ThirdParty\Stb\LICENSE_STB_IMAGE_RESIZE" />
+    <None Include="ThirdParty\Stb\LICENSE_STB_SPRINTF" />
+    <None Include="ThirdParty\Json\LICENSE" />
+    <None Include="ThirdParty\Utf8\LICENSE" />
+    <None Include="ThirdParty\Utest\LICENSE" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Kernel.c" />
