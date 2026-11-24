@@ -69,8 +69,18 @@
         - RendererOutput_BeginFrame handles window resizing and minimization: a
                         resize recreates the swapchain and the render targets at the next
                         begin, a minimized window skips frames until it is visible again.
-        - Present mode is FIFO (vsync) or MAILBOX when the output asks for no
-                        vsync and the surface supports it.
+        - Present mode is FIFO (vsync) or MAILBOX / IMMEDIATE without vsync,
+                        whatever the surface supports; RendererOutput_SetVsync switches at runtime.
+        - RendererStats carries GPU pass timings from timestamp queries
+                        (frame total, G-buffer, binning, lighting, composition) next to the
+                        CPU frame time, smoothed and raw; they stay 0 on queues without
+                        timestamp support.
+        - The pipeline cache is persisted to phosphor_pipeline_cache.bin next to
+                        the executable and reused by the next start; a stale or foreign blob
+                        is rejected by the driver and silently rebuilt.
+        - With RendererParams.Debug and VK_EXT_debug_utils available, every
+                        major object (pipelines, render targets, swapchain images, query
+                        pool) carries a debug name for RenderDoc / Nsight captures.
 
         Build
         ================================================================================
@@ -272,11 +282,25 @@ Bool RendererOutput_DrawMesh(RendererOutput* Output, const RendererMesh* Mesh, c
 * recreated at the next BeginFrame. */
 Bool RendererOutput_EndFrame(RendererOutput* Output);
 
-// Snapshot of the last completed frame (or the last skipped one).
+/* Switch vsync on or off. The swapchain is rebuilt with the new present mode
+* (FIFO when on, MAILBOX or IMMEDIATE when off, whatever the surface
+* supports) at the next BeginFrame. Returns false for a NULL output. */
+Bool RendererOutput_SetVsync(RendererOutput* Output, Bool Vsync);
+
+// Snapshot of the last completed frame (or the last skipped one). The GPU
+// timings come from timestamp queries and stay 0 on queues that cannot write
+// them; the smoothed values are exponentially averaged over ~10 frames.
 typedef struct RendererStats
 {
         U64 FrameCount; // frames presented since the output was created
         F32 LastCpuFrameMs; // BeginFrame..EndFrame wall time of the last frame
+        F32 SmoothedCpuFrameMs; // exponentially smoothed CPU frame time
+        F32 LastGpuFrameMs; // GPU busy time of the last completed frame
+        F32 SmoothedGpuFrameMs; // exponentially smoothed GPU frame time
+        F32 GpuGBufferMs; // GPU time of the last G-buffer pass
+        F32 GpuBinningMs; // GPU time of the last light binning dispatch
+        F32 GpuLightingMs; // GPU time of the last lighting dispatch
+        F32 GpuCompositionMs; // GPU time of the last tone mapping pass
         U32 DrawCalls; // draws recorded by the last frame
         U32 LightCount; // lights accepted by the last frame
         U32 ClusterCount; // clusters of the current grid

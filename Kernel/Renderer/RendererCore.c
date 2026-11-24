@@ -192,6 +192,7 @@ static Bool RendererCore_PickPhysicalDevice()
                                 && Vk.GetPhysicalDeviceWin32PresentationSupportKHR(Devices[I], F))
                         {
                                 GlobalRenderer.QueueFamily = F;
+                                GlobalRenderer.TimestampValidBits = Families[F].timestampValidBits; // 0: the family cannot write timestamps
                                 HasQueue = true;
                                 break;
                         }
@@ -217,6 +218,8 @@ static Bool RendererCore_PickPhysicalDevice()
                         continue;
                 }
                 GlobalRenderer.PhysicalDevice = Devices[I];
+                GlobalRenderer.TimestampsSupported = GlobalRenderer.TimestampValidBits != 0;
+                GlobalRenderer.TimestampPeriod = (F32)Properties.limits.timestampPeriod;
                 if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         || !RendererCore_FormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                 {
@@ -241,6 +244,57 @@ static Bool RendererCore_PickPhysicalDevice()
                 return true;
         }
         return false;
+}
+
+// Pipeline cache persistence: the blob next to the executable skips most
+// of the pipeline compilation of a previous run. A corrupt or foreign blob
+// is rejected by the driver, and the cache is then simply created empty.
+
+#define RENDERER_CACHE_FILE "phosphor_pipeline_cache.bin"
+#define RENDERER_CACHE_MAX_BYTES (64 * 1024 * 1024)
+
+static void* RendererCore_LoadCacheBlob(USize* OutSize)
+{
+        FILE* File = fopen(RENDERER_CACHE_FILE, "rb");
+        long Length = 0;
+        void* Data;
+
+        *OutSize = 0;
+        if (File == NULL)
+        {
+                return NULL;
+        }
+        if (fseek(File, 0, SEEK_END) != 0 || (Length = ftell(File)) <= 0 || (USize)Length > RENDERER_CACHE_MAX_BYTES)
+        {
+                fclose(File);
+                return NULL;
+        }
+        rewind(File);
+        Data = malloc((USize)Length);
+        if (Data == NULL || fread(Data, 1, (USize)Length, File) != (USize)Length)
+        {
+                free(Data);
+                fclose(File);
+                return NULL;
+        }
+        fclose(File);
+        *OutSize = (USize)Length;
+        return Data;
+}
+
+static void RendererCore_SaveCacheBlob(const void* Data, USize Size)
+{
+        FILE* File = fopen(RENDERER_CACHE_FILE, "wb");
+
+        if (File == NULL)
+        {
+                return; // a read-only directory just costs a slower next start
+        }
+        if (fwrite(Data, 1, Size, File) != Size)
+        {
+                remove(RENDERER_CACHE_FILE); // never leave a truncated blob behind
+        }
+        fclose(File);
 }
 
 // Module lifetime
@@ -272,6 +326,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         VkPipelineCacheCreateInfo CacheInfo;
         VkResult Result;
         F32 QueuePriority = 1.0f;
+        USize CacheBlobSize = 0;
         U32 Heap;
         U32 Version = 0;
         Bool DebugUtils = false;
@@ -420,6 +475,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 return false;
         }
         GlobalRenderer.Device = Device;
+        GlobalRenderer.DebugUtils = DebugUtils;
 
         if (!RendererDispatch_LoadDevice())
         {
@@ -438,10 +494,25 @@ Bool Renderer_Initialize(const RendererParams* Params)
         GlobalRenderer.Queue = Queue;
 
         // one cache for every pipeline the module ever creates (outputs share
-        // it, so swapchain recreations reuse the compiled pipeline data)
-        memset(&CacheInfo, 0, sizeof(CacheInfo));
-        CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-        if (Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &GlobalRenderer.PipelineCache) != VK_SUCCESS)
+        // it, so swapchain recreations reuse the compiled pipeline data); the
+        // persisted blob of a previous run seeds it while the driver accepts it
+        {
+                void* CacheBlob = RendererCore_LoadCacheBlob(&CacheBlobSize);
+
+                memset(&CacheInfo, 0, sizeof(CacheInfo));
+                CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                CacheInfo.initialDataSize = CacheBlobSize;
+                CacheInfo.pInitialData = CacheBlob;
+                Result = Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &GlobalRenderer.PipelineCache);
+                if (Result != VK_SUCCESS && CacheBlob != NULL)
+                {
+                        memset(&CacheInfo, 0, sizeof(CacheInfo)); // stale or foreign data: start empty
+                        CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                        Result = Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &GlobalRenderer.PipelineCache);
+                }
+                free(CacheBlob);
+        }
+        if (Result != VK_SUCCESS)
         {
                 RendererCore_SetError("vkCreatePipelineCache failed");
                 MemoryGp_Destroy(GlobalRenderer.Gp);
@@ -576,6 +647,26 @@ void Renderer_Shutdown()
                 return;
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
+        // persist the compiled pipelines for the next start (best effort)
+        if (Vk.GetPipelineCacheData != NULL)
+        {
+                VkDeviceSize CacheSize = 0;
+
+                if (Vk.GetPipelineCacheData(GlobalRenderer.Device, GlobalRenderer.PipelineCache, &CacheSize, NULL) == VK_SUCCESS
+                        && CacheSize > 0 && CacheSize <= (VkDeviceSize)RENDERER_CACHE_MAX_BYTES)
+                {
+                        void* CacheBlob = malloc((USize)CacheSize);
+
+                        if (CacheBlob != NULL)
+                        {
+                                if (Vk.GetPipelineCacheData(GlobalRenderer.Device, GlobalRenderer.PipelineCache, &CacheSize, CacheBlob) == VK_SUCCESS)
+                                {
+                                        RendererCore_SaveCacheBlob(CacheBlob, (USize)CacheSize);
+                                }
+                                free(CacheBlob);
+                        }
+                }
+        }
         Vk.DestroyPipelineCache(GlobalRenderer.Device, GlobalRenderer.PipelineCache, NULL);
         Vk.DestroyBuffer(GlobalRenderer.Device, GlobalRenderer.UploadStagingBuffer, NULL);
         Vk.FreeMemory(GlobalRenderer.Device, GlobalRenderer.UploadStagingMemory, NULL);
@@ -641,6 +732,22 @@ VkShaderModule RendererCore_CreateShaderModule(const ShaderBinary* Binary)
                 return VK_NULL_HANDLE;
         }
         return Module;
+}
+
+void RendererCore_NameObject(VkObjectType Type, U64 Handle, const C8* Name)
+{
+        VkDebugUtilsObjectNameInfoEXT Info;
+
+        if (!GlobalRenderer.DebugUtils || Vk.SetDebugUtilsObjectNameEXT == NULL)
+        {
+                return;
+        }
+        memset(&Info, 0, sizeof(Info));
+        Info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+        Info.objectType = Type;
+        Info.objectHandle = Handle;
+        Info.pObjectName = Name;
+        Vk.SetDebugUtilsObjectNameEXT(GlobalRenderer.Device, &Info);
 }
 
 // Column-major math

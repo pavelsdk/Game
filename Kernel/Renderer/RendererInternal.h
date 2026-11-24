@@ -15,12 +15,17 @@
 #include "../Shaders/Shaders.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 
 // Small helpers
 
 #define RENDERER_UNUSED(X) ((void)(X))
 #define RENDERER_ARRAY_COUNT(A) (sizeof(A) / sizeof((A)[0]))
+
+// Timestamps written per frame slot: frame start, after the G-buffer pass,
+// after light binning, after lighting, after composition.
+#define RENDERER_TIMESTAMP_QUERIES 5
 
 /* Every Vulkan command the module uses, resolved at initialization
  * (instance level via vkGetInstanceProcAddr, device level via
@@ -43,6 +48,7 @@ typedef struct RendererDispatch
         PFN_vkCreateDevice CreateDevice;
         PFN_vkCreateDebugUtilsMessengerEXT CreateDebugUtilsMessengerEXT;
         PFN_vkDestroyDebugUtilsMessengerEXT DestroyDebugUtilsMessengerEXT;
+        PFN_vkSetDebugUtilsObjectNameEXT SetDebugUtilsObjectNameEXT;
         PFN_vkCreateWin32SurfaceKHR CreateWin32SurfaceKHR;
         PFN_vkDestroySurfaceKHR DestroySurfaceKHR;
         PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR GetPhysicalDeviceWin32PresentationSupportKHR;
@@ -119,8 +125,14 @@ typedef struct RendererDispatch
         PFN_vkCmdDraw CmdDraw;
         PFN_vkCmdDrawIndexed CmdDrawIndexed;
         PFN_vkCmdDispatch CmdDispatch;
-        PFN_vkCmdFillBuffer CmdFillBuffer;
         PFN_vkCmdCopyBuffer CmdCopyBuffer;
+        PFN_vkCreateQueryPool CreateQueryPool;
+        PFN_vkDestroyQueryPool DestroyQueryPool;
+        PFN_vkResetQueryPool ResetQueryPool;
+        PFN_vkCmdResetQueryPool CmdResetQueryPool;
+        PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2;
+        PFN_vkGetQueryPoolResults GetQueryPoolResults;
+        PFN_vkGetPipelineCacheData GetPipelineCacheData;
 } RendererDispatch;
 
 extern RendererDispatch Vk;
@@ -131,6 +143,10 @@ typedef struct RendererState
 {
         volatile long Initialized;
         Bool Debug;
+        Bool DebugUtils; // the instance enabled VK_EXT_debug_utils
+        Bool TimestampsSupported; // the queue family can write timestamps
+        U32 TimestampValidBits; // valid bits of one timestamp value
+        F32 TimestampPeriod; // nanoseconds per timestamp tick
         MemoryGp* Gp;
         HMODULE Library;
         PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
@@ -290,6 +306,7 @@ struct RendererOutput
         U32 FrameSlotCount; // frames in flight
         U32 FrameIndex;
         RendererFrame Frames[RENDERER_MAX_FRAMES];
+        VkQueryPool TimestampPool; // RENDERER_TIMESTAMP_QUERIES per frame slot
         RendererClusterGrid Cluster;
         RendererDraw* Draws;
         U32 DrawCount;
@@ -319,6 +336,10 @@ U32 RendererCore_FindMemoryType(U32 TypeBits, VkMemoryPropertyFlags Properties);
 /* Create a shader module from an embedded SPIR-V binary of the shaders
  * module; VK_NULL_HANDLE on failure. */
 VkShaderModule RendererCore_CreateShaderModule(const ShaderBinary* Binary);
+
+/* Attach a debug name to a Vulkan object (a no-op without the debug utils
+ * extension, so callers do not need to check). */
+void RendererCore_NameObject(VkObjectType Type, U64 Handle, const C8* Name);
 
 // Column-major math (right-handed view, Vulkan NDC: y down, depth 0..1).
 // Matrices are 16 floats: m[Column * 4 + Row]; translation in m[12..14].

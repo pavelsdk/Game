@@ -490,12 +490,16 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         // G-buffer pipelines, one per compiled variant (see the shaders module)
         for (I = 0; I < Shaders_GetVariantCount(ShaderGBuffer); ++I)
         {
+                C8 Name[48];
+
                 if (!Shaders_GetVariantByIndex(ShaderGBuffer, I, &Variant)
                         || !RendererPipeline_CreateGBufferPipeline(Output, &Variant, &Output->GBufferPipelines[I], &VertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &ColorBlend, &DynamicState))
                 {
                         Success = false;
                         break;
                 }
+                snprintf(Name, sizeof(Name), "G-buffer (flags 0x%x)", (unsigned)Variant.Flags);
+                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->GBufferPipelines[I], Name);
         }
 
         // Binning and lighting compute pipelines (shared layout)
@@ -503,9 +507,17 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         {
                 Success = false;
         }
+        else if (Success)
+        {
+                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->BinningPipeline, "cluster light binning");
+        }
         if (Success && !RendererPipeline_CreateComputePipeline(ShaderLighting, Output->LightingPipelineLayout, &Output->LightingPipeline))
         {
                 Success = false;
+        }
+        else if (Success)
+        {
+                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->LightingPipeline, "clustered deferred lighting");
         }
 
         // Composition pipeline (fullscreen triangle, no vertex input, no depth)
@@ -566,6 +578,10 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
                                 Success = Result == VK_SUCCESS;
                                 Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[0], NULL);
                                 Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[1], NULL);
+                                if (Success)
+                                {
+                                        RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->CompositionPipeline, "tone map composition");
+                                }
                         }
                 }
         }

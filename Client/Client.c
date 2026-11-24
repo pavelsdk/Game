@@ -92,6 +92,8 @@ int main()
         U32 Frame = 0;
         U32 I;
         Bool Running = true;
+        Bool Vsync = true;
+        Bool VKeyDown = false;
 
         printf("kernel version is %s\n", Kernel_GetVersion());
 
@@ -232,12 +234,23 @@ int main()
         {
                 F32 Orbit;
                 C8 Mark[32];
+                Bool VKeyNow;
 
                 Ui_PollEvents();
-                if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit())
+                if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit() || Ui_IsKeyDown(0x1B)) // ESC
                 {
                         Running = false;
                 }
+
+                // V toggles vsync at runtime (edge detected against autorepeat)
+                VKeyNow = Ui_IsKeyDown(0x56);
+                if (VKeyNow && !VKeyDown)
+                {
+                        Vsync = !Vsync;
+                        RendererOutput_SetVsync(Output, Vsync);
+                        printf("vsync %s\n", Vsync ? "on (FIFO)" : "off (mailbox / immediate)");
+                }
+                VKeyDown = VKeyNow;
 
                 Orbit = (F32)Frame * 0.004f;
                 Camera.Position[0] = sinf(Orbit) * 14.0f;
@@ -292,8 +305,10 @@ int main()
 
                 if ((Frame % 120) == 0 && RendererOutput_GetStats(Output, &Stats))
                 {
-                        printf("frame %llu: %.2f ms, %u draws, %u lights, %u clusters %ux%u\n",
-                                (unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.DrawCalls,
+                        printf("frame %llu: cpu %.2f ms (avg %.2f), gpu %.2f ms (avg %.2f): gbuffer %.2f, binning %.2f, lighting %.2f, composition %.2f; %u draws, %u lights, %u clusters %ux%u\n",
+                                (unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.SmoothedCpuFrameMs,
+                                Stats.LastGpuFrameMs, Stats.SmoothedGpuFrameMs, Stats.GpuGBufferMs, Stats.GpuBinningMs,
+                                Stats.GpuLightingMs, Stats.GpuCompositionMs, Stats.DrawCalls,
                                 Stats.LightCount, Stats.ClusterCount, Stats.Width, Stats.Height);
                 }
                 if ((Frame % 300) == 0)

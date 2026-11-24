@@ -63,6 +63,7 @@ Bool RendererDispatch_LoadInstance()
         }
         RENDERER_LOAD_INSTANCE_SOFT(CreateDebugUtilsMessengerEXT, vkCreateDebugUtilsMessengerEXT)
         RENDERER_LOAD_INSTANCE_SOFT(DestroyDebugUtilsMessengerEXT, vkDestroyDebugUtilsMessengerEXT)
+        RENDERER_LOAD_INSTANCE_SOFT(SetDebugUtilsObjectNameEXT, vkSetDebugUtilsObjectNameEXT)
         return true;
 }
 
@@ -136,7 +137,13 @@ Bool RendererDispatch_LoadDevice()
         RENDERER_LOAD_DEVICE(CmdDraw, vkCmdDraw)
         RENDERER_LOAD_DEVICE(CmdDrawIndexed, vkCmdDrawIndexed)
         RENDERER_LOAD_DEVICE(CmdDispatch, vkCmdDispatch)
-        RENDERER_LOAD_DEVICE(CmdFillBuffer, vkCmdFillBuffer)
         RENDERER_LOAD_DEVICE(CmdCopyBuffer, vkCmdCopyBuffer)
+        RENDERER_LOAD_DEVICE(CreateQueryPool, vkCreateQueryPool)
+        RENDERER_LOAD_DEVICE(DestroyQueryPool, vkDestroyQueryPool)
+        RENDERER_LOAD_DEVICE(ResetQueryPool, vkResetQueryPool) // core 1.2, below the module's 1.3 line
+        RENDERER_LOAD_DEVICE(CmdResetQueryPool, vkCmdResetQueryPool)
+        RENDERER_LOAD_DEVICE(CmdWriteTimestamp2, vkCmdWriteTimestamp2)
+        RENDERER_LOAD_DEVICE(GetQueryPoolResults, vkGetQueryPoolResults)
+        RENDERER_LOAD_DEVICE(GetPipelineCacheData, vkGetPipelineCacheData)
         return true;
 }

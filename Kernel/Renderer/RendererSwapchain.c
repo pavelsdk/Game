@@ -1,6 +1,6 @@
 /*
-	RendererSwapchain.c - output lifetime, the Win32 surface, the swapchain and
-	the render targets (albedo, normal, depth, HDR), including the resize path.
+        RendererSwapchain.c - output lifetime, the Win32 surface, the swapchain and
+        the render targets (albedo, normal, depth, HDR), including the resize path.
 */
 
 #include "RendererInternal.h"
@@ -9,432 +9,503 @@
 
 Bool RendererSwapchain_CreateSurface(RendererOutput* Output)
 {
-	VkWin32SurfaceCreateInfoKHR Info;
-	VkBool32 Supported = VK_FALSE;
+        VkWin32SurfaceCreateInfoKHR Info;
+        VkBool32 Supported = VK_FALSE;
 
-	memset(&Info, 0, sizeof(Info));
-	Info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-	Info.hinstance = GetModuleHandleA(NULL);
-	Info.hwnd = (HWND)UiWindow_GetHandle(Output->Window);
-	if (Vk.CreateWin32SurfaceKHR(GlobalRenderer.Instance, &Info, NULL, &Output->Surface) != VK_SUCCESS)
-	{
-		return false;
-	}
-	Vk.GetPhysicalDeviceSurfaceSupportKHR(GlobalRenderer.PhysicalDevice, GlobalRenderer.QueueFamily, Output->Surface, &Supported);
-	if (!Supported)
-	{
-		Vk.DestroySurfaceKHR(GlobalRenderer.Instance, Output->Surface, NULL);
-		Output->Surface = VK_NULL_HANDLE;
-		return false;
-	}
-	return true;
+        memset(&Info, 0, sizeof(Info));
+        Info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+        Info.hinstance = GetModuleHandleA(NULL);
+        Info.hwnd = (HWND)UiWindow_GetHandle(Output->Window);
+        if (Vk.CreateWin32SurfaceKHR(GlobalRenderer.Instance, &Info, NULL, &Output->Surface) != VK_SUCCESS)
+        {
+                return false;
+        }
+        Vk.GetPhysicalDeviceSurfaceSupportKHR(GlobalRenderer.PhysicalDevice, GlobalRenderer.QueueFamily, Output->Surface, &Supported);
+        if (!Supported)
+        {
+                Vk.DestroySurfaceKHR(GlobalRenderer.Instance, Output->Surface, NULL);
+                Output->Surface = VK_NULL_HANDLE;
+                return false;
+        }
+        return true;
 }
 
 void RendererSwapchain_DestroySurface(RendererOutput* Output)
 {
-	if (Output->Surface != VK_NULL_HANDLE)
-	{
-		Vk.DestroySurfaceKHR(GlobalRenderer.Instance, Output->Surface, NULL);
-		Output->Surface = VK_NULL_HANDLE;
-	}
+        if (Output->Surface != VK_NULL_HANDLE)
+        {
+                Vk.DestroySurfaceKHR(GlobalRenderer.Instance, Output->Surface, NULL);
+                Output->Surface = VK_NULL_HANDLE;
+        }
 }
 
 // Swapchain and render targets
 
 static VkFormat RendererSwapchain_PickFormat(const VkSurfaceFormatKHR* Formats, U32 Count)
 {
-	U32 I;
+        U32 I;
 
-	for (I = 0; I < Count; ++I)
-	{
-		if (Formats[I].format == VK_FORMAT_B8G8R8A8_SRGB)
-		{
-			return VK_FORMAT_B8G8R8A8_SRGB;
-		}
-	}
-	for (I = 0; I < Count; ++I)
-	{
-		if (Formats[I].format == VK_FORMAT_R8G8B8A8_SRGB)
-		{
-			return VK_FORMAT_R8G8B8A8_SRGB;
-		}
-	}
-	return Count > 0 ? Formats[0].format : VK_FORMAT_B8G8R8A8_SRGB;
+        for (I = 0; I < Count; ++I)
+        {
+                if (Formats[I].format == VK_FORMAT_B8G8R8A8_SRGB)
+                {
+                        return VK_FORMAT_B8G8R8A8_SRGB;
+                }
+        }
+        for (I = 0; I < Count; ++I)
+        {
+                if (Formats[I].format == VK_FORMAT_R8G8B8A8_SRGB)
+                {
+                        return VK_FORMAT_R8G8B8A8_SRGB;
+                }
+        }
+        return Count > 0 ? Formats[0].format : VK_FORMAT_B8G8R8A8_SRGB;
 }
 
 Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
 {
-	VkSurfaceCapabilitiesKHR Capabilities;
-	VkSurfaceFormatKHR Formats[16];
-	VkPresentModeKHR PresentModes[8];
-	VkSwapchainCreateInfoKHR Info;
-	VkImageViewCreateInfo ViewInfo;
-	VkSemaphoreCreateInfo SemaphoreInfo;
-	VkImage Images[RENDERER_MAX_SWAPCHAIN_IMAGES];
-	U32 FormatCount = RENDERER_ARRAY_COUNT(Formats);
-	U32 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
-	U32 ImageCount;
-	U32 I;
-	VkResult Result;
+        VkSurfaceCapabilitiesKHR Capabilities;
+        VkSurfaceFormatKHR Formats[16];
+        VkPresentModeKHR PresentModes[8];
+        VkSwapchainCreateInfoKHR Info;
+        VkImageViewCreateInfo ViewInfo;
+        VkSemaphoreCreateInfo SemaphoreInfo;
+        VkImage Images[RENDERER_MAX_SWAPCHAIN_IMAGES];
+        U32 FormatCount = RENDERER_ARRAY_COUNT(Formats);
+        U32 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
+        U32 ImageCount;
+        U32 I;
+        VkResult Result;
 
-	memset(&Capabilities, 0, sizeof(Capabilities));
-	if (Vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &Capabilities) != VK_SUCCESS)
-	{
-		return false;
-	}
-	if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, NULL) != VK_SUCCESS
-		|| FormatCount == 0)
-	{
-		return false;
-	}
-	if (FormatCount > RENDERER_ARRAY_COUNT(Formats))
-	{
-		FormatCount = RENDERER_ARRAY_COUNT(Formats);
-	}
-	Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, Formats);
-	Output->SwapchainFormat = RendererSwapchain_PickFormat(Formats, FormatCount);
+        memset(&Capabilities, 0, sizeof(Capabilities));
+        if (Vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &Capabilities) != VK_SUCCESS)
+        {
+                return false;
+        }
+        if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, NULL) != VK_SUCCESS
+                || FormatCount == 0)
+        {
+                return false;
+        }
+        if (FormatCount > RENDERER_ARRAY_COUNT(Formats))
+        {
+                FormatCount = RENDERER_ARRAY_COUNT(Formats);
+        }
+        Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, Formats);
+        Output->SwapchainFormat = RendererSwapchain_PickFormat(Formats, FormatCount);
 
-	if (Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, NULL) != VK_SUCCESS)
-	{
-		return false;
-	}
-	if (PresentCount > RENDERER_ARRAY_COUNT(PresentModes))
-	{
-		PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
-	}
-	Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, PresentModes);
-	Output->PresentMode = VK_PRESENT_MODE_FIFO_KHR;
-	if (!Output->PresentModeHasVsync) // set from Params.Vsync in RendererOutput_Create
-	{
-		for (I = 0; I < PresentCount; ++I)
-		{
-			if (PresentModes[I] == VK_PRESENT_MODE_MAILBOX_KHR)
-			{
-				Output->PresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-				break;
-			}
-		}
-	}
+        if (Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, NULL) != VK_SUCCESS)
+        {
+                return false;
+        }
+        if (PresentCount > RENDERER_ARRAY_COUNT(PresentModes))
+        {
+                PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
+        }
+        Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, PresentModes);
+        Output->PresentMode = VK_PRESENT_MODE_FIFO_KHR;
+        if (!Output->PresentModeHasVsync) // set from Params.Vsync / RendererOutput_SetVsync
+        {
+                for (I = 0; I < PresentCount; ++I)
+                {
+                        if (PresentModes[I] == VK_PRESENT_MODE_MAILBOX_KHR)
+                        {
+                                Output->PresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+                                break;
+                        }
+                }
+                if (Output->PresentMode == VK_PRESENT_MODE_FIFO_KHR)
+                {
+                        for (I = 0; I < PresentCount; ++I) // some surfaces expose neither mailbox nor immediate
+                        {
+                                if (PresentModes[I] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+                                {
+                                        Output->PresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                                        break;
+                                }
+                        }
+                }
+        }
 
-	if (Capabilities.currentExtent.width != 0xFFFFFFFFu)
-	{
-		Output->Width = Capabilities.currentExtent.width;
-		Output->Height = Capabilities.currentExtent.height;
-	}
-	if (Output->Width < Capabilities.minImageExtent.width)
-	{
-		Output->Width = Capabilities.minImageExtent.width;
-	}
-	if (Output->Height < Capabilities.minImageExtent.height)
-	{
-		Output->Height = Capabilities.minImageExtent.height;
-	}
-	if (Output->Width == 0 || Output->Height == 0)
-	{
-		return false;
-	}
+        if (Capabilities.currentExtent.width != 0xFFFFFFFFu)
+        {
+                Output->Width = Capabilities.currentExtent.width;
+                Output->Height = Capabilities.currentExtent.height;
+        }
+        if (Output->Width < Capabilities.minImageExtent.width)
+        {
+                Output->Width = Capabilities.minImageExtent.width;
+        }
+        if (Output->Height < Capabilities.minImageExtent.height)
+        {
+                Output->Height = Capabilities.minImageExtent.height;
+        }
+        if (Capabilities.maxImageExtent.width > 0 && Output->Width > Capabilities.maxImageExtent.width)
+        {
+                Output->Width = Capabilities.maxImageExtent.width;
+        }
+        if (Capabilities.maxImageExtent.height > 0 && Output->Height > Capabilities.maxImageExtent.height)
+        {
+                Output->Height = Capabilities.maxImageExtent.height;
+        }
+        if (Output->Width == 0 || Output->Height == 0)
+        {
+                return false;
+        }
 
-	ImageCount = Capabilities.minImageCount + 1;
-	if (Capabilities.maxImageCount > 0 && ImageCount > Capabilities.maxImageCount)
-	{
-		ImageCount = Capabilities.maxImageCount;
-	}
-	if (ImageCount > RENDERER_MAX_SWAPCHAIN_IMAGES)
-	{
-		ImageCount = RENDERER_MAX_SWAPCHAIN_IMAGES;
-	}
-	if (ImageCount < 2)
-	{
-		ImageCount = 2;
-	}
+        ImageCount = Capabilities.minImageCount + 1;
+        if (Capabilities.maxImageCount > 0 && ImageCount > Capabilities.maxImageCount)
+        {
+                ImageCount = Capabilities.maxImageCount;
+        }
+        if (ImageCount > RENDERER_MAX_SWAPCHAIN_IMAGES)
+        {
+                ImageCount = RENDERER_MAX_SWAPCHAIN_IMAGES;
+        }
+        if (ImageCount < 2)
+        {
+                ImageCount = 2;
+        }
 
-	memset(&Info, 0, sizeof(Info));
-	Info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-	Info.surface = Output->Surface;
-	Info.minImageCount = ImageCount;
-	Info.imageFormat = Output->SwapchainFormat;
-	Info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-	Info.imageExtent.width = Output->Width;
-	Info.imageExtent.height = Output->Height;
-	Info.imageArrayLayers = 1;
-	Info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-	Info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	Info.preTransform = Capabilities.currentTransform;
-	Info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-	Info.presentMode = Output->PresentMode;
-	Info.clipped = VK_TRUE;
-	Result = Vk.CreateSwapchainKHR(GlobalRenderer.Device, &Info, NULL, &Output->Swapchain);
-	if (Result != VK_SUCCESS)
-	{
-		return false;
-	}
+        memset(&Info, 0, sizeof(Info));
+        Info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+        Info.surface = Output->Surface;
+        Info.minImageCount = ImageCount;
+        Info.imageFormat = Output->SwapchainFormat;
+        Info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        Info.imageExtent.width = Output->Width;
+        Info.imageExtent.height = Output->Height;
+        Info.imageArrayLayers = 1;
+        Info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        Info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        Info.preTransform = Capabilities.currentTransform;
+        Info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        Info.presentMode = Output->PresentMode;
+        Info.clipped = VK_TRUE;
+        Result = Vk.CreateSwapchainKHR(GlobalRenderer.Device, &Info, NULL, &Output->Swapchain);
+        if (Result != VK_SUCCESS)
+        {
+                return false;
+        }
 
-	if (Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, NULL) != VK_SUCCESS
-		|| Output->ImageCount == 0 || Output->ImageCount > RENDERER_MAX_SWAPCHAIN_IMAGES)
-	{
-		Vk.DestroySwapchainKHR(GlobalRenderer.Device, Output->Swapchain, NULL);
-		Output->Swapchain = VK_NULL_HANDLE;
-		return false;
-	}
-	Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, Images);
+        if (Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, NULL) != VK_SUCCESS
+                || Output->ImageCount == 0 || Output->ImageCount > RENDERER_MAX_SWAPCHAIN_IMAGES)
+        {
+                Vk.DestroySwapchainKHR(GlobalRenderer.Device, Output->Swapchain, NULL);
+                Output->Swapchain = VK_NULL_HANDLE;
+                return false;
+        }
+        Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, Images);
 
-	memset(&ViewInfo, 0, sizeof(ViewInfo));
-	ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	ViewInfo.format = Output->SwapchainFormat;
-	ViewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	ViewInfo.subresourceRange.levelCount = 1;
-	ViewInfo.subresourceRange.layerCount = 1;
-	for (I = 0; I < Output->ImageCount; ++I)
-	{
-		ViewInfo.image = Images[I];
-		if (Vk.CreateImageView(GlobalRenderer.Device, &ViewInfo, NULL, &Output->SwapchainViews[I]) != VK_SUCCESS)
-		{
-			break;
-		}
-		Output->SwapchainImages[I] = Images[I];
-	}
-	if (I < Output->ImageCount)
-	{
-		RendererSwapchain_DestroyTargets(Output);
-		return false;
-	}
+        memset(&ViewInfo, 0, sizeof(ViewInfo));
+        ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ViewInfo.format = Output->SwapchainFormat;
+        ViewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ViewInfo.subresourceRange.levelCount = 1;
+        ViewInfo.subresourceRange.layerCount = 1;
+        for (I = 0; I < Output->ImageCount; ++I)
+        {
+                ViewInfo.image = Images[I];
+                if (Vk.CreateImageView(GlobalRenderer.Device, &ViewInfo, NULL, &Output->SwapchainViews[I]) != VK_SUCCESS)
+                {
+                        break;
+                }
+                Output->SwapchainImages[I] = Images[I];
+        }
+        if (I < Output->ImageCount)
+        {
+                RendererSwapchain_DestroyTargets(Output);
+                return false;
+        }
 
-	// one render semaphore per swapchain image: an image is only reacquired
-	// after its present completed, so its semaphore is free to signal again
-	memset(&SemaphoreInfo, 0, sizeof(SemaphoreInfo));
-	SemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-	for (I = 0; I < Output->ImageCount; ++I)
-	{
-		if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Output->RenderSemaphores[I]) != VK_SUCCESS)
-		{
-			break;
-		}
-	}
-	if (I < Output->ImageCount)
-	{
-		RendererSwapchain_DestroyTargets(Output);
-		return false;
-	}
+        {
+                U32 N;
 
-	if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, GlobalRenderer.AlbedoFormat,
-		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-		|| !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
-		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-		|| !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
-		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)
-		|| !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
-		VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
-	{
-		RendererSwapchain_DestroyTargets(Output);
-		return false;
-	}
+                for (N = 0; N < Output->ImageCount; ++N)
+                {
+                        C8 Name[32];
 
-	if (!RendererCluster_Create(Output, Output->Cluster.NearZ, Output->Cluster.FarZ, Output->Cluster.FovYRadians))
-	{
-		RendererSwapchain_DestroyTargets(Output);
-		return false;
-	}
-	if (!RendererPipeline_CreateObjects(Output))
-	{
-		RendererSwapchain_DestroyTargets(Output);
-		return false;
-	}
-	Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
-	Output->Stats.Width = Output->Width;
-	Output->Stats.Height = Output->Height;
-	return true;
+                        snprintf(Name, sizeof(Name), "swapchain image %u", N);
+                        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->SwapchainImages[N], Name);
+                }
+        }
+
+        // one render semaphore per swapchain image: an image is only reacquired
+        // after its present completed, so its semaphore is free to signal again
+        memset(&SemaphoreInfo, 0, sizeof(SemaphoreInfo));
+        SemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        for (I = 0; I < Output->ImageCount; ++I)
+        {
+                if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Output->RenderSemaphores[I]) != VK_SUCCESS)
+                {
+                        break;
+                }
+        }
+        if (I < Output->ImageCount)
+        {
+                RendererSwapchain_DestroyTargets(Output);
+                return false;
+        }
+
+        if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, GlobalRenderer.AlbedoFormat,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)
+                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+        {
+                RendererSwapchain_DestroyTargets(Output);
+                return false;
+        }
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Albedo.Image, "g-buffer albedo + metallic");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer normal + roughness");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
+
+        if (!RendererCluster_Create(Output, Output->Cluster.NearZ, Output->Cluster.FarZ, Output->Cluster.FovYRadians))
+        {
+                RendererSwapchain_DestroyTargets(Output);
+                return false;
+        }
+        if (!RendererPipeline_CreateObjects(Output))
+        {
+                RendererSwapchain_DestroyTargets(Output);
+                return false;
+        }
+        Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
+        Output->Stats.Width = Output->Width;
+        Output->Stats.Height = Output->Height;
+        return true;
 }
 
 void RendererSwapchain_DestroyTargets(RendererOutput* Output)
 {
-	U32 I;
+        U32 I;
 
-	Vk.DeviceWaitIdle(GlobalRenderer.Device);
-	RendererPipeline_DestroyObjects(Output);
-	RendererCluster_Destroy(Output);
-	RendererMemory_DestroyImage(&Output->Hdr);
-	RendererMemory_DestroyImage(&Output->Depth);
-	RendererMemory_DestroyImage(&Output->Normal);
-	RendererMemory_DestroyImage(&Output->Albedo);
-	for (I = 0; I < Output->ImageCount; ++I)
-	{
-		if (Output->SwapchainViews[I] != VK_NULL_HANDLE)
-		{
-			Vk.DestroyImageView(GlobalRenderer.Device, Output->SwapchainViews[I], NULL);
-		}
-		Output->SwapchainViews[I] = VK_NULL_HANDLE;
-		Output->SwapchainImages[I] = VK_NULL_HANDLE;
-		if (Output->RenderSemaphores[I] != VK_NULL_HANDLE)
-		{
-			Vk.DestroySemaphore(GlobalRenderer.Device, Output->RenderSemaphores[I], NULL);
-		}
-		Output->RenderSemaphores[I] = VK_NULL_HANDLE;
-	}
-	if (Output->Swapchain != VK_NULL_HANDLE)
-	{
-		Vk.DestroySwapchainKHR(GlobalRenderer.Device, Output->Swapchain, NULL);
-		Output->Swapchain = VK_NULL_HANDLE;
-	}
-	Output->ImageCount = 0;
+        Vk.DeviceWaitIdle(GlobalRenderer.Device);
+        RendererPipeline_DestroyObjects(Output);
+        RendererCluster_Destroy(Output);
+        RendererMemory_DestroyImage(&Output->Hdr);
+        RendererMemory_DestroyImage(&Output->Depth);
+        RendererMemory_DestroyImage(&Output->Normal);
+        RendererMemory_DestroyImage(&Output->Albedo);
+        for (I = 0; I < Output->ImageCount; ++I)
+        {
+                if (Output->SwapchainViews[I] != VK_NULL_HANDLE)
+                {
+                        Vk.DestroyImageView(GlobalRenderer.Device, Output->SwapchainViews[I], NULL);
+                }
+                Output->SwapchainViews[I] = VK_NULL_HANDLE;
+                Output->SwapchainImages[I] = VK_NULL_HANDLE;
+                if (Output->RenderSemaphores[I] != VK_NULL_HANDLE)
+                {
+                        Vk.DestroySemaphore(GlobalRenderer.Device, Output->RenderSemaphores[I], NULL);
+                }
+                Output->RenderSemaphores[I] = VK_NULL_HANDLE;
+        }
+        if (Output->Swapchain != VK_NULL_HANDLE)
+        {
+                Vk.DestroySwapchainKHR(GlobalRenderer.Device, Output->Swapchain, NULL);
+                Output->Swapchain = VK_NULL_HANDLE;
+        }
+        Output->ImageCount = 0;
 }
 
 // Output lifetime
 
 RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
 {
-	RendererOutput* Output;
-	VkCommandPoolCreateInfo PoolInfo;
-	VkCommandBufferAllocateInfo CommandInfo;
-	VkSemaphoreCreateInfo SemaphoreInfo;
-	VkFenceCreateInfo FenceInfo;
-	U32 I;
-	I32 WindowWidth = 0;
-	I32 WindowHeight = 0;
+        RendererOutput* Output;
+        VkCommandPoolCreateInfo PoolInfo;
+        VkCommandBufferAllocateInfo CommandInfo;
+        VkSemaphoreCreateInfo SemaphoreInfo;
+        VkFenceCreateInfo FenceInfo;
+        U32 I;
+        I32 WindowWidth = 0;
+        I32 WindowHeight = 0;
 
-	if (!GlobalRenderer.Initialized || Params == NULL || Params->Window == NULL)
-	{
-		return NULL;
-	}
-	UiWindow_GetFramebufferSize(Params->Window, &WindowWidth, &WindowHeight);
-	if (WindowWidth <= 0 || WindowHeight <= 0)
-	{
-		return NULL;
-	}
+        if (!GlobalRenderer.Initialized || Params == NULL || Params->Window == NULL)
+        {
+                return NULL;
+        }
+        UiWindow_GetFramebufferSize(Params->Window, &WindowWidth, &WindowHeight);
+        if (WindowWidth <= 0 || WindowHeight <= 0)
+        {
+                return NULL;
+        }
 
-	Output = (RendererOutput*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)sizeof(RendererOutput), MemoryTagRenderer);
-	if (Output == NULL)
-	{
-		return NULL;
-	}
-	memset(Output, 0, sizeof(*Output));
-	Output->Window = Params->Window;
-	Output->FrameSlotCount = Params->FramesInFlight == 0 ? 2 : Params->FramesInFlight;
-	if (Output->FrameSlotCount > RENDERER_MAX_FRAMES)
-	{
-		Output->FrameSlotCount = RENDERER_MAX_FRAMES;
-	}
-	if (Output->FrameSlotCount < 1)
-	{
-		Output->FrameSlotCount = 1;
-	}
-	Output->PresentModeHasVsync = Params->Vsync;
-	Output->Width = (U32)WindowWidth;
-	Output->Height = (U32)WindowHeight;
-	Output->Cluster.NearZ = 0.1f; // defaults until the first BeginFrame rebuilds them
-	Output->Cluster.FarZ = 200.0f;
-	Output->Cluster.FovYRadians = 1.04719755f; // 60 degrees
+        Output = (RendererOutput*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)sizeof(RendererOutput), MemoryTagRenderer);
+        if (Output == NULL)
+        {
+                return NULL;
+        }
+        memset(Output, 0, sizeof(*Output));
+        Output->Window = Params->Window;
+        Output->FrameSlotCount = Params->FramesInFlight == 0 ? 2 : Params->FramesInFlight;
+        if (Output->FrameSlotCount > RENDERER_MAX_FRAMES)
+        {
+                Output->FrameSlotCount = RENDERER_MAX_FRAMES;
+        }
+        if (Output->FrameSlotCount < 1)
+        {
+                Output->FrameSlotCount = 1;
+        }
+        Output->PresentModeHasVsync = Params->Vsync;
+        Output->Width = (U32)WindowWidth;
+        Output->Height = (U32)WindowHeight;
+        Output->Cluster.NearZ = 0.1f; // defaults until the first BeginFrame rebuilds them
+        Output->Cluster.FarZ = 200.0f;
+        Output->Cluster.FovYRadians = 1.04719755f; // 60 degrees
 
-	if (!RendererSwapchain_CreateSurface(Output))
-	{
-		MemoryGp_Free(GlobalRenderer.Gp, Output);
-		return NULL;
-	}
+        if (!RendererSwapchain_CreateSurface(Output))
+        {
+                MemoryGp_Free(GlobalRenderer.Gp, Output);
+                return NULL;
+        }
 
-	// Command pool, per-frame command buffers, sync objects and host buffers
-	memset(&PoolInfo, 0, sizeof(PoolInfo));
-	PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-	PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-	PoolInfo.queueFamilyIndex = GlobalRenderer.QueueFamily;
-	if (Vk.CreateCommandPool(GlobalRenderer.Device, &PoolInfo, NULL, &Output->CommandPool) != VK_SUCCESS)
-	{
-		RendererSwapchain_DestroySurface(Output);
-		MemoryGp_Free(GlobalRenderer.Gp, Output);
-		return NULL;
-	}
-	memset(&CommandInfo, 0, sizeof(CommandInfo));
-	CommandInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	CommandInfo.commandPool = Output->CommandPool;
-	CommandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	CommandInfo.commandBufferCount = Output->FrameSlotCount;
-	{
-		VkCommandBuffer Buffers[RENDERER_MAX_FRAMES];
+        // Command pool, per-frame command buffers, sync objects and host buffers
+        memset(&PoolInfo, 0, sizeof(PoolInfo));
+        PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        PoolInfo.queueFamilyIndex = GlobalRenderer.QueueFamily;
+        if (Vk.CreateCommandPool(GlobalRenderer.Device, &PoolInfo, NULL, &Output->CommandPool) != VK_SUCCESS)
+        {
+                RendererSwapchain_DestroySurface(Output);
+                MemoryGp_Free(GlobalRenderer.Gp, Output);
+                return NULL;
+        }
+        memset(&CommandInfo, 0, sizeof(CommandInfo));
+        CommandInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        CommandInfo.commandPool = Output->CommandPool;
+        CommandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        CommandInfo.commandBufferCount = Output->FrameSlotCount;
+        {
+                VkCommandBuffer Buffers[RENDERER_MAX_FRAMES];
 
-		if (Vk.AllocateCommandBuffers(GlobalRenderer.Device, &CommandInfo, Buffers) != VK_SUCCESS)
-		{
-			Vk.DestroyCommandPool(GlobalRenderer.Device, Output->CommandPool, NULL);
-			RendererSwapchain_DestroySurface(Output);
-			MemoryGp_Free(GlobalRenderer.Gp, Output);
-			return NULL;
-		}
-		for (I = 0; I < Output->FrameSlotCount; ++I)
-		{
-			Output->Frames[I].Command = Buffers[I];
-		}
-	}
+                if (Vk.AllocateCommandBuffers(GlobalRenderer.Device, &CommandInfo, Buffers) != VK_SUCCESS)
+                {
+                        Vk.DestroyCommandPool(GlobalRenderer.Device, Output->CommandPool, NULL);
+                        RendererSwapchain_DestroySurface(Output);
+                        MemoryGp_Free(GlobalRenderer.Gp, Output);
+                        return NULL;
+                }
+                for (I = 0; I < Output->FrameSlotCount; ++I)
+                {
+                        Output->Frames[I].Command = Buffers[I];
+                }
+        }
 
-	memset(&SemaphoreInfo, 0, sizeof(SemaphoreInfo));
-	SemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-	memset(&FenceInfo, 0, sizeof(FenceInfo));
-	FenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	FenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // begin without waiting
-	for (I = 0; I < Output->FrameSlotCount; ++I)
-	{
-		RendererFrame* Frame = &Output->Frames[I];
+        memset(&SemaphoreInfo, 0, sizeof(SemaphoreInfo));
+        SemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        memset(&FenceInfo, 0, sizeof(FenceInfo));
+        FenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        FenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // begin without waiting
+        for (I = 0; I < Output->FrameSlotCount; ++I)
+        {
+                RendererFrame* Frame = &Output->Frames[I];
 
-		if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Frame->AcquireSemaphore) != VK_SUCCESS
-			|| Vk.CreateFence(GlobalRenderer.Device, &FenceInfo, NULL, &Frame->Fence) != VK_SUCCESS
-			|| !RendererMemory_CreateBuffer(&Frame->FrameUniform, sizeof(RendererGpuFrame),
-			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-			|| !RendererMemory_CreateBuffer(&Frame->LightBuffer, (VkDeviceSize)RENDERER_MAX_LIGHTS * sizeof(RendererGpuLight),
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-		{
-			RendererOutput_Destroy(Output);
-			return NULL;
-		}
-	}
+                if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Frame->AcquireSemaphore) != VK_SUCCESS
+                        || Vk.CreateFence(GlobalRenderer.Device, &FenceInfo, NULL, &Frame->Fence) != VK_SUCCESS
+                        || !RendererMemory_CreateBuffer(&Frame->FrameUniform, sizeof(RendererGpuFrame),
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                        || !RendererMemory_CreateBuffer(&Frame->LightBuffer, (VkDeviceSize)RENDERER_MAX_LIGHTS * sizeof(RendererGpuLight),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                {
+                        RendererOutput_Destroy(Output);
+                        return NULL;
+                }
+        }
 
-	Output->DrawCapacity = 256;
-	Output->Draws = (RendererDraw*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)Output->DrawCapacity * sizeof(RendererDraw), MemoryTagRenderer);
-	if (Output->Draws == NULL)
-	{
-		Output->DrawCapacity = 0;
-		RendererOutput_Destroy(Output);
-		return NULL;
-	}
+        // GPU pass timings: RENDERER_TIMESTAMP_QUERIES queries per frame slot
+        // (skipped entirely on queues that cannot write timestamps)
+        if (GlobalRenderer.TimestampsSupported)
+        {
+                VkQueryPoolCreateInfo QueryInfo;
 
-	if (!RendererSwapchain_CreateTargets(Output))
-	{
-		RendererOutput_Destroy(Output);
-		return NULL;
-	}
-	return Output;
+                memset(&QueryInfo, 0, sizeof(QueryInfo));
+                QueryInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                QueryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                QueryInfo.queryCount = Output->FrameSlotCount * RENDERER_TIMESTAMP_QUERIES;
+                if (Vk.CreateQueryPool(GlobalRenderer.Device, &QueryInfo, NULL, &Output->TimestampPool) != VK_SUCCESS)
+                {
+                        RendererOutput_Destroy(Output);
+                        return NULL;
+                }
+                // The frame fences start out signaled, so the first use of each
+                // slot reads its queries before any command buffer has run
+                // (VUID-vkGetQueryPoolResults-None-09401: freshly created
+                // queries are uninitialized until reset). One host-side reset
+                // puts the whole pool into the reset state; reads of a slot
+                // that has not written timestamps yet simply return
+                // VK_NOT_READY and the previous stats are kept.
+                if (Vk.ResetQueryPool(GlobalRenderer.Device, Output->TimestampPool, 0,
+                        Output->FrameSlotCount * RENDERER_TIMESTAMP_QUERIES) != VK_SUCCESS)
+                {
+                        RendererOutput_Destroy(Output);
+                        return NULL;
+                }
+                RendererCore_NameObject(VK_OBJECT_TYPE_QUERY_POOL, (U64)Output->TimestampPool, "frame timestamps");
+        }
+
+        Output->DrawCapacity = 256;
+        Output->Draws = (RendererDraw*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)Output->DrawCapacity * sizeof(RendererDraw), MemoryTagRenderer);
+        if (Output->Draws == NULL)
+        {
+                Output->DrawCapacity = 0;
+                RendererOutput_Destroy(Output);
+                return NULL;
+        }
+
+        if (!RendererSwapchain_CreateTargets(Output))
+        {
+                RendererOutput_Destroy(Output);
+                return NULL;
+        }
+        return Output;
 }
 
 void RendererOutput_Destroy(RendererOutput* Output)
 {
-	U32 I;
+        U32 I;
 
-	if (Output == NULL)
-	{
-		return;
-	}
-	Vk.DeviceWaitIdle(GlobalRenderer.Device);
-	RendererSwapchain_DestroyTargets(Output);
-	for (I = 0; I < Output->FrameSlotCount; ++I)
-	{
-		RendererFrame* Frame = &Output->Frames[I];
+        if (Output == NULL)
+        {
+                return;
+        }
+        Vk.DeviceWaitIdle(GlobalRenderer.Device);
+        RendererSwapchain_DestroyTargets(Output);
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.DestroyQueryPool(GlobalRenderer.Device, Output->TimestampPool, NULL);
+                Output->TimestampPool = VK_NULL_HANDLE;
+        }
+        for (I = 0; I < Output->FrameSlotCount; ++I)
+        {
+                RendererFrame* Frame = &Output->Frames[I];
 
-		if (Frame->AcquireSemaphore != VK_NULL_HANDLE)
-		{
-			Vk.DestroySemaphore(GlobalRenderer.Device, Frame->AcquireSemaphore, NULL);
-		}
-		if (Frame->Fence != VK_NULL_HANDLE)
-		{
-			Vk.DestroyFence(GlobalRenderer.Device, Frame->Fence, NULL);
-		}
-		RendererMemory_DestroyBuffer(&Frame->LightBuffer);
-		RendererMemory_DestroyBuffer(&Frame->FrameUniform);
-		Frame->Command = VK_NULL_HANDLE; // owned by the pool
-	}
-	if (Output->CommandPool != VK_NULL_HANDLE)
-	{
-		Vk.DestroyCommandPool(GlobalRenderer.Device, Output->CommandPool, NULL);
-	}
-	RendererSwapchain_DestroySurface(Output);
-	if (Output->Draws)
-	{
-		MemoryGp_Free(GlobalRenderer.Gp, Output->Draws);
-	}
-	MemoryGp_Free(GlobalRenderer.Gp, Output);
+                if (Frame->AcquireSemaphore != VK_NULL_HANDLE)
+                {
+                        Vk.DestroySemaphore(GlobalRenderer.Device, Frame->AcquireSemaphore, NULL);
+                }
+                if (Frame->Fence != VK_NULL_HANDLE)
+                {
+                        Vk.DestroyFence(GlobalRenderer.Device, Frame->Fence, NULL);
+                }
+                RendererMemory_DestroyBuffer(&Frame->LightBuffer);
+                RendererMemory_DestroyBuffer(&Frame->FrameUniform);
+                Frame->Command = VK_NULL_HANDLE; // owned by the pool
+        }
+        if (Output->CommandPool != VK_NULL_HANDLE)
+        {
+                Vk.DestroyCommandPool(GlobalRenderer.Device, Output->CommandPool, NULL);
+        }
+        RendererSwapchain_DestroySurface(Output);
+        if (Output->Draws)
+        {
+                MemoryGp_Free(GlobalRenderer.Gp, Output->Draws);
+        }
+        MemoryGp_Free(GlobalRenderer.Gp, Output);
 }

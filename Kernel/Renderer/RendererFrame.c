@@ -52,6 +52,78 @@ static void RendererFrame_SignalFence(RendererFrame* Frame, Bool ConsumeAcquire)
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
 }
 
+// Exponential smoothing for the frame time stats: the first sample seeds it.
+
+static F32 RendererFrame_Smooth(F32 Current, F32 Value)
+{
+        return Current <= 0.0f ? Value : Current * 0.9f + Value * 0.1f;
+}
+
+// A lost device can leave a fence unsignaled forever, so the wait is bounded:
+// on a timeout the device idle call surfaces VK_ERROR_DEVICE_LOST (and the
+// frame fails) instead of hanging the process.
+
+static Bool RendererFrame_WaitForFrameSlot(RendererFrame* Frame)
+{
+        U32 Attempt;
+
+        for (Attempt = 0; Attempt < 2; ++Attempt)
+        {
+                VkResult Result = Vk.WaitForFences(GlobalRenderer.Device, 1, &Frame->Fence, VK_TRUE, (U64)5 * 1000 * 1000 * 1000);
+
+                if (Result == VK_SUCCESS)
+                {
+                        return true;
+                }
+                if (Result == VK_TIMEOUT)
+                {
+                        if (Vk.DeviceWaitIdle(GlobalRenderer.Device) != VK_SUCCESS)
+                        {
+                                return false;
+                        }
+                        continue; // an idle device must have signaled the fence by now
+                }
+                return false;
+        }
+        return false;
+}
+
+// GPU pass times of the frame that just finished on this slot, into the stats.
+
+static void RendererFrame_ReadTimestamps(RendererOutput* Output)
+{
+        U64 Ticks[RENDERER_TIMESTAMP_QUERIES];
+        U32 First = Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES;
+        F32 Scale;
+
+        if (Output->TimestampPool == VK_NULL_HANDLE)
+        {
+                return;
+        }
+        if (Vk.GetQueryPoolResults(GlobalRenderer.Device, Output->TimestampPool, First, RENDERER_TIMESTAMP_QUERIES,
+                sizeof(Ticks), Ticks, sizeof(U64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        {
+                return; // never written or not ready yet: keep the previous values
+        }
+        if (GlobalRenderer.TimestampValidBits > 0 && GlobalRenderer.TimestampValidBits < 64)
+        {
+                U64 Mask = ((U64)1 << GlobalRenderer.TimestampValidBits) - 1;
+                U32 I;
+
+                for (I = 0; I < RENDERER_TIMESTAMP_QUERIES; ++I)
+                {
+                        Ticks[I] &= Mask;
+                }
+        }
+        Scale = GlobalRenderer.TimestampPeriod / 1000000.0f; // timestamp ticks to milliseconds
+        Output->Stats.LastGpuFrameMs = (F32)(Ticks[4] - Ticks[0]) * Scale;
+        Output->Stats.GpuGBufferMs = (F32)(Ticks[1] - Ticks[0]) * Scale;
+        Output->Stats.GpuBinningMs = (F32)(Ticks[2] - Ticks[1]) * Scale;
+        Output->Stats.GpuLightingMs = (F32)(Ticks[3] - Ticks[2]) * Scale;
+        Output->Stats.GpuCompositionMs = (F32)(Ticks[4] - Ticks[3]) * Scale;
+        Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
+}
+
 // Fill the frame uniform and the per-frame light buffer (view space)
 
 static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCamera* Camera, const RendererEnvironment* Environment, const RendererLight* Lights, U32 LightCount)
@@ -64,6 +136,12 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
 
         RendererMathLookAt(Uniform->View, Camera->Position, Camera->Target, Up);
         RendererMathPerspective(Uniform->Proj, Camera->FovYRadians, (F32)Output->Width / (F32)Output->Height, Camera->NearZ, Camera->FarZ);
+        // ViewProj must be Proj * View: GBuffer.vert evaluates
+        // ViewProj * Model * pos, so the view transform has to be applied to
+        // world space first and the projection last. The previous
+        // View * Proj order projected world coordinates directly and pushed
+        // every vertex outside the clip volume (0/216 vertices inside), so
+        // the G-buffer stayed at its clear value and the screen was black.
         RendererMathMultiply(Uniform->ViewProj, Uniform->Proj, Uniform->View);
         if (!RendererMathInverse(Uniform->InvProj, Uniform->Proj))
         {
@@ -139,7 +217,10 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         I32 WindowWidth = 0;
         I32 WindowHeight = 0;
 
-        Vk.DeviceWaitIdle(GlobalRenderer.Device);
+        if (Vk.DeviceWaitIdle(GlobalRenderer.Device) != VK_SUCCESS)
+        {
+                return false; // device lost: destroying and recreating cannot succeed either
+        }
         UiWindow_GetFramebufferSize(Output->Window, &WindowWidth, &WindowHeight);
         if (WindowWidth <= 0 || WindowHeight <= 0)
         {
@@ -199,10 +280,11 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         }
 
         Frame = &Output->Frames[Output->FrameIndex];
-        if (Vk.WaitForFences(GlobalRenderer.Device, 1, &Frame->Fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        if (!RendererFrame_WaitForFrameSlot(Frame))
         {
                 return false;
         }
+        RendererFrame_ReadTimestamps(Output); // the fence wait above guarantees the slot's queries are complete
         Vk.ResetFences(GlobalRenderer.Device, 1, &Frame->Fence);
         RendererFrame_WriteUniforms(Output, Camera, Environment, Lights, LightCount);
         Output->LastFrameStart = RendererFrame_Clock();
@@ -295,8 +377,23 @@ Bool RendererOutput_EndFrame(RendererOutput* Output)
         Output->Stats.FrameCount = Success ? Output->Stats.FrameCount + 1 : Output->Stats.FrameCount;
         Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
         Output->Stats.LastCpuFrameMs = (F32)((RendererFrame_Clock() - Output->LastFrameStart) * 1000.0 / RendererFrame_ClockFrequency());
+        Output->Stats.SmoothedCpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuFrameMs, Output->Stats.LastCpuFrameMs);
         Output->FrameIndex = (Output->FrameIndex + 1) % Output->FrameSlotCount;
         return Success;
+}
+
+Bool RendererOutput_SetVsync(RendererOutput* Output, Bool Vsync)
+{
+        if (!GlobalRenderer.Initialized || Output == NULL || Output->Swapchain == VK_NULL_HANDLE)
+        {
+                return false;
+        }
+        if (Output->PresentModeHasVsync != Vsync)
+        {
+                Output->PresentModeHasVsync = Vsync;
+                Output->Recreate = true; // rebuilt with the new present mode at the next BeginFrame
+        }
+        return true;
 }
 
 Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out)
@@ -333,6 +430,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
         if (Vk.BeginCommandBuffer(Command, &BeginInfo) != VK_SUCCESS)
         {
                 return false;
+        }
+
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                U32 First = Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES;
+
+                Vk.CmdResetQueryPool(Command, Output->TimestampPool, First, RENDERER_TIMESTAMP_QUERIES);
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Output->TimestampPool, First + 0);
         }
 
         // (1) transition the render targets into their write layouts. The src
@@ -493,25 +598,19 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 }
         }
         Vk.CmdEndRendering(Command);
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
+        }
 
-        // (4) zero the cluster light lists, then hand the G-buffer to compute.
-        // The zeroing waits for the previous (still in flight) frame's binning
-        // writes and lighting reads of the shared list first.
-        memset(BufferBarriers, 0, sizeof(BufferBarriers));
-        BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        BufferBarriers[0].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-        BufferBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        BufferBarriers[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        BufferBarriers[0].buffer = Output->Cluster.Lights.Buffer;
-        BufferBarriers[0].size = VK_WHOLE_SIZE;
-        memset(&Dependency, 0, sizeof(Dependency));
-        Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.bufferMemoryBarrierCount = 1;
-        Dependency.pBufferMemoryBarriers = BufferBarriers;
-        Vk.CmdPipelineBarrier2(Command, &Dependency);
-
-        Vk.CmdFillBuffer(Command, Output->Cluster.Lights.Buffer, 0, Output->Cluster.LightsSize, 0);
+        // (4) hand the G-buffer to compute. The cluster light lists need no
+        // clearing pass: every binning invocation overwrites its cluster's
+        // count and the lighting pass never reads past that count, so the
+        // full buffer fill the old code did every frame was dead work. The
+        // buffer barrier orders the previous (still in flight) frame's
+        // binning writes and lighting reads against this frame's binning
+        // writes of the shared list.
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -548,10 +647,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[2].subresourceRange.layerCount = 1;
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
         BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        BufferBarriers[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        BufferBarriers[0].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
         BufferBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        BufferBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+        BufferBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
         BufferBarriers[0].buffer = Output->Cluster.Lights.Buffer;
         BufferBarriers[0].size = VK_WHOLE_SIZE;
         memset(&Dependency, 0, sizeof(Dependency));
@@ -567,6 +666,11 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 1, 1, &Output->ComputeSets[Output->FrameIndex], 0, NULL);
         Vk.CmdDispatch(Command, (Output->Cluster.ClusterCount + 63) / 64, 1, 1);
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 2);
+        }
 
         // (6) binning results are read by the lighting pass
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
@@ -586,6 +690,11 @@ Bool RendererFrame_Record(RendererOutput* Output)
         // (7) clustered deferred lighting
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipeline);
         Vk.CmdDispatch(Command, (Output->Width + 7) / 8, (Output->Height + 7) / 8, 1);
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 3);
+        }
 
         // (8) HDR to the composition pass
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
@@ -628,6 +737,11 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipelineLayout, 0, 1, &Output->CompositionSet, 0, NULL);
         Vk.CmdDraw(Command, 3, 1, 0, 0);
         Vk.CmdEndRendering(Command);
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
+        }
 
         // (10) hand the swapchain image to the presentation engine
         memset(ImageBarriers, 0, sizeof(ImageBarriers));

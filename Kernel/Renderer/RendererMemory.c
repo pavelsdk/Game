@@ -195,6 +195,36 @@ void RendererMemory_DestroyImage(RendererImage* Image)
 
 // Synchronous staging upload
 
+// A lost device can leave a fence unsignaled forever, so the wait is
+// bounded: on a timeout the device idle call surfaces VK_ERROR_DEVICE_LOST
+// and the upload fails instead of hanging the process (the same policy as
+// the frame slot wait in RendererFrame.c).
+
+static Bool RendererMemory_WaitUploadFence()
+{
+        U32 Attempt;
+
+        for (Attempt = 0; Attempt < 2; ++Attempt)
+        {
+                VkResult Result = Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, (U64)5 * 1000 * 1000 * 1000);
+
+                if (Result == VK_SUCCESS)
+                {
+                        return true;
+                }
+                if (Result == VK_TIMEOUT)
+                {
+                        if (Vk.DeviceWaitIdle(GlobalRenderer.Device) != VK_SUCCESS)
+                        {
+                                return false;
+                        }
+                        continue; // an idle device must have signaled the fence by now
+                }
+                return false;
+        }
+        return false;
+}
+
 Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, const void* Src, ISize Size)
 {
         VkCommandBufferBeginInfo BeginInfo;
@@ -211,7 +241,7 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
                 VkDeviceSize Chunk = (VkDeviceSize)Size - Offset;
 
                 // the previous chunk must be done with the staging buffer (the fence starts signaled)
-                if (Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+                if (!RendererMemory_WaitUploadFence())
                 {
                         return false;
                 }
@@ -245,7 +275,7 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
                 {
                         return false;
                 }
-                if (Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+                if (!RendererMemory_WaitUploadFence())
                 {
                         return false;
                 }
