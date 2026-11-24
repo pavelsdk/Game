@@ -265,22 +265,21 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
 
 static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 {
-	VkPushConstantRange PushRanges[2];
+	VkPushConstantRange PushRanges[1];
 	VkDescriptorSetLayout LightingSets[2];
 	VkPipelineLayoutCreateInfo Info;
 
+	// both stages declare the whole 96 byte block, so one range must cover it
+	// for both; the per stage vkCmdPushConstants calls stay inside this range
 	memset(PushRanges, 0, sizeof(PushRanges));
-	PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	PushRanges[0].offset = 0;
-	PushRanges[0].size = sizeof(F32) * 16; // model matrix
-	PushRanges[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-	PushRanges[1].offset = sizeof(F32) * 16;
-	PushRanges[1].size = sizeof(F32) * 8; // base color + material params
+	PushRanges[0].size = sizeof(F32) * 24; // model matrix, base color, material params
 	memset(&Info, 0, sizeof(Info));
 	Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	Info.setLayoutCount = 1;
 	Info.pSetLayouts = &Output->FrameSetLayout;
-	Info.pushConstantRangeCount = 2;
+	Info.pushConstantRangeCount = 1;
 	Info.pPushConstantRanges = PushRanges;
 	if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->GBufferPipelineLayout) != VK_SUCCESS)
 	{

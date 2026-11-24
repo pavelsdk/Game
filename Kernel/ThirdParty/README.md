@@ -1,6 +1,6 @@
 # ThirdParty
 
-Vendored header-only libraries used by the Kernel. Each folder contains the upstream headers and its license file. File names are kept as-is for easy upstream updates.
+Vendored header-only (Miniz: single translation unit) libraries used by the Kernel. Each folder contains the upstream headers and its license file. File names are kept as-is for easy upstream updates.
 
 ## Stb
 
@@ -51,3 +51,60 @@ Note: `stbtt_PackFontRange` and friends already use an embedded copy of the rect
 #define UTEST_IMPLEMENTATION
 #include "ThirdParty/Utest/utest.h"
 ```
+
+## Cglm
+
+`cglm/` (recp) — header-only 3D math library: vec2/3/4, ivec, mat2/3/4 and non-square matrices, quaternions, affine transforms, frustum/AABB/sphere/ray, camera (perspective/ortho, lookat), project/unproject, easing and curves. All functions are `static inline`, so there is no implementation macro and no translation unit to compile. MIT, see `Cglm/LICENSE`.
+
+```c
+#include "ThirdParty/Cglm/cglm/cglm.h"
+
+mat4 Model;
+glm_mat4_identity(Model);
+glm_translate(Model, (vec3){ 1.0f, 2.0f, 3.0f });
+```
+
+Column-major, right-handed by default; `cglm/common.h` lists the optional config macros (for example `CGLM_FORCE_DEPTH_ZERO_TO_ONE` and `CGLM_FORCE_LEFT_HANDED` for the projection helpers). The vendored tree keeps the upstream `cglm/` directory so upstream diffs stay trivial.
+
+## Miniz
+
+`miniz.h` + `miniz.c` (richgel999, release 3.0.2) — lossless compression and archive library in one translation unit: zlib-style deflate/inflate (a drop-in for the most used zlib APIs), PNG writing and a complete ZIP reader/writer/appender. MIT, see `Miniz/LICENSE`.
+
+Unlike the pure header-only libraries above, miniz is compiled once: `Kernel.vcxproj` already contains the `ThirdParty\Miniz\miniz.c` translation unit, so you only include the header:
+
+```c
+#include "ThirdParty/Miniz/miniz.h"
+```
+
+The pair is the official release amalgamation (not the split repo sources). Trim it with the `MINIZ_NO_*` defines documented in `miniz.h` (for example `MINIZ_NO_ARCHIVE_APIS`, `MINIZ_NO_STDIO`) if only the codec is needed.
+
+## Xxhash
+
+`xxhash.h` (Cyan4973, v0.8.2) — extremely fast non-cryptographic hash (XXH32/XXH64/XXH3_64/XXH3_128) for asset hashing, cache keys and checksums. BSD 2-Clause, see `Xxhash/LICENSE`.
+
+Two integration styles, pick one per program:
+
+```c
+#define XXH_IMPLEMENTATION /* plus XXH_STATIC_LINKING_ONLY for the unstable APIs */
+#include "ThirdParty/Xxhash/xxhash.h" // implementation in exactly one translation unit
+```
+
+or fully header-only by including it everywhere with:
+
+```c
+#define XXH_INLINE_ALL
+#include "ThirdParty/Xxhash/xxhash.h"
+```
+
+## Libdivide
+
+`libdivide.h` (ridiculousfish, v5.4.0) — optimized integer division: precompute a divisor once (`struct libdivide_s32`/`u32`/`s64`/`u64`), then divide many values with multiplications and shifts instead of the hardware divider. Useful in hot loops (spatial hashing, bucketing, cluster indexing). zlib license, see `Libdivide/LICENSE.txt`.
+
+```c
+#include "ThirdParty/Libdivide/libdivide.h"
+
+struct libdivide_u32_t Divider = libdivide_u32_gen(64);
+U32 Index = libdivide_u32_do(ClusterId, &Divider); // compiles to multiply + shift
+```
+
+Self-contained; the optional `constant_fast_div.h` and its generated 16-bit tables (about 6 MB) were not vendored — grab them from upstream if constant 16-bit divisors are ever needed.

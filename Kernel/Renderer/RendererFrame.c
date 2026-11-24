@@ -652,6 +652,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 Bool RendererFrame_Submit(RendererOutput* Output)
 {
 	RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
+	VkSemaphore RenderSemaphore = Output->RenderSemaphores[Output->ImageIndex];
 	VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	VkSubmitInfo SubmitInfo;
 	VkPresentInfoKHR PresentInfo;
@@ -665,7 +666,7 @@ Bool RendererFrame_Submit(RendererOutput* Output)
 	SubmitInfo.commandBufferCount = 1;
 	SubmitInfo.pCommandBuffers = &Frame->Command;
 	SubmitInfo.signalSemaphoreCount = 1;
-	SubmitInfo.pSignalSemaphores = &Frame->RenderSemaphore;
+	SubmitInfo.pSignalSemaphores = &RenderSemaphore;
 	if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, Frame->Fence) != VK_SUCCESS)
 	{
 		RendererFrame_SignalFence(Frame, true); // keep the fence invariant
@@ -675,7 +676,7 @@ Bool RendererFrame_Submit(RendererOutput* Output)
 	memset(&PresentInfo, 0, sizeof(PresentInfo));
 	PresentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
 	PresentInfo.waitSemaphoreCount = 1;
-	PresentInfo.pWaitSemaphores = &Frame->RenderSemaphore;
+	PresentInfo.pWaitSemaphores = &RenderSemaphore;
 	PresentInfo.swapchainCount = 1;
 	PresentInfo.pSwapchains = &Output->Swapchain;
 	PresentInfo.pImageIndices = &Output->ImageIndex;

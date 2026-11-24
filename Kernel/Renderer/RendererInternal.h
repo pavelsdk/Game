@@ -230,7 +230,6 @@ typedef struct RendererFrame
 	VkCommandBuffer Command;
 	VkFence Fence;
 	VkSemaphore AcquireSemaphore;
-	VkSemaphore RenderSemaphore;
 	VkDescriptorSet FrameSet; // set 0 of the frame uniform
 	RendererBuffer FrameUniform; // mapped
 	RendererBuffer LightBuffer; // mapped
@@ -278,6 +277,7 @@ struct RendererOutput
 	U32 ImageIndex;
 	VkImage SwapchainImages[RENDERER_MAX_SWAPCHAIN_IMAGES];
 	VkImageView SwapchainViews[RENDERER_MAX_SWAPCHAIN_IMAGES];
+	VkSemaphore RenderSemaphores[RENDERER_MAX_SWAPCHAIN_IMAGES]; // signaled per acquired image, waited on by present
 	VkPresentModeKHR PresentMode;
 	Bool PresentModeHasVsync;
 	RendererImage Albedo;

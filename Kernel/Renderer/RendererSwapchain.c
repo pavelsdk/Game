@@ -69,6 +69,7 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
 	VkPresentModeKHR PresentModes[8];
 	VkSwapchainCreateInfoKHR Info;
 	VkImageViewCreateInfo ViewInfo;
+	VkSemaphoreCreateInfo SemaphoreInfo;
 	VkImage Images[RENDERER_MAX_SWAPCHAIN_IMAGES];
 	U32 FormatCount = RENDERER_ARRAY_COUNT(Formats);
 	U32 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
@@ -199,6 +200,23 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
 		return false;
 	}
 
+	// one render semaphore per swapchain image: an image is only reacquired
+	// after its present completed, so its semaphore is free to signal again
+	memset(&SemaphoreInfo, 0, sizeof(SemaphoreInfo));
+	SemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	for (I = 0; I < Output->ImageCount; ++I)
+	{
+		if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Output->RenderSemaphores[I]) != VK_SUCCESS)
+		{
+			break;
+		}
+	}
+	if (I < Output->ImageCount)
+	{
+		RendererSwapchain_DestroyTargets(Output);
+		return false;
+	}
+
 	if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, GlobalRenderer.AlbedoFormat,
 		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
 		|| !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
@@ -247,6 +265,11 @@ void RendererSwapchain_DestroyTargets(RendererOutput* Output)
 		}
 		Output->SwapchainViews[I] = VK_NULL_HANDLE;
 		Output->SwapchainImages[I] = VK_NULL_HANDLE;
+		if (Output->RenderSemaphores[I] != VK_NULL_HANDLE)
+		{
+			Vk.DestroySemaphore(GlobalRenderer.Device, Output->RenderSemaphores[I], NULL);
+		}
+		Output->RenderSemaphores[I] = VK_NULL_HANDLE;
 	}
 	if (Output->Swapchain != VK_NULL_HANDLE)
 	{
@@ -350,7 +373,6 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
 		RendererFrame* Frame = &Output->Frames[I];
 
 		if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Frame->AcquireSemaphore) != VK_SUCCESS
-			|| Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Frame->RenderSemaphore) != VK_SUCCESS
 			|| Vk.CreateFence(GlobalRenderer.Device, &FenceInfo, NULL, &Frame->Fence) != VK_SUCCESS
 			|| !RendererMemory_CreateBuffer(&Frame->FrameUniform, sizeof(RendererGpuFrame),
 			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
@@ -393,10 +415,6 @@ void RendererOutput_Destroy(RendererOutput* Output)
 	{
 		RendererFrame* Frame = &Output->Frames[I];
 
-		if (Frame->RenderSemaphore != VK_NULL_HANDLE)
-		{
-			Vk.DestroySemaphore(GlobalRenderer.Device, Frame->RenderSemaphore, NULL);
-		}
 		if (Frame->AcquireSemaphore != VK_NULL_HANDLE)
 		{
 			Vk.DestroySemaphore(GlobalRenderer.Device, Frame->AcquireSemaphore, NULL);
