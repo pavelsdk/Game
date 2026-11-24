@@ -30,6 +30,9 @@
     <ClInclude Include="Memory\MemoryInternal.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
+    <ClInclude Include="Threading\Threading.h">
+      <Filter>Hlavičkové soubory</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Kernel.c">
@@ -54,6 +57,9 @@
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
     <ClCompile Include="Memory\MemorySlab.c">
+      <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="Threading\Threading.c">
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
   </ItemGroup>

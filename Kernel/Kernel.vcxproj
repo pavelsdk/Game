@@ -23,6 +23,7 @@
     <ClInclude Include="FileSystem\FileSystem.h" />
     <ClInclude Include="Memory\Memory.h" />
     <ClInclude Include="Memory\MemoryInternal.h" />
+    <ClInclude Include="Threading\Threading.h" />
     <ClInclude Include="Utils\Types.h" />
   </ItemGroup>
   <ItemGroup>
@@ -34,6 +35,7 @@
     <ClCompile Include="Memory\MemoryLinear.c" />
     <ClCompile Include="Memory\MemoryPool.c" />
     <ClCompile Include="Memory\MemorySlab.c" />
+    <ClCompile Include="Threading\Threading.c" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>18.0</VCProjectVersion>
