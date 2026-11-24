@@ -25,8 +25,10 @@
                         return are ignored by that frame.
         - Rendering happens on one queue that supports graphics, compute and
                         presentation; a device without such a family (or below Vulkan 1.3,
-                        or without the required format/storage support) fails
-                        Renderer_Initialize and the module stays uninitialized.
+                        or without dynamic rendering, synchronization2,
+                        shaderDemoteToHelperInvocation or the required format/storage
+                        support) fails Renderer_Initialize and the module stays
+                        uninitialized.
         - Failures never crash the process: functions return NULL / false / 0.
                         The module is silent; validation-layer messages (optional, see
                         RendererParams.Debug) are the only thing it ever prints. The reason

@@ -172,6 +172,14 @@ static Bool RendererCore_PickPhysicalDevice()
                         RendererCore_RejectAdapter(Properties.deviceName, "dynamic rendering or synchronization2 not supported");
                         continue;
                 }
+                // Alpha tested shaders discard; glslc from recent Vulkan SDKs
+                // compiles discard to OpDemoteToHelperInvocation (SPIR-V 1.6),
+                // whose capability requires this optional Vulkan 1.3 feature.
+                if (!Features13.shaderDemoteToHelperInvocation)
+                {
+                        RendererCore_RejectAdapter(Properties.deviceName, "shaderDemoteToHelperInvocation not supported");
+                        continue;
+                }
                 Vk.GetPhysicalDeviceQueueFamilyProperties(Devices[I], &FamilyCount, Families);
                 if (FamilyCount > RENDERER_ARRAY_COUNT(Families))
                 {
@@ -383,11 +391,15 @@ Bool Renderer_Initialize(const RendererParams* Params)
         QueueInfo.queueCount = 1;
         QueueInfo.pQueuePriorities = &QueuePriority;
 
-        // dynamic rendering and synchronization2 are used by every pass
+        // dynamic rendering and synchronization2 are used by every pass;
+        // shaderDemoteToHelperInvocation is required by the alpha tested
+        // G-buffer variants (discard compiles to OpDemoteToHelperInvocation
+        // with a Vulkan 1.3 target on current glslc versions)
         memset(&Features13, 0, sizeof(Features13));
         Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         Features13.dynamicRendering = VK_TRUE;
         Features13.synchronization2 = VK_TRUE;
+        Features13.shaderDemoteToHelperInvocation = VK_TRUE;
 
         memset(&DeviceInfo, 0, sizeof(DeviceInfo));
         DeviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
