@@ -267,7 +267,8 @@ static STR CrashExceptionName(U32 Code)
 static void CrashCollectModules()
 {
 	HANDLE Snapshot;
-	MODULEENTRY32A Entry;
+	MODULEENTRY32W Entry;
+	C8 ModulePath[MAX_PATH];
 
 	GlobalCrashModuleCount = 0;
 	Snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, 0);
@@ -284,9 +285,14 @@ static void CrashCollectModules()
 			{
 				break;
 			}
+			if (WideCharToMultiByte(CP_UTF8, 0, Entry.szExePath, -1, ModulePath,
+				sizeof(ModulePath), NULL, NULL) == 0)
+			{
+				ModulePath[0] = '\0'; // conversion failed, keep the row but drop the path
+			}
 			GlobalCrashModules[GlobalCrashModuleCount].Base = (U64)(UPointer)Entry.modBaseAddr;
 			GlobalCrashModules[GlobalCrashModuleCount].Size = (U64)Entry.modBaseSize;
-			CrashCopyString(GlobalCrashModules[GlobalCrashModuleCount].Path, Entry.szExePath, MAX_PATH);
+			CrashCopyString(GlobalCrashModules[GlobalCrashModuleCount].Path, ModulePath, MAX_PATH);
 			++GlobalCrashModuleCount;
 		} while (Module32Next(Snapshot, &Entry));
 	}
