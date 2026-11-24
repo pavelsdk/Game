@@ -43,8 +43,11 @@
     <Filter Include="Renderer">
       <UniqueIdentifier>{7C1E4A90-3B6D-4F8E-9A25-D1F0C6B8E421}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Renderer\Shaders">
+    <Filter Include="Shaders">
       <UniqueIdentifier>{4D9B2F17-8E5A-4C63-B7D2-2E8A9F5C1B36}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shaders\Source">
+      <UniqueIdentifier>{8E1A5C3B-1F4E-4A2D-9C6B-5D7EA4F2C918}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
@@ -663,37 +666,46 @@
     <ClInclude Include="Renderer\RendererInternal.h">
       <Filter>Renderer</Filter>
     </ClInclude>
-    <ClInclude Include="Renderer\RendererShaders.h">
-      <Filter>Renderer</Filter>
+    <ClInclude Include="Shaders\Shaders.h">
+      <Filter>Shaders</Filter>
+    </ClInclude>
+    <ClInclude Include="Shaders\ShadersGenerated.h">
+      <Filter>Shaders</Filter>
+    </ClInclude>
+    <ClInclude Include="Shaders\ShadersGeneratedData.h">
+      <Filter>Shaders</Filter>
     </ClInclude>
     <ClInclude Include="Logging\Crash.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <None Include="Renderer\BuildShaders.bat">
-      <Filter>Renderer</Filter>
+    <None Include="Shaders\BuildShaders.bat">
+      <Filter>Shaders</Filter>
     </None>
-    <None Include="Renderer\Shaders\GBuffer.vert">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\GenerateShaders.ps1">
+      <Filter>Shaders</Filter>
     </None>
-    <None Include="Renderer\Shaders\GBuffer.frag">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\Shaders.json">
+      <Filter>Shaders</Filter>
     </None>
-    <None Include="Renderer\Shaders\ClusterBinning.comp">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\Source\GBuffer.vert">
+      <Filter>Shaders\Source</Filter>
     </None>
-    <None Include="Renderer\Shaders\Lighting.comp">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\Source\GBuffer.frag">
+      <Filter>Shaders\Source</Filter>
     </None>
-    <None Include="Renderer\Shaders\Composition.vert">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\Source\ClusterBinning.comp">
+      <Filter>Shaders\Source</Filter>
     </None>
-    <None Include="Renderer\Shaders\Composition.frag">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\Source\Lighting.comp">
+      <Filter>Shaders\Source</Filter>
     </None>
-    <None Include="Renderer\Shaders\GenerateShaders.ps1">
-      <Filter>Renderer\Shaders</Filter>
+    <None Include="Shaders\Source\Composition.vert">
+      <Filter>Shaders\Source</Filter>
+    </None>
+    <None Include="Shaders\Source\Composition.frag">
+      <Filter>Shaders\Source</Filter>
     </None>
     <None Include="ThirdParty\README.md">
       <Filter>ThirdParty</Filter>
@@ -781,8 +793,8 @@
     <ClCompile Include="Renderer\RendererFrame.c">
       <Filter>Renderer</Filter>
     </ClCompile>
-    <ClCompile Include="Renderer\RendererShaders.c">
-      <Filter>Renderer</Filter>
+    <ClCompile Include="Shaders\Shaders.c">
+      <Filter>Shaders</Filter>
     </ClCompile>
     <ClCompile Include="ThirdParty\Miniz\miniz.c">
       <Filter>ThirdParty\Miniz</Filter>

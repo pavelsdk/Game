@@ -1,94 +1,99 @@
 #pragma once
 
 /*
-	Central Renderer Module - Clustered Deferred Renderer over Vulkan 1.3
+        Central Renderer Module - Clustered Deferred Renderer over Vulkan 1.3
 
-	Rules
-	================================================================================
-	- Call Memory_Initialize() first, then Renderer_Initialize(), from the main
-			thread. Renderer_Shutdown() before Memory_Shutdown(). Ui_Initialize()
-			is not needed by the module itself, only before RendererOutput_Create
-			(it binds outputs to live Ui windows).
-	- The whole module is main thread only: initialize, create/destroy meshes
-			and outputs, and run the frame functions from the thread that
-			initialized the module (Vulkan objects, the internal gp and the
-			window module are all used from there).
-	- Every mesh and every output must be destroyed before Renderer_Shutdown();
-			survivors are leaked to the memory module's shutdown report.
-	- One frame is: RendererOutput_BeginFrame (also acquires the swapchain
-			image), any number of RendererOutput_DrawMesh calls, then
-			RendererOutput_EndFrame (records, submits and presents). Missing the
-			EndFrame call of a begun frame, or calling EndFrame twice, is
-			undefined (same rule as a double free).
-	- Lights and camera state are copied during BeginFrame; changes after it
-			return are ignored by that frame.
-	- Rendering happens on one queue that supports graphics, compute and
-			presentation; a device without such a family (or below Vulkan 1.3,
-			or without the required format/storage support) fails
-			Renderer_Initialize and the module stays uninitialized.
-	- Failures never crash the process: functions return NULL / false / 0.
-			The module is silent; validation-layer messages (optional, see
-			RendererParams.Debug) are the only thing it ever prints. The reason
-			Renderer_Initialize failed is available from Renderer_GetLastError().
+        Rules
+        ================================================================================
+        - Call Memory_Initialize() and Shaders_Initialize() first, then
+                        Renderer_Initialize(), from the main thread. Renderer_Shutdown() before
+                        Shaders_Shutdown() and Memory_Shutdown(). Ui_Initialize() is not needed by
+                        the module itself, only before RendererOutput_Create (it binds outputs
+                        to live Ui windows).
+        - The whole module is main thread only: initialize, create/destroy meshes
+                        and outputs, and run the frame functions from the thread that
+                        initialized the module (Vulkan objects, the internal gp and the
+                        window module are all used from there).
+        - Every mesh and every output must be destroyed before Renderer_Shutdown();
+                        survivors are leaked to the memory module's shutdown report.
+        - One frame is: RendererOutput_BeginFrame (also acquires the swapchain
+                        image), any number of RendererOutput_DrawMesh calls, then
+                        RendererOutput_EndFrame (records, submits and presents). Missing the
+                        EndFrame call of a begun frame, or calling EndFrame twice, is
+                        undefined (same rule as a double free).
+        - Lights and camera state are copied during BeginFrame; changes after it
+                        return are ignored by that frame.
+        - Rendering happens on one queue that supports graphics, compute and
+                        presentation; a device without such a family (or below Vulkan 1.3,
+                        or without the required format/storage support) fails
+                        Renderer_Initialize and the module stays uninitialized.
+        - Failures never crash the process: functions return NULL / false / 0.
+                        The module is silent; validation-layer messages (optional, see
+                        RendererParams.Debug) are the only thing it ever prints. The reason
+                        Renderer_Initialize failed is available from Renderer_GetLastError().
 
-	Notes
-	================================================================================
-	- Pipeline per frame: (1) G-buffer pass fills albedo+metallic (RGBA8) and
-			normal+roughness (RGBA16F) plus a D32 depth buffer; (2) a compute
-			pass bins the frame's point lights into a 16x16x16-ish view-space
-			cluster grid; (3) a compute lighting pass reads the G-buffer and
-			evaluates the lights of the pixel's cluster (GGX + Lambert) into an
-			RGBA16F HDR image; (4) a fullscreen pass tone-maps (ACES filmic)
-			into the swapchain image.
-	- The cluster grid is ClusterX x ClusterY x RENDERER_CLUSTER_SLICES with
-			16 pixel tiles and a logarithmic depth split between the camera
-			near and far planes. The cluster bounding boxes are rebuilt (with a
-			short device stall) whenever the output size or the camera near/far
-			planes change; everything else is rebuilt without any stall.
-	- Light binning caps at RENDERER_MAX_CLUSTER_LIGHTS lights per cluster and
-			silently drops the overflow; the light array itself is capped at
-			RENDERER_MAX_LIGHTS and the overflow is dropped the same way.
-	- Vertex data is 32 bytes: Position[3], Normal[3], Uv[2] (all F32), and
-			indices are U32. Mesh uploads run through a 16 MiB staging buffer
-			(tiled in chunks for larger meshes) and block until the copy
-			finishes; create meshes at load time, not per frame.
-	- Each buffer and image owns one dedicated VkDeviceMemory (no suballocation
-			v1); the module never reserves device memory beyond the resources
-			the caller creates.
-	- The Vulkan loader (vulkan-1.dll) is resolved dynamically at
-			Renderer_Initialize; nothing is linked against vulkan-1.lib and the
-			process runs on any machine with the Vulkan runtime (Windows 10+).
-	- Shaders are precompiled SPIR-V, embedded by Kernel\Renderer\
-			BuildShaders.bat from the GLSL sources in Kernel\Renderer\Shaders;
-			see Build below.
-	- RendererOutput_BeginFrame handles window resizing and minimization: a
-			resize recreates the swapchain and the render targets at the next
-			begin, a minimized window skips frames until it is visible again.
-	- Present mode is FIFO (vsync) or MAILBOX when the output asks for no
-			vsync and the surface supports it.
+        Notes
+        ================================================================================
+        - Pipeline per frame: (1) G-buffer pass fills albedo+metallic (RGBA8) and
+                        normal+roughness (RGBA16F) plus a D32 depth buffer; (2) a compute
+                        pass bins the frame's point lights into a 16x16x16-ish view-space
+                        cluster grid; (3) a compute lighting pass reads the G-buffer and
+                        evaluates the lights of the pixel's cluster (GGX + Lambert) into an
+                        RGBA16F HDR image; (4) a fullscreen pass tone-maps (ACES filmic)
+                        into the swapchain image.
+        - The cluster grid is ClusterX x ClusterY x RENDERER_CLUSTER_SLICES with
+                        16 pixel tiles and a logarithmic depth split between the camera
+                        near and far planes. The cluster bounding boxes are rebuilt (with a
+                        short device stall) whenever the output size or the camera near/far
+                        planes change; everything else is rebuilt without any stall.
+        - Light binning caps at RENDERER_MAX_CLUSTER_LIGHTS lights per cluster and
+                        silently drops the overflow; the light array itself is capped at
+                        RENDERER_MAX_LIGHTS and the overflow is dropped the same way.
+        - Vertex data is 32 bytes: Position[3], Normal[3], Uv[2] (all F32), and
+                        indices are U32. Mesh uploads run through a 16 MiB staging buffer
+                        (tiled in chunks for larger meshes) and block until the copy
+                        finishes; create meshes at load time, not per frame.
+        - Each buffer and image owns one dedicated VkDeviceMemory (no suballocation
+                        v1); the module never reserves device memory beyond the resources
+                        the caller creates.
+        - The Vulkan loader (vulkan-1.dll) is resolved dynamically at
+                        Renderer_Initialize; nothing is linked against vulkan-1.lib and the
+                        process runs on any machine with the Vulkan runtime (Windows 10+).
+        - Shaders come from the shaders module (Kernel\Shaders): offline
+                        compiled, embedded SPIR-V, one variant per (shader, flags)
+                        combination declared in Shaders.json. The renderer creates one
+                        G-buffer pipeline per compiled G-buffer variant and picks it per
+                        draw from the mesh flags; nothing is ever compiled at runtime.
+        - RendererOutput_BeginFrame handles window resizing and minimization: a
+                        resize recreates the swapchain and the render targets at the next
+                        begin, a minimized window skips frames until it is visible again.
+        - Present mode is FIFO (vsync) or MAILBOX when the output asks for no
+                        vsync and the surface supports it.
 
-	Build
-	================================================================================
-	- Part of the Kernel project (Kernel\Renderer\Renderer*.c); include
-			Renderer.h and link Kernel.lib / import Kernel.dll.
-	- Needs the Vulkan SDK headers: set the VULKAN_SDK environment variable
-			(e.g. "C:\VulkanSDK\1.3.290.0") so $(VULKAN_SDK)\include is on the
-			include path (already wired into Kernel.vcxproj).
-	- Shaders compile automatically: every Kernel build runs Kernel\Renderer\
-			BuildShaders.bat as a pre-build step. With glslc on the PATH (the
-			Vulkan SDK adds it) it compiles the GLSL sources and writes
-			RendererShaders.h (embedded SPIR-V), rewriting the file only when
-			the content changed so unchanged shaders do not rebuild
-			RendererShaders.c. Without glslc it keeps an already generated
-			header and fails only when none was ever generated; the build
-			error then says to install the SDK.
-	- RendererShaders.c is the only translation unit that includes the
-			generated header.
+        Build
+        ================================================================================
+        - Part of the Kernel project (Kernel\Renderer\Renderer*.c); include
+                        Renderer.h and link Kernel.lib / import Kernel.dll.
+        - Needs the Vulkan SDK headers: set the VULKAN_SDK environment variable
+                        (e.g. "C:\VulkanSDK\1.3.290.0") so $(VULKAN_SDK)\include is on the
+                        include path (already wired into Kernel.vcxproj).
+        - Shaders compile automatically: every Kernel build runs Kernel\Shaders\
+                        BuildShaders.bat as a pre-build step. With glslc on the PATH (the
+                        Vulkan SDK adds it) it compiles the GLSL sources in Kernel\Shaders\
+                        Source for every variant in Kernel\Shaders\Shaders.json and writes
+                        ShadersGenerated.h / ShadersGeneratedData.h, rewriting them only
+                        when the content changed so unchanged shaders do not rebuild
+                        Shaders.c. Without glslc it keeps the generated headers and fails
+                        only when none were ever generated; the build error then says to
+                        install the SDK.
+        - RendererShaders.c is gone: Shaders.c is the only translation unit that
+                        includes the generated SPIR-V database.
 */
 
 #include "../Utils/Types.h"
 
 #include "../Memory/Memory.h"
+#include "../Shaders/Shaders.h"
 #include "../UI/UI.h"
 
 // Cluster tile size in pixels (squares of TILE x TILE pixels share a cluster in x/y).
@@ -120,15 +125,15 @@
 // Mesh vertex layout (32 bytes): Position[3], Normal[3], Uv[2], all F32.
 typedef struct RendererVertex
 {
-	F32 Position[3];
-	F32 Normal[3];
-	F32 Uv[2];
+        F32 Position[3];
+        F32 Normal[3];
+        F32 Uv[2];
 } RendererVertex;
 
 typedef struct RendererParams
 {
-	STR Name; // optional, copied into memory reports ("renderer" when NULL)
-	Bool Debug; // enable the validation layer and a stderr debug messenger when possible
+        STR Name; // optional, copied into memory reports ("renderer" when NULL)
+        Bool Debug; // enable the validation layer and a stderr debug messenger when possible
 } RendererParams;
 
 /* Load the Vulkan loader, create the instance and the device, and create the
@@ -153,12 +158,12 @@ const C8* Renderer_GetLastError();
 // Adapter the module picked at initialization; zeroed when not initialized.
 typedef struct RendererAdapter
 {
-	C8 Name[256]; // device name as the driver reports it
-	U32 VendorId;
-	U32 DeviceId;
-	U32 ApiVersion; // 10 * major + minor-ish packed Vulkan version
-	U32 DriverVersion;
-	U64 DedicatedVideoBytes; // sum of the DEVICE_LOCAL heaps
+        C8 Name[256]; // device name as the driver reports it
+        U32 VendorId;
+        U32 DeviceId;
+        U32 ApiVersion; // 10 * major + minor-ish packed Vulkan version
+        U32 DriverVersion;
+        U64 DedicatedVideoBytes; // sum of the DEVICE_LOCAL heaps
 } RendererAdapter;
 
 void Renderer_GetAdapter(RendererAdapter* Out);
@@ -167,18 +172,21 @@ void Renderer_GetAdapter(RendererAdapter* Out);
 
 typedef struct RendererMeshParams
 {
-	const RendererVertex* Vertices; // required, VertexCount entries
-	U32 VertexCount; // required, > 0
-	const U32* Indices; // required, IndexCount entries
-	U32 IndexCount; // required, > 0
-	F32 BaseColor[3]; // linear albedo, default white when all zero
-	F32 Roughness; // 0..1, clamped, default 0.5 when zero
-	F32 Metallic; // 0..1, clamped, default 0 when zero
+        const RendererVertex* Vertices; // required, VertexCount entries
+        U32 VertexCount; // required, > 0
+        const U32* Indices; // required, IndexCount entries
+        U32 IndexCount; // required, > 0
+        F32 BaseColor[3]; // linear albedo, default white when all zero
+        F32 Roughness; // 0..1, clamped, default 0.5 when zero
+        F32 Metallic; // 0..1, clamped, default 0 when zero
+        ShaderFlags Flags; // ShaderFlag* bits; masked to the flags the G-buffer shader supports
+        F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
 } RendererMeshParams;
 
 /* Upload the vertex and index data (a synchronous staging copy that blocks
 * until the transfer finished) and return the mesh object, or NULL before
-* initialization or on a bad/failed upload. */
+* initialization, on a bad/failed upload, or when the flags (masked to the
+* flags the G-buffer shader supports) match no compiled variant. */
 typedef struct RendererMesh RendererMesh;
 
 RendererMesh* RendererMesh_Create(const RendererMeshParams* Params);
@@ -192,21 +200,21 @@ void RendererMesh_Destroy(RendererMesh* Mesh);
 * direction is vertical), FovY in radians, Vulkan NDC (depth 0..1). */
 typedef struct RendererCamera
 {
-	F32 Position[3];
-	F32 Target[3];
-	F32 FovYRadians;
-	F32 NearZ; // > 0, also drives the cluster depth split
-	F32 FarZ; // > NearZ
+        F32 Position[3];
+        F32 Target[3];
+        F32 FovYRadians;
+        F32 NearZ; // > 0, also drives the cluster depth split
+        F32 FarZ; // > NearZ
 } RendererCamera;
 
 /* Point light in world space. Color is linear, Intensity scales it, Radius is
 * the light's reach (quadratic-ish windowed falloff). */
 typedef struct RendererLight
 {
-	F32 Position[3];
-	F32 Color[3];
-	F32 Intensity;
-	F32 Radius;
+        F32 Position[3];
+        F32 Color[3];
+        F32 Intensity;
+        F32 Radius;
 } RendererLight;
 
 /* Directional "sun" plus ambient; the direction is the way the light travels
@@ -214,19 +222,19 @@ typedef struct RendererLight
 * black sky. SunColor scales like a light's color and intensity combined. */
 typedef struct RendererEnvironment
 {
-	F32 SunDirection[3]; // does not need to be normalized
-	F32 SunColor[3];
-	F32 AmbientColor[3];
-	F32 Exposure; // linear exposure before tone mapping, 1 is neutral
+        F32 SunDirection[3]; // does not need to be normalized
+        F32 SunColor[3];
+        F32 AmbientColor[3];
+        F32 Exposure; // linear exposure before tone mapping, 1 is neutral
 } RendererEnvironment;
 
 // Outputs (one swapchain per engine window)
 
 typedef struct RendererOutputParams
 {
-	UiWindow* Window; // required, must stay alive until RendererOutput_Destroy
-	U32 FramesInFlight; // 0 -> 2, clamped into [1, RENDERER_MAX_FRAMES]
-	Bool Vsync; // FIFO present mode; false prefers MAILBOX when available
+        UiWindow* Window; // required, must stay alive until RendererOutput_Destroy
+        U32 FramesInFlight; // 0 -> 2, clamped into [1, RENDERER_MAX_FRAMES]
+        Bool Vsync; // FIFO present mode; false prefers MAILBOX when available
 } RendererOutputParams;
 
 typedef struct RendererOutput RendererOutput;
@@ -265,13 +273,13 @@ Bool RendererOutput_EndFrame(RendererOutput* Output);
 // Snapshot of the last completed frame (or the last skipped one).
 typedef struct RendererStats
 {
-	U64 FrameCount; // frames presented since the output was created
-	F32 LastCpuFrameMs; // BeginFrame..EndFrame wall time of the last frame
-	U32 DrawCalls; // draws recorded by the last frame
-	U32 LightCount; // lights accepted by the last frame
-	U32 ClusterCount; // clusters of the current grid
-	U32 Width; // current render resolution
-	U32 Height;
+        U64 FrameCount; // frames presented since the output was created
+        F32 LastCpuFrameMs; // BeginFrame..EndFrame wall time of the last frame
+        U32 DrawCalls; // draws recorded by the last frame
+        U32 LightCount; // lights accepted by the last frame
+        U32 ClusterCount; // clusters of the current grid
+        U32 Width; // current render resolution
+        U32 Height;
 } RendererStats;
 
 Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out);

@@ -1,0 +1,38 @@
+{
+    "Flags": [
+        "AlphaTest"
+    ],
+    "Shaders": [
+        {
+            "Name": "GBuffer",
+            "Vertex": "GBuffer.vert",
+            "Fragment": "GBuffer.frag",
+            "Variants": [
+                "",
+                "AlphaTest"
+            ]
+        },
+        {
+            "Name": "ClusterBinning",
+            "Compute": "ClusterBinning.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
+            "Name": "Lighting",
+            "Compute": "Lighting.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
+            "Name": "Composition",
+            "Vertex": "Composition.vert",
+            "Fragment": "Composition.frag",
+            "Variants": [
+                ""
+            ]
+        }
+    ]
+}
