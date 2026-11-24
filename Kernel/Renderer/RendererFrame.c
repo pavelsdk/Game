@@ -353,6 +353,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 	ImageBarriers[0].subresourceRange.layerCount = 1;
 	ImageBarriers[1] = ImageBarriers[0];
 	ImageBarriers[1].image = Output->Normal.Image;
+	ImageBarriers[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	ImageBarriers[2].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 	ImageBarriers[2].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
 	ImageBarriers[2].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
@@ -363,6 +364,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 	ImageBarriers[2].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 	ImageBarriers[2].subresourceRange.levelCount = 1;
 	ImageBarriers[2].subresourceRange.layerCount = 1;
+	ImageBarriers[3].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	ImageBarriers[3].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 	ImageBarriers[3].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
 	ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -373,6 +375,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 	ImageBarriers[3].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	ImageBarriers[3].subresourceRange.levelCount = 1;
 	ImageBarriers[3].subresourceRange.layerCount = 1;
+	ImageBarriers[4].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	ImageBarriers[4].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 	ImageBarriers[4].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 	ImageBarriers[4].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -517,6 +520,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 	ImageBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	ImageBarriers[0].subresourceRange.levelCount = 1;
 	ImageBarriers[0].subresourceRange.layerCount = 1;
+	ImageBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	ImageBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 	ImageBarriers[1].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 	ImageBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -527,6 +531,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 	ImageBarriers[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	ImageBarriers[1].subresourceRange.levelCount = 1;
 	ImageBarriers[1].subresourceRange.layerCount = 1;
+	ImageBarriers[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	ImageBarriers[2].srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 	ImageBarriers[2].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	ImageBarriers[2].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;

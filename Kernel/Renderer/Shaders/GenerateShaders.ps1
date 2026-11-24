@@ -1,5 +1,7 @@
 # Generates RendererShaders.h from the compiled .spv files BuildShaders.bat
-# dropped in -Dir. Each file becomes one const U32 array.
+# dropped in -Dir. Each file becomes one const U32 array. The header is
+# rewritten only when its content really changes, so unchanged shaders do not
+# force a recompile of RendererShaders.c.
 param(
     [Parameter(Mandatory = $true)][string]$Dir,
     [Parameter(Mandatory = $true)][string]$Out
@@ -30,17 +32,17 @@ foreach ($Entry in $Table) {
     $Path = Join-Path $Dir $Entry.File
     $Bytes = [System.IO.File]::ReadAllBytes($Path)
     if ($Bytes.Length -eq 0 -or ($Bytes.Length % 4) -ne 0) {
-        Write-Error "Invalid SPIR-V size for $($Entry.File)"
+        Write-Error "Invalid SPIR-V size for $($Entry.File) ($($Bytes.Length) bytes)"
         exit 1
     }
-    if (($Bytes[0] -bor ($Bytes[1] -shl 8) -bor ($Bytes[2] -shl 16) -bor ($Bytes[3] -shl 24)) -ne 0x07230203) {
-        Write-Error "Bad SPIR-V magic in $($Entry.File)"
+    if ([System.BitConverter]::ToUInt32($Bytes, 0) -ne 0x07230203) {
+        $Head = ($Bytes[0..3] | ForEach-Object { '{0:x2}' -f $_ }) -join ' '
+        Write-Error "Bad SPIR-V magic in $($Entry.File): size $($Bytes.Length) bytes, first 4 bytes: $Head"
         exit 1
     }
     $Words = New-Object System.Collections.Generic.List[string]
     for ($I = 0; $I -lt $Bytes.Length; $I += 4) {
-        $Word = $Bytes[$I] -bor ($Bytes[$I + 1] -shl 8) -bor ($Bytes[$I + 2] -shl 16) -bor ($Bytes[$I + 3] -shl 24)
-        $Words.Add('0x{0:x8}' -f $Word)
+        $Words.Add(('0x{0:x8}' -f [System.BitConverter]::ToUInt32($Bytes, $I)))
     }
     $Lines.Add("static const U32 RendererShader$($Entry.Name)Code[] =")
     $Lines.Add('{')
@@ -52,5 +54,15 @@ foreach ($Entry in $Table) {
     $Lines.Add('')
 }
 
-[System.IO.File]::WriteAllLines((Join-Path (Get-Location) $Out), $Lines)
+$Path = Join-Path (Get-Location) $Out
+$NewText = ($Lines -join "`r`n") + "`r`n"
+if ([System.IO.File]::Exists($Path)) {
+    $OldText = [System.IO.File]::ReadAllText($Path)
+    if ($OldText -eq $NewText) {
+        Write-Host "GenerateShaders.ps1: RendererShaders.h is up to date"
+        exit 0
+    }
+}
+[System.IO.File]::WriteAllText($Path, $NewText)
+Write-Host "GenerateShaders.ps1: wrote RendererShaders.h"
 exit 0

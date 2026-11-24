@@ -71,6 +71,49 @@ static Bool RendererCore_HasInstanceLayer(const C8* Name)
 	return false;
 }
 
+// Bounded string copy (strncpy triggers the /sdl secure-CRT error).
+
+static void RendererCore_CopyString(C8* Dst, const C8* Src, ISize Capacity)
+{
+	ISize I = 0;
+
+	while (I + 1 < Capacity && Src[I] != '\0')
+	{
+		Dst[I] = Src[I];
+		++I;
+	}
+	Dst[I] = '\0';
+}
+
+// Last initialization failure (read through Renderer_GetLastError)
+
+static C8 RendererErrorText[512];
+
+static void RendererCore_SetError(const C8* Text)
+{
+	RendererCore_CopyString(RendererErrorText, Text, (ISize)sizeof(RendererErrorText));
+}
+
+static void RendererCore_SetResultError(const C8* Step, VkResult Result)
+{
+	snprintf(RendererErrorText, sizeof(RendererErrorText), "%s failed (VkResult %d)", Step, (int)Result);
+}
+
+static void RendererCore_RejectAdapter(const C8* Name, const C8* Reason)
+{
+	ISize Length = strlen(RendererErrorText);
+
+	if (Length + 1 < sizeof(RendererErrorText))
+	{
+		snprintf(RendererErrorText + Length, sizeof(RendererErrorText) - Length, "%s%s: %s", Length > 0 ? "; " : "", Name, Reason);
+	}
+}
+
+const C8* Renderer_GetLastError()
+{
+	return RendererErrorText;
+}
+
 // Physical device probing
 
 static Bool RendererCore_FormatSupported(VkFormat Format, VkFormatFeatureFlags Required)
@@ -87,8 +130,10 @@ static Bool RendererCore_PickPhysicalDevice()
 	U32 Count = RENDERER_ARRAY_COUNT(Devices);
 	U32 I;
 
+	RendererErrorText[0] = '\0';
 	if (Vk.EnumeratePhysicalDevices(GlobalRenderer.Instance, &Count, Devices) != VK_SUCCESS || Count == 0)
 	{
+		RendererCore_SetError("no Vulkan physical device is available (is the graphics driver installed?)");
 		return false;
 	}
 	if (Count > RENDERER_ARRAY_COUNT(Devices))
@@ -98,6 +143,8 @@ static Bool RendererCore_PickPhysicalDevice()
 	for (I = 0; I < Count; ++I)
 	{
 		VkPhysicalDeviceProperties Properties;
+		VkPhysicalDeviceVulkan13Features Features13;
+		VkPhysicalDeviceFeatures2 Features2;
 		VkQueueFamilyProperties Families[16];
 		U32 FamilyCount = RENDERER_ARRAY_COUNT(Families);
 		U32 F;
@@ -108,6 +155,21 @@ static Bool RendererCore_PickPhysicalDevice()
 		Vk.GetPhysicalDeviceProperties(Devices[I], &Properties);
 		if (VK_VERSION_MAJOR(Properties.apiVersion) * 100 + VK_VERSION_MINOR(Properties.apiVersion) < 103)
 		{
+			C8 Reason[64];
+
+			snprintf(Reason, sizeof(Reason), "Vulkan %u.%u only, 1.3 required", (unsigned)VK_VERSION_MAJOR(Properties.apiVersion), (unsigned)VK_VERSION_MINOR(Properties.apiVersion));
+			RendererCore_RejectAdapter(Properties.deviceName, Reason);
+			continue;
+		}
+		memset(&Features13, 0, sizeof(Features13));
+		Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+		memset(&Features2, 0, sizeof(Features2));
+		Features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		Features2.pNext = &Features13;
+		Vk.GetPhysicalDeviceFeatures2(Devices[I], &Features2);
+		if (!Features13.dynamicRendering || !Features13.synchronization2)
+		{
+			RendererCore_RejectAdapter(Properties.deviceName, "dynamic rendering or synchronization2 not supported");
 			continue;
 		}
 		Vk.GetPhysicalDeviceQueueFamilyProperties(Devices[I], &FamilyCount, Families);
@@ -118,12 +180,18 @@ static Bool RendererCore_PickPhysicalDevice()
 		for (F = 0; F < FamilyCount; ++F)
 		{
 			if ((Families[F].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)
-				&& Families[F].queueCount > 0)
+				&& Families[F].queueCount > 0
+				&& Vk.GetPhysicalDeviceWin32PresentationSupportKHR(Devices[I], F))
 			{
 				GlobalRenderer.QueueFamily = F;
 				HasQueue = true;
 				break;
 			}
+		}
+		if (!HasQueue)
+		{
+			RendererCore_RejectAdapter(Properties.deviceName, "no graphics + compute queue family that can present");
+			continue;
 		}
 		Vk.GetPhysicalDeviceMemoryProperties(Devices[I], &GlobalRenderer.MemoryProperties);
 		for (M = 0; M < GlobalRenderer.MemoryProperties.memoryTypeCount; ++M)
@@ -135,14 +203,16 @@ static Bool RendererCore_PickPhysicalDevice()
 				break;
 			}
 		}
-		if (!HasQueue || !HasHostMemory)
+		if (!HasHostMemory)
 		{
+			RendererCore_RejectAdapter(Properties.deviceName, "no host visible and coherent memory type");
 			continue;
 		}
 		GlobalRenderer.PhysicalDevice = Devices[I];
 		if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
 			|| !RendererCore_FormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
 		{
+			RendererCore_RejectAdapter(Properties.deviceName, "required color formats are not supported");
 			continue;
 		}
 		GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_UNORM;
@@ -151,14 +221,15 @@ static Bool RendererCore_PickPhysicalDevice()
 			? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D24_UNORM_S8_UINT;
 		if (!RendererCore_FormatSupported(GlobalRenderer.DepthFormat, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
 		{
+			RendererCore_RejectAdapter(Properties.deviceName, "no usable depth format");
 			continue;
 		}
-		strncpy(GlobalRenderer.Adapter.Name, Properties.deviceName, sizeof(GlobalRenderer.Adapter.Name) - 1);
-		GlobalRenderer.Adapter.Name[sizeof(GlobalRenderer.Adapter.Name) - 1] = '\0';
+		RendererCore_CopyString(GlobalRenderer.Adapter.Name, Properties.deviceName, (ISize)sizeof(GlobalRenderer.Adapter.Name));
 		GlobalRenderer.Adapter.VendorId = Properties.vendorID;
 		GlobalRenderer.Adapter.DeviceId = Properties.deviceID;
 		GlobalRenderer.Adapter.ApiVersion = Properties.apiVersion;
 		GlobalRenderer.Adapter.DriverVersion = Properties.driverVersion;
+		RendererErrorText[0] = '\0';
 		return true;
 	}
 	return false;
@@ -174,8 +245,10 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	U32 ExtensionCount = 0;
 	const C8* EnabledLayers[1];
 	U32 LayerCount = 0;
+	const C8* DeviceExtensions[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 	VkInstanceCreateInfo InstanceInfo;
 	VkDebugUtilsMessengerCreateInfoEXT DebugInfo;
+	VkPhysicalDeviceVulkan13Features Features13;
 	VkDeviceQueueCreateInfo QueueInfo;
 	VkDeviceCreateInfo DeviceInfo;
 	VkCommandPoolCreateInfo PoolInfo;
@@ -198,8 +271,10 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	{
 		return true;
 	}
+	RendererErrorText[0] = '\0';
 	if (!Memory_IsInitialized())
 	{
+		RendererCore_SetError("the memory module is not initialized");
 		return false;
 	}
 	memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
@@ -208,11 +283,13 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	GlobalRenderer.Library = LoadLibraryA("vulkan-1.dll");
 	if (GlobalRenderer.Library == NULL)
 	{
+		RendererCore_SetError("vulkan-1.dll could not be loaded (install or update the graphics driver)");
 		return false;
 	}
 	GlobalRenderer.GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(GlobalRenderer.Library, "vkGetInstanceProcAddr");
 	if (GlobalRenderer.GetInstanceProcAddr == NULL || !RendererDispatch_Bootstrap())
 	{
+		RendererCore_SetError("the Vulkan loader does not export the required global commands");
 		FreeLibrary(GlobalRenderer.Library);
 		GlobalRenderer.Library = NULL;
 		return false;
@@ -221,6 +298,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
 		|| Vk.EnumerateInstanceVersion(&Version) != VK_SUCCESS
 		|| VK_VERSION_MAJOR(Version) * 100 + VK_VERSION_MINOR(Version) < 103)
 	{
+		RendererCore_SetError("the Vulkan loader is older than 1.3 (update the Vulkan runtime or the graphics driver)");
 		FreeLibrary(GlobalRenderer.Library);
 		GlobalRenderer.Library = NULL;
 		return false;
@@ -264,22 +342,28 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	Result = Vk.CreateInstance(&InstanceInfo, NULL, &Instance);
 	if (Result != VK_SUCCESS)
 	{
+		RendererCore_SetResultError("vkCreateInstance", Result);
 		FreeLibrary(GlobalRenderer.Library);
 		GlobalRenderer.Library = NULL;
 		return false;
 	}
 	GlobalRenderer.Instance = Instance;
 
-	if (DebugUtils && Vk.CreateDebugUtilsMessengerEXT != NULL)
+	if (!RendererDispatch_LoadInstance())
 	{
-		VkDebugUtilsMessengerEXT Messenger;
-
-		Vk.CreateDebugUtilsMessengerEXT(Instance, &DebugInfo, NULL, &Messenger);
-		GlobalRenderer.DebugMessenger = Messenger;
+		RendererCore_SetError("the Vulkan loader does not export the required instance commands");
+		Vk.DestroyInstance(Instance, NULL);
+		GlobalRenderer.Instance = VK_NULL_HANDLE;
+		FreeLibrary(GlobalRenderer.Library);
+		GlobalRenderer.Library = NULL;
+		return false;
 	}
-
-	if (!RendererDispatch_LoadInstance() || !RendererCore_PickPhysicalDevice())
+	if (!RendererCore_PickPhysicalDevice())
 	{
+		C8 Detail[sizeof(RendererErrorText)];
+
+		RendererCore_CopyString(Detail, RendererErrorText, (ISize)sizeof(Detail));
+		snprintf(RendererErrorText, sizeof(RendererErrorText), "no adapter with Vulkan 1.3, graphics, compute and presentation: %s", Detail);
 		Vk.DestroyInstance(Instance, NULL);
 		GlobalRenderer.Instance = VK_NULL_HANDLE;
 		FreeLibrary(GlobalRenderer.Library);
@@ -293,16 +377,24 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	QueueInfo.queueCount = 1;
 	QueueInfo.pQueuePriorities = &QueuePriority;
 
+	// dynamic rendering and synchronization2 are used by every pass
+	memset(&Features13, 0, sizeof(Features13));
+	Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+	Features13.dynamicRendering = VK_TRUE;
+	Features13.synchronization2 = VK_TRUE;
+
 	memset(&DeviceInfo, 0, sizeof(DeviceInfo));
 	DeviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	DeviceInfo.pNext = &Features13;
 	DeviceInfo.queueCreateInfoCount = 1;
 	DeviceInfo.pQueueCreateInfos = &QueueInfo;
 	DeviceInfo.enabledExtensionCount = 1;
-	DeviceInfo.ppEnabledExtensionNames = (const C8*[]){ VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	DeviceInfo.ppEnabledExtensionNames = DeviceExtensions;
 
 	Result = Vk.CreateDevice(GlobalRenderer.PhysicalDevice, &DeviceInfo, NULL, &Device);
 	if (Result != VK_SUCCESS)
 	{
+		RendererCore_SetResultError("vkCreateDevice", Result);
 		Vk.DestroyInstance(Instance, NULL);
 		GlobalRenderer.Instance = VK_NULL_HANDLE;
 		FreeLibrary(GlobalRenderer.Library);
@@ -313,6 +405,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
 
 	if (!RendererDispatch_LoadDevice())
 	{
+		RendererCore_SetError("the driver does not expose the required Vulkan 1.3 device commands");
 		if (Vk.DestroyDevice)
 		{
 			Vk.DestroyDevice(Device, NULL);
@@ -340,6 +433,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	GlobalRenderer.Gp = MemoryGp_Create(&GpParams);
 	if (GlobalRenderer.Gp == NULL)
 	{
+		RendererCore_SetError("the renderer allocator could not be created");
 		Vk.DestroyDevice(Device, NULL);
 		Vk.DestroyInstance(Instance, NULL);
 		FreeLibrary(GlobalRenderer.Library);
@@ -352,8 +446,11 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	memset(&PoolInfo, 0, sizeof(PoolInfo));
 	PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-	if (Vk.CreateCommandPool(Device, &PoolInfo, NULL, &UploadPool) != VK_SUCCESS)
+	PoolInfo.queueFamilyIndex = GlobalRenderer.QueueFamily;
+	Result = Vk.CreateCommandPool(Device, &PoolInfo, NULL, &UploadPool);
+	if (Result != VK_SUCCESS)
 	{
+		RendererCore_SetResultError("vkCreateCommandPool", Result);
 		MemoryGp_Destroy(GlobalRenderer.Gp);
 		Vk.DestroyDevice(Device, NULL);
 		Vk.DestroyInstance(Instance, NULL);
@@ -367,8 +464,10 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	CommandInfo.commandPool = UploadPool;
 	CommandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	CommandInfo.commandBufferCount = 1;
-	if (Vk.AllocateCommandBuffers(Device, &CommandInfo, &UploadCommand) != VK_SUCCESS)
+	Result = Vk.AllocateCommandBuffers(Device, &CommandInfo, &UploadCommand);
+	if (Result != VK_SUCCESS)
 	{
+		RendererCore_SetResultError("vkAllocateCommandBuffers", Result);
 		Vk.DestroyCommandPool(Device, UploadPool, NULL);
 		MemoryGp_Destroy(GlobalRenderer.Gp);
 		Vk.DestroyDevice(Device, NULL);
@@ -380,8 +479,11 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	}
 	memset(&FenceInfo, 0, sizeof(FenceInfo));
 	FenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	if (Vk.CreateFence(Device, &FenceInfo, NULL, &UploadFence) != VK_SUCCESS)
+	FenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // the first upload waits on it before submitting anything
+	Result = Vk.CreateFence(Device, &FenceInfo, NULL, &UploadFence);
+	if (Result != VK_SUCCESS)
 	{
+		RendererCore_SetResultError("vkCreateFence", Result);
 		Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
 		Vk.DestroyCommandPool(Device, UploadPool, NULL);
 		MemoryGp_Destroy(GlobalRenderer.Gp);
@@ -393,9 +495,11 @@ Bool Renderer_Initialize(const RendererParams* Params)
 		return false;
 	}
 	memset(&Staging, 0, sizeof(Staging));
+	GlobalRenderer.Initialized = 1; // RendererMemory_CreateBuffer refuses to run before this; the failure path below resets the state
 	if (!RendererMemory_CreateBuffer(&Staging, 16 * 1024 * 1024, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
 	{
+		RendererCore_SetError("the 16 MiB upload staging buffer could not be allocated");
 		Vk.DestroyFence(Device, UploadFence, NULL);
 		Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
 		Vk.DestroyCommandPool(Device, UploadPool, NULL);
@@ -415,7 +519,16 @@ Bool Renderer_Initialize(const RendererParams* Params)
 	GlobalRenderer.UploadStagingMemory = Staging.Memory;
 	GlobalRenderer.UploadStagingMapped = Staging.Mapped;
 
-	GlobalRenderer.Initialized = 1;
+	// the persistent messenger needs the instance commands loaded above and cannot fail the module
+	if (DebugUtils && Vk.CreateDebugUtilsMessengerEXT != NULL)
+	{
+		VkDebugUtilsMessengerEXT Messenger = VK_NULL_HANDLE;
+
+		if (Vk.CreateDebugUtilsMessengerEXT(Instance, &DebugInfo, NULL, &Messenger) == VK_SUCCESS)
+		{
+			GlobalRenderer.DebugMessenger = Messenger;
+		}
+	}
 	return true;
 }
 

@@ -1,7 +1,10 @@
 @echo off
 rem Compiles the GLSL sources in Shaders\ with glslc (Vulkan SDK) and writes
-rem RendererShaders.h (embedded SPIR-V). Run once before building the Kernel
-rem project, and again whenever the GLSL sources change.
+rem RendererShaders.h (embedded SPIR-V). The Kernel project runs this before
+rem every build; it rewrites the header only when the shaders really changed,
+rem so unchanged inputs do not force a recompile. Without glslc it keeps an
+rem already generated header (build the project anywhere a committed header
+rem exists) and fails only when nothing was ever generated.
 
 setlocal
 cd /d "%~dp0"
@@ -12,7 +15,14 @@ if errorlevel 1 (
 )
 where glslc >nul 2>nul
 if errorlevel 1 (
-    echo BuildShaders.bat: glslc not found - install the Vulkan SDK and/or set VULKAN_SDK.
+    if exist RendererShaders.h (
+        findstr /m /c:"#error" RendererShaders.h >nul 2>nul
+        if errorlevel 1 (
+            echo BuildShaders.bat: glslc not found, keeping the existing RendererShaders.h
+            exit /b 0
+        )
+    )
+    echo BuildShaders.bat: glslc not found - install the Vulkan SDK and/or set VULKAN_SDK to generate RendererShaders.h.
     exit /b 1
 )
 
@@ -30,5 +40,4 @@ glslc -O --target-env=vulkan1.3 Shaders\Composition.frag -o "%OutDir%\Compositio
 powershell -NoProfile -ExecutionPolicy Bypass -File "Shaders\GenerateShaders.ps1" -Dir "%OutDir%" -Out "RendererShaders.h"
 if errorlevel 1 exit /b 1
 rmdir /s /q "%OutDir%"
-echo BuildShaders.bat: wrote RendererShaders.h
 exit /b 0

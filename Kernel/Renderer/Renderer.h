@@ -28,7 +28,8 @@
 			Renderer_Initialize and the module stays uninitialized.
 	- Failures never crash the process: functions return NULL / false / 0.
 			The module is silent; validation-layer messages (optional, see
-			RendererParams.Debug) are the only thing it ever prints.
+			RendererParams.Debug) are the only thing it ever prints. The reason
+			Renderer_Initialize failed is available from Renderer_GetLastError().
 
 	Notes
 	================================================================================
@@ -73,13 +74,16 @@
 	- Needs the Vulkan SDK headers: set the VULKAN_SDK environment variable
 			(e.g. "C:\VulkanSDK\1.3.290.0") so $(VULKAN_SDK)\include is on the
 			include path (already wired into Kernel.vcxproj).
-	- One-time before building: run Kernel\Renderer\BuildShaders.bat from an
-			"x64 Native Tools Command Prompt for VS" with the Vulkan SDK
-			installed. It compiles the GLSL sources with glslc and writes
-			RendererShaders.h (embedded SPIR-V); the build fails with a clear
-			error until that file exists.
+	- Shaders compile automatically: every Kernel build runs Kernel\Renderer\
+			BuildShaders.bat as a pre-build step. With glslc on the PATH (the
+			Vulkan SDK adds it) it compiles the GLSL sources and writes
+			RendererShaders.h (embedded SPIR-V), rewriting the file only when
+			the content changed so unchanged shaders do not rebuild
+			RendererShaders.c. Without glslc it keeps an already generated
+			header and fails only when none was ever generated; the build
+			error then says to install the SDK.
 	- RendererShaders.c is the only translation unit that includes the
-			generated header; regenerate it whenever the GLSL sources change.
+			generated header.
 */
 
 #include "../Utils/Types.h"
@@ -140,6 +144,11 @@ Bool Renderer_Initialize(const RendererParams* Params);
 void Renderer_Shutdown();
 
 Bool Renderer_IsInitialized();
+
+/* Human readable reason of the last failed Renderer_Initialize (rejected
+* adapters with their reasons, the failing Vulkan call, ...). Empty after a
+* successful initialization. The string stays valid for the process lifetime. */
+const C8* Renderer_GetLastError();
 
 // Adapter the module picked at initialization; zeroed when not initialized.
 typedef struct RendererAdapter

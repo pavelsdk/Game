@@ -17,7 +17,7 @@ layout(std140, set = 0, binding = 0) uniform FrameData
 	vec4 Params; // x: light count, y: exposure, z,w unused
 } Frame;
 
-layout(push_constant) uniform Push
+layout(push_constant) uniform PushData
 {
 	mat4 Model;
 	vec4 BaseColor;

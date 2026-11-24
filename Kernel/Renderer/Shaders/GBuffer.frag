@@ -2,7 +2,7 @@
 
 // G-buffer fragment stage: albedo + metallic, view-space normal + roughness.
 
-layout(push_constant) uniform Push
+layout(push_constant) uniform PushData
 {
 	mat4 Model;
 	vec4 BaseColor;

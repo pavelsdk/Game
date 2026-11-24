@@ -205,27 +205,26 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
 	{
 		return false;
 	}
-	if (Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
-	{
-		return false;
-	}
-	Vk.ResetFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence);
-
-	memset(&BeginInfo, 0, sizeof(BeginInfo));
-	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	if (Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo) != VK_SUCCESS)
-	{
-		return false;
-	}
 	while (Offset < (VkDeviceSize)Size)
 	{
 		VkBufferCopy Region;
 		VkDeviceSize Chunk = (VkDeviceSize)Size - Offset;
 
+		// the previous chunk must be done with the staging buffer (the fence starts signaled)
+		if (Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+		{
+			return false;
+		}
 		if (Chunk > GlobalRenderer.UploadStagingSize)
 		{
 			Chunk = GlobalRenderer.UploadStagingSize;
+		}
+		memset(&BeginInfo, 0, sizeof(BeginInfo));
+		BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		if (Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo) != VK_SUCCESS)
+		{
+			return false;
 		}
 		memcpy(GlobalRenderer.UploadStagingMapped, (const C8*)Src + Offset, (USize)Chunk);
 		memset(&Region, 0, sizeof(Region));
@@ -233,22 +232,26 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
 		Region.dstOffset = DstOffset + Offset;
 		Region.size = Chunk;
 		Vk.CmdCopyBuffer(GlobalRenderer.UploadCommand, GlobalRenderer.UploadStagingBuffer, Dst->Buffer, 1, &Region);
+		if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
+		{
+			return false;
+		}
+		memset(&SubmitInfo, 0, sizeof(SubmitInfo));
+		SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		SubmitInfo.commandBufferCount = 1;
+		SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
+		Vk.ResetFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence);
+		if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence) != VK_SUCCESS)
+		{
+			return false;
+		}
+		if (Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+		{
+			return false;
+		}
 		Offset += Chunk;
 	}
-	if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
-	{
-		return false;
-	}
-
-	memset(&SubmitInfo, 0, sizeof(SubmitInfo));
-	SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	SubmitInfo.commandBufferCount = 1;
-	SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
-	if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence) != VK_SUCCESS)
-	{
-		return false;
-	}
-	return Vk.WaitForFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+	return true;
 }
 
 // Meshes

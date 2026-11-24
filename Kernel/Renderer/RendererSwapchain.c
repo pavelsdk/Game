@@ -312,6 +312,7 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
 	memset(&PoolInfo, 0, sizeof(PoolInfo));
 	PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	PoolInfo.queueFamilyIndex = GlobalRenderer.QueueFamily;
 	if (Vk.CreateCommandPool(GlobalRenderer.Device, &PoolInfo, NULL, &Output->CommandPool) != VK_SUCCESS)
 	{
 		RendererSwapchain_DestroySurface(Output);

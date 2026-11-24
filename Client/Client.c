@@ -109,7 +109,7 @@ int main()
 	RendererArguments.Debug = true;
 	if (!Renderer_Initialize(&RendererArguments))
 	{
-		printf("renderer module failed to initialize (Vulkan 1.3 adapter with graphics, compute and presentation required)\n");
+		printf("renderer module failed to initialize: %s\n", Renderer_GetLastError());
 		Ui_Shutdown();
 		Memory_Shutdown();
 		return 1;

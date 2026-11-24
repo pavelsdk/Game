@@ -403,6 +403,8 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 	DepthStencil.minDepthBounds = 0.0f;
 	DepthStencil.maxDepthBounds = 1.0f;
 	memset(BlendAttachments, 0, sizeof(BlendAttachments));
+	BlendAttachments[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	BlendAttachments[1].colorWriteMask = BlendAttachments[0].colorWriteMask;
 	memset(&ColorBlend, 0, sizeof(ColorBlend));
 	ColorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 	ColorBlend.attachmentCount = 2;
@@ -483,6 +485,9 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 	GraphicsInfo.pNext = &RenderingInfo;
 	GraphicsInfo.stageCount = 2;
 	GraphicsInfo.pStages = CompositionStages;
+	VertexInput.vertexBindingDescriptionCount = 0;
+	VertexInput.vertexAttributeDescriptionCount = 0;
+	GraphicsInfo.pVertexInputState = &VertexInput;
 	GraphicsInfo.pInputAssemblyState = &InputAssembly;
 	GraphicsInfo.pViewportState = &ViewportState;
 	GraphicsInfo.pRasterizationState = &Rasterization;
