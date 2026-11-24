@@ -16,8 +16,8 @@
 
 // Module state
 
-typedef UINT (*UiGetDpiForWindowFn)(HWND Handle);
-typedef HRESULT (*UiGetDpiForMonitorFn)(HMONITOR Handle, U32 Type, U32* DpiX, U32* DpiY);
+typedef UINT(*UiGetDpiForWindowFn)(HWND Handle);
+typedef HRESULT(*UiGetDpiForMonitorFn)(HMONITOR Handle, U32 Type, U32* DpiX, U32* DpiY);
 
 typedef struct UiState
 {
@@ -33,10 +33,22 @@ typedef struct UiState
 
 static UiState GlobalUi;
 
+/* Cursor resource ids in ANSI MAKEINTRESOURCE form: the project builds with
+* the UNICODE character set, so the IDC_ macros expand to the wide variants. */
 static STR UiCursorNames[UiCursorCount] =
 {
-	IDC_ARROW, IDC_IBEAM, IDC_CROSS, IDC_WAIT, IDC_SIZEALL, IDC_SIZENS,
-	IDC_SIZEWE, IDC_SIZENESW, IDC_SIZENWSE, IDC_HAND, IDC_NO, NULL
+	MAKEINTRESOURCEA(32512), // IDC_ARROW
+	MAKEINTRESOURCEA(32513), // IDC_IBEAM
+	MAKEINTRESOURCEA(32514), // IDC_WAIT
+	MAKEINTRESOURCEA(32515), // IDC_CROSS
+	MAKEINTRESOURCEA(32646), // IDC_SIZEALL
+	MAKEINTRESOURCEA(32644), // IDC_SIZENS
+	MAKEINTRESOURCEA(32645), // IDC_SIZEWE
+	MAKEINTRESOURCEA(32643), // IDC_SIZENESW
+	MAKEINTRESOURCEA(32642), // IDC_SIZENWSE
+	MAKEINTRESOURCEA(32649), // IDC_HAND
+	MAKEINTRESOURCEA(32650), // IDC_NO
+	NULL // hidden
 };
 
 struct UiWindow
@@ -116,7 +128,8 @@ static Bool UiFillMonitor(HMONITOR Handle, UiMonitor* Out)
 		return false;
 	}
 	memset(Out, 0, sizeof(UiMonitor));
-	strncpy(Out->Name, Info.szDevice, sizeof(Out->Name) - 1);
+	memcpy(Out->Name, Info.szDevice, sizeof(Out->Name) - 1);
+	Out->Name[sizeof(Out->Name) - 1] = 0;
 	Out->X = Info.rcMonitor.left;
 	Out->Y = Info.rcMonitor.top;
 	Out->Width = Info.rcMonitor.right - Info.rcMonitor.left;
@@ -226,13 +239,13 @@ static Bool UiEnsureClass()
 static void UiApplyDpiAwareness()
 {
 	HMODULE User32 = GetModuleHandleA("user32.dll");
-	BOOL (*SetContext)(void* Context);
+	BOOL(*SetContext)(void* Context);
 
 	if (User32 == NULL)
 	{
 		return;
 	}
-	SetContext = (BOOL (*)(void*))(UPointer)GetProcAddress(User32, "SetProcessDpiAwarenessContext");
+	SetContext = (BOOL(*)(void*))(UPointer)GetProcAddress(User32, "SetProcessDpiAwarenessContext");
 	if (SetContext != NULL && SetContext(UI_DPI_PER_MONITOR_V2))
 	{
 		return;
