@@ -78,6 +78,9 @@
     <ClInclude Include="ThirdParty\Utest\utest.h">
       <Filter>ThirdParty\Utest</Filter>
     </ClInclude>
+    <ClInclude Include="UI\UI.h">
+      <Filter>Hlavičkové soubory</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="ThirdParty\README.md">
@@ -128,6 +131,9 @@
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
     <ClCompile Include="Threading\Threading.c">
+      <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="UI\UI.c">
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
   </ItemGroup>
