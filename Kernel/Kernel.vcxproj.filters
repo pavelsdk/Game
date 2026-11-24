@@ -666,6 +666,9 @@
     <ClInclude Include="Renderer\RendererShaders.h">
       <Filter>Renderer</Filter>
     </ClInclude>
+    <ClInclude Include="Logging\Crash.h">
+      <Filter>Hlavičkové soubory</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="Renderer\BuildShaders.bat">
@@ -783,6 +786,9 @@
     </ClCompile>
     <ClCompile Include="ThirdParty\Miniz\miniz.c">
       <Filter>ThirdParty\Miniz</Filter>
+    </ClCompile>
+    <ClCompile Include="Logging\Crash.c">
+      <Filter>Zdrojové soubory</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

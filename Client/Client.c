@@ -2,6 +2,7 @@
 #include "../Kernel/Memory/Memory.h"
 #include "../Kernel/UI/UI.h"
 #include "../Kernel/Renderer/Renderer.h"
+#include "../Kernel/Logging/Crash.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -80,6 +81,7 @@ int main()
 	RendererEnvironment Environment;
 	RendererLight Lights[CLIENT_LIGHT_COUNT];
 	RendererAdapter Adapter;
+	CrashParams CrashArguments;
 	RendererStats Stats;
 	RendererOutput* Output;
 	RendererMesh* Floor;
@@ -98,6 +100,15 @@ int main()
 		printf("memory module failed to initialize\n");
 		return 1;
 	}
+	memset(&CrashArguments, 0, sizeof(CrashArguments));
+	if (!Crash_Initialize(&CrashArguments))
+	{
+		printf("crash module failed to initialize\n");
+		Memory_Shutdown();
+		return 1;
+	}
+	Crash_Mark("engine startup");
+	// Crash_Test(); // uncomment to verify the crash handler end to end
 	memset(&UiArguments, 0, sizeof(UiArguments));
 	if (!Ui_Initialize(&UiArguments))
 	{
@@ -105,6 +116,7 @@ int main()
 		Memory_Shutdown();
 		return 1;
 	}
+	Crash_Mark("ui module initialized");
 	memset(&RendererArguments, 0, sizeof(RendererArguments));
 	RendererArguments.Debug = true;
 	if (!Renderer_Initialize(&RendererArguments))
@@ -117,6 +129,7 @@ int main()
 	memset(&Adapter, 0, sizeof(Adapter));
 	Renderer_GetAdapter(&Adapter);
 	printf("renderer adapter: %s\n", Adapter.Name);
+	Crash_Mark("renderer module initialized");
 
 	memset(&WindowParams, 0, sizeof(WindowParams));
 	WindowParams.Title = "Phosphor - Clustered Deferred Renderer";
@@ -133,6 +146,7 @@ int main()
 		Memory_Shutdown();
 		return 1;
 	}
+	Crash_Mark("window created");
 
 	memset(&MeshParams, 0, sizeof(MeshParams));
 	MeshParams.Vertices = CubeVertices;
@@ -161,6 +175,7 @@ int main()
 		Memory_Shutdown();
 		return 1;
 	}
+	Crash_Mark("meshes uploaded");
 
 	memset(&OutputParams, 0, sizeof(OutputParams));
 	OutputParams.Window = Window;
@@ -178,6 +193,7 @@ int main()
 		Memory_Shutdown();
 		return 1;
 	}
+	Crash_Mark("renderer output created");
 
 	for (I = 0; I < CLIENT_LIGHT_COUNT; ++I)
 	{
@@ -194,6 +210,7 @@ int main()
 	while (Running)
 	{
 		F32 Orbit;
+		C8 Mark[32];
 
 		Ui_PollEvents();
 		if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit())
@@ -258,15 +275,22 @@ int main()
 				(unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.DrawCalls,
 				Stats.LightCount, Stats.ClusterCount, Stats.Width, Stats.Height);
 		}
+		if ((Frame % 300) == 0)
+		{
+			snprintf(Mark, sizeof(Mark), "frame %llu", (unsigned long long)Frame);
+			Crash_Mark(Mark);
+		}
 		++Frame;
 	}
 
+	Crash_Mark("engine shutdown");
 	RendererOutput_Destroy(Output);
 	RendererMesh_Destroy(Column);
 	RendererMesh_Destroy(Floor);
 	UiWindow_Destroy(Window);
 	Renderer_Shutdown();
 	Ui_Shutdown();
+	Crash_Shutdown();
 	Memory_Shutdown();
 	return 0;
 }

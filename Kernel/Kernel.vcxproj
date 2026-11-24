@@ -21,6 +21,7 @@
   <ItemGroup>
     <ClInclude Include="Kernel.h" />
     <ClInclude Include="FileSystem\FileSystem.h" />
+    <ClInclude Include="Logging\Crash.h" />
     <ClInclude Include="Memory\Memory.h" />
     <ClInclude Include="Memory\MemoryInternal.h" />
     <ClInclude Include="Threading\Threading.h" />
@@ -250,6 +251,7 @@
   <ItemGroup>
     <ClCompile Include="Kernel.c" />
     <ClCompile Include="FileSystem\FileSystem.c" />
+    <ClCompile Include="Logging\Crash.c" />
     <ClCompile Include="Memory\MemoryBuddy.c" />
     <ClCompile Include="Memory\MemoryCore.c" />
     <ClCompile Include="Memory\MemoryGP.c" />
