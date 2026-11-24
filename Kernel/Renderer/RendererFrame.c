@@ -64,7 +64,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
 
         RendererMathLookAt(Uniform->View, Camera->Position, Camera->Target, Up);
         RendererMathPerspective(Uniform->Proj, Camera->FovYRadians, (F32)Output->Width / (F32)Output->Height, Camera->NearZ, Camera->FarZ);
-        RendererMathMultiply(Uniform->ViewProj, Uniform->View, Uniform->Proj);
+        RendererMathMultiply(Uniform->ViewProj, Uniform->Proj, Uniform->View);
         if (!RendererMathInverse(Uniform->InvProj, Uniform->Proj))
         {
                 memset(Uniform->InvProj, 0, sizeof(Uniform->InvProj)); // unreachable for a valid camera
