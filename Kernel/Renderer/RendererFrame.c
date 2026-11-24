@@ -481,8 +481,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
 			PushConstants[21] = Draw->Mesh->Metallic;
 			PushConstants[22] = 0.0f;
 			PushConstants[23] = 0.0f;
-			Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(F32) * 16, PushConstants);
-			Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * 16, sizeof(F32) * 8, PushConstants + 16);
+			Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 24, PushConstants);
 			Vk.CmdBindVertexBuffers(Command, 0, 1, &Draw->Mesh->VertexBuffer.Buffer, &Offset);
 			Vk.CmdBindIndexBuffer(Command, Draw->Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
 			Vk.CmdDrawIndexed(Command, Draw->Mesh->IndexCount, 1, 0, 0, 0);

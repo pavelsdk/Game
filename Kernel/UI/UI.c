@@ -24,8 +24,10 @@ typedef struct UiState
 	volatile long Initialized;
 	MemoryGp* Gp;
 	volatile long ClassRegistered;
+	volatile long Quit;
 	UiGetDpiForWindowFn GetDpiForWindow;
 	UiGetDpiForMonitorFn GetDpiForMonitor;
+	HMODULE Shcore;
 	HCURSOR Cursors[UiCursorCount];
 	HMONITOR Monitors[UI_MAX_MONITORS];
 	U32 MonitorCount;
@@ -39,15 +41,15 @@ static STR UiCursorNames[UiCursorCount] =
 {
 	MAKEINTRESOURCEA(32512), // IDC_ARROW
 	MAKEINTRESOURCEA(32513), // IDC_IBEAM
-	MAKEINTRESOURCEA(32514), // IDC_WAIT
 	MAKEINTRESOURCEA(32515), // IDC_CROSS
+	MAKEINTRESOURCEA(32514), // IDC_WAIT
 	MAKEINTRESOURCEA(32646), // IDC_SIZEALL
-	MAKEINTRESOURCEA(32644), // IDC_SIZENS
-	MAKEINTRESOURCEA(32645), // IDC_SIZEWE
+	MAKEINTRESOURCEA(32645), // IDC_SIZENS
+	MAKEINTRESOURCEA(32644), // IDC_SIZEWE
 	MAKEINTRESOURCEA(32643), // IDC_SIZENESW
 	MAKEINTRESOURCEA(32642), // IDC_SIZENWSE
 	MAKEINTRESOURCEA(32649), // IDC_HAND
-	MAKEINTRESOURCEA(32650), // IDC_NO
+	MAKEINTRESOURCEA(32648), // IDC_NO
 	NULL // hidden
 };
 
@@ -284,6 +286,7 @@ Bool Ui_Initialize(const UiParams* Params)
 	Shcore = LoadLibraryA("shcore.dll");
 	if (Shcore != NULL)
 	{
+		GlobalUi.Shcore = Shcore;
 		GlobalUi.GetDpiForMonitor = (UiGetDpiForMonitorFn)(UPointer)GetProcAddress(Shcore, "GetDpiForMonitor");
 	}
 	for (Cursor = 0; Cursor < UiCursorCount; Cursor++)
@@ -293,6 +296,7 @@ Bool Ui_Initialize(const UiParams* Params)
 			GlobalUi.Cursors[Cursor] = LoadCursorA(NULL, UiCursorNames[Cursor]);
 		}
 	}
+	GlobalUi.Quit = 0;
 	GlobalUi.Initialized = 1;
 	return true;
 }
@@ -307,8 +311,14 @@ void Ui_Shutdown()
 	GlobalUi.Gp = NULL;
 	GlobalUi.MonitorCount = 0;
 	GlobalUi.ClassRegistered = 0;
+	GlobalUi.Quit = 0;
 	GlobalUi.GetDpiForWindow = NULL;
 	GlobalUi.GetDpiForMonitor = NULL;
+	if (GlobalUi.Shcore != NULL)
+	{
+		FreeLibrary(GlobalUi.Shcore);
+		GlobalUi.Shcore = NULL;
+	}
 	memset(GlobalUi.Cursors, 0, sizeof(GlobalUi.Cursors));
 	GlobalUi.Initialized = 0;
 }
@@ -316,6 +326,11 @@ void Ui_Shutdown()
 Bool Ui_IsInitialized()
 {
 	return GlobalUi.Initialized != 0;
+}
+
+Bool Ui_ShouldQuit()
+{
+	return GlobalUi.Quit != 0;
 }
 
 // Message pump
@@ -326,10 +341,13 @@ static void UiPumpOnce()
 
 	while (PeekMessageA(&Msg, NULL, 0, 0, PM_REMOVE))
 	{
-		if (Msg.message != WM_QUIT)
+		if (Msg.message == WM_QUIT)
 		{
-			DispatchMessageA(&Msg);
+			GlobalUi.Quit = 1; // recorded, not dispatched: see Ui_ShouldQuit
+			continue;
 		}
+		TranslateMessage(&Msg); // WM_CHAR is only produced from WM_KEYDOWN by this call
+		DispatchMessageA(&Msg);
 	}
 }
 
@@ -349,6 +367,10 @@ void Ui_WaitEvents(U32 Milliseconds)
 		{
 			WaitMessage();
 			UiPumpOnce();
+			if (GlobalUi.Quit)
+			{
+				return;
+			}
 		}
 	}
 	Deadline = GetTickCount64() + Milliseconds;

@@ -542,8 +542,8 @@ void Renderer_Shutdown()
 		return;
 	}
 	Vk.DeviceWaitIdle(GlobalRenderer.Device);
-	Vk.FreeMemory(GlobalRenderer.Device, GlobalRenderer.UploadStagingMemory, NULL);
 	Vk.DestroyBuffer(GlobalRenderer.Device, GlobalRenderer.UploadStagingBuffer, NULL);
+	Vk.FreeMemory(GlobalRenderer.Device, GlobalRenderer.UploadStagingMemory, NULL);
 	Vk.DestroyFence(GlobalRenderer.Device, GlobalRenderer.UploadFence, NULL);
 	Vk.FreeCommandBuffers(GlobalRenderer.Device, GlobalRenderer.UploadCommandPool, 1, &GlobalRenderer.UploadCommand);
 	Vk.DestroyCommandPool(GlobalRenderer.Device, GlobalRenderer.UploadCommandPool, NULL);

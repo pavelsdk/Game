@@ -123,14 +123,20 @@ static void BuddyUpdateUp(MemoryBuddy* B, U32 Node)
 	}
 }
 
-/* Decommit every committed page inside the free block [off, off+size)
- * (size a power of two >= MEMORY_BUDDY_DECOMMIT_MIN, so the range covers
- * whole pages exclusively). Called with b->lock held. */
+/* Decommit every committed page inside the free block [off, off+size).
+ * The range is rounded to whole pages (start up, end down) so a non page
+ * aligned caller can never decommit a page that is partially live. Called
+ * with b->lock held. */
 static void BuddyDecommitFree(MemoryBuddy* B, U64 Off, U64 Size)
 {
-	ISize FirstPage = (ISize)(Off >> B->PageLog);
-	ISize Pages = (ISize)(Size >> B->PageLog);
+	ISize FirstPage = (ISize)((Off + (U64)GlobalPageSize - 1) >> B->PageLog);
+	ISize Pages = (ISize)(((Off + Size) & ~((U64)GlobalPageSize - 1)) >> B->PageLog) - FirstPage;
 	ISize Pi = 0;
+
+	if (Pages <= 0)
+	{
+		return;
+	}
 
 	while (Pi < Pages)
 	{
@@ -226,13 +232,22 @@ static void BuddyPendingCarve(MemoryBuddy* B, U64 Off, U64 Size)
 
 		B->PendingBytes -= E->Size;
 		*E = B->Pending[--B->PendingCount]; // swap-remove; re-check i
-		if (LeftSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 		{
-			BuddyPendingAdd(B, Off - LeftSize, LeftSize);
-		}
-		if (RightSize >= MEMORY_BUDDY_DECOMMIT_MIN)
-		{
-			BuddyPendingAdd(B, CEnd, RightSize);
+			// tails are re-queued on whole pages only: the partial pages
+			// around the carved range may hold the new live allocation
+			U64 LeftEnd = Off & ~((U64)GlobalPageSize - 1);
+			U64 RightStart = (CEnd + (U64)GlobalPageSize - 1) & ~((U64)GlobalPageSize - 1);
+
+			LeftSize = LeftEnd > E->Off ? LeftEnd - E->Off : 0;
+			RightSize = EEnd > RightStart ? EEnd - RightStart : 0;
+			if (LeftSize >= MEMORY_BUDDY_DECOMMIT_MIN)
+			{
+				BuddyPendingAdd(B, E->Off, LeftSize);
+			}
+			if (RightSize >= MEMORY_BUDDY_DECOMMIT_MIN)
+			{
+				BuddyPendingAdd(B, RightStart, RightSize);
+			}
 		}
 	}
 }
@@ -521,7 +536,7 @@ static Bool BuddyFreeImpl(MemoryBuddy* B, void* P, ISize Size, ISize Alignment, 
 		PoisonLen = Size4;
 		if (CommittedEnd < Off + PoisonLen)
 		{
-			PoisonLen = CommittedEnd - Off;
+			PoisonLen = CommittedEnd > Off ? CommittedEnd - Off : 0; // guard against corrupted commit state
 		}
 		if (PoisonLen != 0)
 		{

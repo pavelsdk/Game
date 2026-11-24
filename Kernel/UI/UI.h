@@ -93,6 +93,11 @@ void Ui_Shutdown();
 
 Bool Ui_IsInitialized();
 
+/* True after any WM_QUIT arrived through the pump (external PostQuitMessage
+* or PostThreadMessage). Ui_WaitEvents(UI_WAIT_INFINITE) also unblocks when
+* this turns true; check it in the frame loop next to UiWindow_ShouldClose. */
+Bool Ui_ShouldQuit();
+
 // Message pump
 
 /* Dispatch every pending message of the calling thread and return when the

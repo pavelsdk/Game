@@ -52,8 +52,8 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
 	}
 	if (Vk.BindBufferMemory(GlobalRenderer.Device, Out->Buffer, Out->Memory, 0) != VK_SUCCESS)
 	{
-		Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 		Vk.DestroyBuffer(GlobalRenderer.Device, Out->Buffer, NULL);
+		Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 		memset(Out, 0, sizeof(*Out));
 		return false;
 	}
@@ -61,8 +61,8 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
 	{
 		if (Vk.MapMemory(GlobalRenderer.Device, Out->Memory, 0, VK_WHOLE_SIZE, 0, &Out->Mapped) != VK_SUCCESS)
 		{
-			Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 			Vk.DestroyBuffer(GlobalRenderer.Device, Out->Buffer, NULL);
+			Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 			memset(Out, 0, sizeof(*Out));
 			return false;
 		}
@@ -81,13 +81,13 @@ void RendererMemory_DestroyBuffer(RendererBuffer* Buffer)
 	{
 		Vk.UnmapMemory(GlobalRenderer.Device, Buffer->Memory);
 	}
-	if (Buffer->Memory != VK_NULL_HANDLE)
-	{
-		Vk.FreeMemory(GlobalRenderer.Device, Buffer->Memory, NULL);
-	}
 	if (Buffer->Buffer != VK_NULL_HANDLE)
 	{
 		Vk.DestroyBuffer(GlobalRenderer.Device, Buffer->Buffer, NULL);
+	}
+	if (Buffer->Memory != VK_NULL_HANDLE)
+	{
+		Vk.FreeMemory(GlobalRenderer.Device, Buffer->Memory, NULL); // freed only after the buffer is gone
 	}
 	memset(Buffer, 0, sizeof(*Buffer));
 }
@@ -146,8 +146,8 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
 	}
 	if (Vk.BindImageMemory(GlobalRenderer.Device, Out->Image, Out->Memory, 0) != VK_SUCCESS)
 	{
-		Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 		Vk.DestroyImage(GlobalRenderer.Device, Out->Image, NULL);
+		Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 		return false;
 	}
 
@@ -162,8 +162,8 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
 	Result = Vk.CreateImageView(GlobalRenderer.Device, &ViewInfo, NULL, &Out->View);
 	if (Result != VK_SUCCESS)
 	{
-		Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 		Vk.DestroyImage(GlobalRenderer.Device, Out->Image, NULL);
+		Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
 		return false;
 	}
 	Out->Format = Format;
@@ -182,13 +182,13 @@ void RendererMemory_DestroyImage(RendererImage* Image)
 	{
 		Vk.DestroyImageView(GlobalRenderer.Device, Image->View, NULL);
 	}
-	if (Image->Memory != VK_NULL_HANDLE)
-	{
-		Vk.FreeMemory(GlobalRenderer.Device, Image->Memory, NULL);
-	}
 	if (Image->Image != VK_NULL_HANDLE)
 	{
 		Vk.DestroyImage(GlobalRenderer.Device, Image->Image, NULL);
+	}
+	if (Image->Memory != VK_NULL_HANDLE)
+	{
+		Vk.FreeMemory(GlobalRenderer.Device, Image->Memory, NULL); // freed only after the image is gone
 	}
 	memset(Image, 0, sizeof(*Image));
 }

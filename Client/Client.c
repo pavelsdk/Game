@@ -195,7 +195,7 @@ int main()
 		F32 Orbit;
 
 		Ui_PollEvents();
-		if (UiWindow_ShouldClose(Window))
+		if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit())
 		{
 			Running = false;
 		}

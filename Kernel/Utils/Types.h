@@ -20,8 +20,8 @@ typedef double F64;
 typedef intptr_t  IPointer;
 typedef uintptr_t UPointer;
 
-typedef size_t    ISize;
-typedef ptrdiff_t USize;
+typedef ptrdiff_t ISize;
+typedef size_t    USize;
 
 typedef char C8;
 typedef const char* STR;

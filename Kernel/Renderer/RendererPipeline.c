@@ -270,7 +270,8 @@ static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 	VkPipelineLayoutCreateInfo Info;
 
 	// both stages declare the whole 96 byte block, so one range must cover it
-	// for both; the per stage vkCmdPushConstants calls stay inside this range
+	// for both; vkCmdPushConstants must then update the full block with both
+	// stage flags (VUID-vkCmdPushConstants-offset-01796)
 	memset(PushRanges, 0, sizeof(PushRanges));
 	PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	PushRanges[0].offset = 0;
@@ -497,6 +498,8 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 	GraphicsInfo.layout = Output->CompositionPipelineLayout;
 	GraphicsInfo.renderPass = VK_NULL_HANDLE;
 	Rasterization.cullMode = VK_CULL_MODE_NONE;
+	DepthStencil.depthTestEnable = VK_FALSE; // the composition pass has no depth attachment
+	DepthStencil.depthWriteEnable = VK_FALSE;
 	Result = Vk.CreateGraphicsPipelines(GlobalRenderer.Device, VK_NULL_HANDLE, 1, &GraphicsInfo, NULL, &Output->CompositionPipeline);
 	Success = Success && Result == VK_SUCCESS;
 
