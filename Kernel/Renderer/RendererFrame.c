@@ -661,11 +661,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (5) light binning: one invocation group per cluster
+        // (5) light binning: one workgroup per tile column. The shader's 16
+        // local invocations are the column's depth slices: it loads each
+        // light once per column, keeps the ones whose depth range reaches a
+        // slice, and runs the sphere-vs-AABB test only for those.
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->BinningPipeline);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 1, 1, &Output->ComputeSets[Output->FrameIndex], 0, NULL);
-        Vk.CmdDispatch(Command, (Output->Cluster.ClusterCount + 63) / 64, 1, 1);
+        Vk.CmdDispatch(Command, Output->Cluster.GridX * Output->Cluster.GridY, 1, 1);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
