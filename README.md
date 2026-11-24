@@ -5,7 +5,8 @@
 ![C](https://img.shields.io/badge/c-%2300599C.svg?style=for-the-badge&logo=c&logoColor=white)
 
 # Phosphor Game engine
-Proprietary modular game engine developed with a focus on performance, scalability, and flexibility. Built around a fully modular architecture, it offers customizable systems, independent components, and a powerful foundation for advanced game development.
+Proprietary modular game engine developed with a focus on performance, scalability, and flexibility. Built around a fully modular architecture, it offers customizable systems, independent components, and a powerful foundation for advanced game development. Uses Clustered Deferred Renderer and PhosphorGI technology.
+Made by and for Confederacy of Indenpendent Game Developers.
 
 # Coding Rules
 When interacting with, modifying, or extending the engine codebase, strictly follow these conventions:
