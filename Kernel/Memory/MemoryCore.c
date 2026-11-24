@@ -546,7 +546,7 @@ void* MemoryMeta_Alloc(ISize Size)
 	U64 NeedCommitted;
 	U8* Out;
 
-	if (Size == 0 || Size > GlobalMemory.MetaSize)
+	if (Size == 0 || Size > (ISize)GlobalMemory.MetaSize)
 	{
 		return NULL;
 	}

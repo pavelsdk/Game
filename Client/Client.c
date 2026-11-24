@@ -120,9 +120,10 @@ int main()
 
 	memset(&WindowParams, 0, sizeof(WindowParams));
 	WindowParams.Title = "Phosphor - Clustered Deferred Renderer";
-	WindowParams.Width = 1600;
+	WindowParams.Width = 1600; // windowed restore size, fullscreen overrides it
 	WindowParams.Height = 900;
-	WindowParams.Flags = UiWindowFlagResizable;
+	WindowParams.Monitor = -1; // monitor the window is on
+	WindowParams.Flags = UiWindowFlagFullscreen;
 	Window = UiWindow_Create(&WindowParams);
 	if (Window == NULL)
 	{

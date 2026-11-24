@@ -10,7 +10,7 @@
 #include <shellapi.h>
 #include <string.h>
 
-#define UI_CLASS_NAME "PhosphorUiWindow"
+#define UI_CLASS_NAME L"PhosphorUiWindow"
 #define UI_DPI_PER_MONITOR_V2 ((void*)(LONG_PTR)-4)
 #define UI_DEFAULT_DPI 96
 
@@ -215,7 +215,7 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
 
 static Bool UiEnsureClass()
 {
-	WNDCLASSEXA Wc;
+	WNDCLASSEXW Wc;
 
 	if (GlobalUi.ClassRegistered)
 	{
@@ -228,7 +228,7 @@ static Bool UiEnsureClass()
 	Wc.hInstance = GetModuleHandleA(NULL);
 	Wc.hCursor = GlobalUi.Cursors[UiCursorArrow];
 	Wc.lpszClassName = UI_CLASS_NAME;
-	if (RegisterClassExA(&Wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+	if (RegisterClassExW(&Wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
 	{
 		return false;
 	}
@@ -339,7 +339,7 @@ static void UiPumpOnce()
 {
 	MSG Msg;
 
-	while (PeekMessageA(&Msg, NULL, 0, 0, PM_REMOVE))
+	while (PeekMessageW(&Msg, NULL, 0, 0, PM_REMOVE))
 	{
 		if (Msg.message == WM_QUIT)
 		{
@@ -347,7 +347,7 @@ static void UiPumpOnce()
 			continue;
 		}
 		TranslateMessage(&Msg); // WM_CHAR is only produced from WM_KEYDOWN by this call
-		DispatchMessageA(&Msg);
+		DispatchMessageW(&Msg);
 	}
 }
 
@@ -406,8 +406,8 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
 	switch (Message)
 	{
 	case WM_NCCREATE:
-		SetWindowLongPtrA(Handle, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTA*)LParam)->lpCreateParams);
-		return DefWindowProcA(Handle, Message, WParam, LParam);
+		SetWindowLongPtrA(Handle, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)LParam)->lpCreateParams);
+		return DefWindowProcW(Handle, Message, WParam, LParam);
 	case WM_CLOSE:
 		if (Window != NULL)
 		{
@@ -420,7 +420,7 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
 		{
 			Window->Handle = NULL;
 		}
-		return DefWindowProcA(Handle, Message, WParam, LParam);
+		return DefWindowProcW(Handle, Message, WParam, LParam);
 	case WM_SIZE:
 		memset(&Event, 0, sizeof(Event));
 		Event.Width = GET_X_LPARAM(LParam);
@@ -652,10 +652,51 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
 	default:
 		break;
 	}
-	return DefWindowProcA(Handle, Message, WParam, LParam);
+	return DefWindowProcW(Handle, Message, WParam, LParam);
 }
 
 // Windows
+
+// The class is registered Unicode, so the title must be wide on creation.
+
+static HWND UiCreateWindowHandle(DWORD ExStyle, DWORD Style, int X, int Y, int Width, int Height, const UiWindowParams* Params, UiWindow* Window)
+{
+	STR Title = (Params->Title != NULL) ? Params->Title : "Phosphor";
+	WCHAR StackTitle[256];
+	WCHAR* WideTitle;
+	HWND Handle;
+	int Length;
+
+	Length = MultiByteToWideChar(CP_ACP, 0, Title, -1, NULL, 0);
+	if (Length < 1)
+	{
+		return NULL;
+	}
+	WideTitle = StackTitle;
+	if ((SIZE_T)Length > sizeof(StackTitle) / sizeof(StackTitle[0]))
+	{
+		WideTitle = (WCHAR*)MemoryGp_Alloc(GlobalUi.Gp, (ISize)sizeof(WCHAR) * (ISize)Length, MemoryTagEngine);
+		if (WideTitle == NULL)
+		{
+			return NULL;
+		}
+	}
+	if (MultiByteToWideChar(CP_ACP, 0, Title, -1, WideTitle, Length) != Length)
+	{
+		if (WideTitle != StackTitle)
+		{
+			MemoryGp_Free(GlobalUi.Gp, WideTitle);
+		}
+		return NULL;
+	}
+	Handle = CreateWindowExW(ExStyle, UI_CLASS_NAME, WideTitle, Style, X, Y, Width, Height,
+		(Params->Owner != NULL) ? Params->Owner->Handle : NULL, NULL, GetModuleHandleA(NULL), Window);
+	if (WideTitle != StackTitle)
+	{
+		MemoryGp_Free(GlobalUi.Gp, WideTitle);
+	}
+	return Handle;
+}
 
 UiWindow* UiWindow_Create(const UiWindowParams* Params)
 {
@@ -732,10 +773,9 @@ UiWindow* UiWindow_Create(const UiWindowParams* Params)
 	Rect.right = Params->Width;
 	Rect.bottom = Params->Height;
 	AdjustWindowRectEx(&Rect, Style, FALSE, ExStyle);
-	Handle = CreateWindowExA(ExStyle, UI_CLASS_NAME, (Params->Title != NULL) ? Params->Title : "Phosphor", Style,
+	Handle = UiCreateWindowHandle(ExStyle, Style,
 		UseDefaultPosition ? CW_USEDEFAULT : (int)(Rect.left + X), UseDefaultPosition ? 0 : (int)(Rect.top + Y),
-		(int)(Rect.right - Rect.left), (int)(Rect.bottom - Rect.top),
-		(Params->Owner != NULL) ? Params->Owner->Handle : NULL, NULL, GetModuleHandleA(NULL), Window);
+		(int)(Rect.right - Rect.left), (int)(Rect.bottom - Rect.top), Params, Window);
 	if (Handle == NULL)
 	{
 		MemoryGp_Free(GlobalUi.Gp, Window);

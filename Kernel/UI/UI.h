@@ -49,8 +49,10 @@
 			the rest are ignored. Ui_GetMonitorCount refreshes the cache,
 			Ui_GetMonitor and UiWindow_GetMonitor read it.
 	- Every window class uses CS_OWNDC, which suits continuous Vulkan
-			presentation. UiWindow_GetHandle exposes the raw HWND for anything
-			this module does not cover.
+			presentation. The class is registered Unicode (RegisterClassExW), so
+			WM_CHAR delivers UTF-16 and the surrogate assembly in
+			UiEventCharacter is reachable. UiWindow_GetHandle exposes the raw
+			HWND for anything this module does not cover.
 
 	Build
 	================================================================================
