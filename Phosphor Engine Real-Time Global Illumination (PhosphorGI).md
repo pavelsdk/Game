@@ -1,0 +1,270 @@
+# Phosphor Engine: Real-Time Global Illumination (PhosphorGI)
+
+Design document · Draft v0.1 · 24 November 2026
+
+Status: proposal. Target: Windows, Vulkan, clustered deferred renderer, C codebase.
+
+## 1. Overview
+
+PhosphorGI adds dynamic diffuse global illumination (bounced light plus sky light) to the Phosphor renderer. It needs no baking, uses little memory, and is meant to cost a few milliseconds or less per frame on mid-range hardware.
+
+It is an independent implementation of ideas published by Gaijin Entertainment for Dagor Engine: the 2019 GDC talk on scalable real-time GI, and the open-source daGI2 library. No Dagor code is copied. Numbers quoted from Dagor are reference values to tune against, not guarantees.
+
+The core idea: keep a coarse, camera-centred, lit model of the world in nested clipmaps. Update it a little each frame from what the G-buffer already sees. Trace rays through it to fill light caches. Let each pixel read its indirect light from those caches.
+
+## 2. Goals and non-goals
+
+**Goals**
+
+- Fully dynamic: time of day, moving lights, destruction and construction update lighting with no bake step.
+- Multiple bounces and sky light, converging over a few frames.
+- Large worlds: cost depends on the camera’s surroundings, not on world size.
+- Scalable: quality presets that trade resolution and update rate, plus a cheap mode for when GPU time is short.
+- No dependency on hardware ray tracing (optional later).
+- Modular: GI lives in its own module behind a small C API.
+
+**Non-goals for v1**
+
+- Glossy or mirror reflections from GI data. Reflections stay with SSR and probes; GI only corrects their brightness.
+- A hardware ray tracing path.
+- Caustics and accurate area-light GI.
+- Instant response to teleports. A short convergence window is accepted.
+
+## 3. References and licensing
+
+- Gaijin Entertainment, GDC 2019: Scalable Real-Time Global Illumination for Large Scenes (also published as a written article on the Enlisted site).
+- Dagor Engine open-source repository, `prog/gameLibs/daGI2` (BSD 3-Clause). Read for ideas and structure only.
+- Related published techniques: DDGI (Majercik et al.), screen-space radiance caching (Wright, 2021), practical voxel GI (Panteleev, 2014), ambient cubes (Valve, 2004).
+
+Policy: implement from this document, not from source files. If any Dagor code or shader text is ever copied, the BSD notice must be kept. Patents are not assessed here and should be reviewed before a commercial release.
+
+## 4. Renderer prerequisites
+
+PhosphorGI assumes these exist in the renderer. Items marked (new) must be added first.
+
+| Requirement | Why it is needed |
+| --- | --- |
+| Deferred G-buffer: depth, normal, albedo, roughness, metalness | Pixel relighting and SDF marking |
+| Motion vectors (new) | Reprojecting probe history |
+| Per-pixel dynamic-object flag (new) | Keeps moving objects out of the static scene |
+| Translucency or foliage channel (new) | Stops sparse grass from darkening the ground below it |
+| Clustered deferred lighting as a compute function that accepts a list of pixels (new) | Relights arbitrary G-buffer pixels in one dispatch |
+| Shadow term readable from compute | Lighting for the surface cache |
+| Sky radiance function (analytic or LUT) | Rays that escape the scene |
+| History textures | Temporal filtering |
+| Compute indirect dispatch and barrier management | Almost every GI pass is compute |
+| Blue-noise texture | Ray jitter without visible patterns |
+
+## 5. Architecture
+
+### 5.1 Data structures
+
+| Structure | Purpose | Layout | Updated |
+| --- | --- | --- | --- |
+| World SDF | Ray tracing | 3D texture clipmap, quantized distance | From G-buffer and static geometry |
+| Albedo scene (optional) | Surface colour at ray hits | 3D texture clipmap | From G-buffer |
+| Surface cache | Lit radiance at hit points | Hashed buffer, 16 B entries | G-buffer feed and requested relights |
+| Radiance grid | Stable, long-range radiance | Probe clipmap, octahedral radiance | Random subset per frame |
+| Irradiance grid | Cheap sampling by pixels and dynamic objects | SH L1 or ambient cube per probe | Derived from radiance |
+| Screen probes | Detailed per-pixel GI | One probe per 16x16 tile, 8x8 octahedral radiance | Every frame |
+| Indirect result | Final indirect light | Per-pixel RGB | Every frame |
+
+### 5.2 Frame flow
+
+1. Move clip origins; refill newly exposed slabs.
+2. Render the G-buffer and shadows.
+3. Feed GI from the G-buffer: mark and carve the SDF, update albedo, refresh surface-cache cells.
+4. Update the radiance grid and irradiance grid.
+5. Place, trace, filter and resolve screen probes. Relight any surface-cache cells the traces requested, then patch the missed texels.
+6. Light the scene, adding GI to the clustered deferred result.
+7. Light transparent and dynamic objects from the irradiance grid.
+
+## 6. Component design
+
+### 6.1 Toroidal clipmaps
+
+- N levels share the same texel dimensions. The voxel size of level i is V0 x 2^i, so detail is fine near the camera and coverage is wide far away.
+- Each level is centred on the camera and snapped to a multiple of its own voxel size. A finer level must lie fully inside the next coarser one.
+- Addressing wraps with modulo. When the camera moves, only the newly exposed slabs (at most three boxes per move) are rewritten. Nothing is copied.
+- Refill new slabs from the coarser level where possible, so finer levels start with sensible data.
+- At the border between levels, blend toward the coarser level over one or two texels to hide seams.
+
+### 6.2 World SDF
+
+The SDF is only a tracing aid. It must give a safe lower bound on the distance to the nearest surface so that sphere tracing never steps through geometry. It does not need to be an exact SDF.
+
+Sources:
+
+- Static geometry (or collision proxies) is rasterized into slabs as they scroll into the clipmap. This covers what is off-screen.
+- Visible G-buffer surfaces mark their voxels as occupied. Use a random subset of pixels each frame.
+- Depth carving clears voxels in front of the visible depth along view rays, so removed or destroyed geometry disappears.
+
+After marking and carving, a few local relaxation passes over dirty regions repair the distance values.
+
+Tracing: sphere trace with a step limit. Step out of the surface at the origin to avoid self-hits. Continue into coarser clips when leaving a level. Vertical resolution may be scaled down (a Dagor default is 0.5) for mostly flat worlds.
+
+### 6.3 Lit surface cache
+
+- Entry (16 B): quantized world position and level as a key, radiance, age and flags.
+- Open-addressing hash with bounded linear probing. Evict by age. Count failed inserts as a statistic.
+- Feed: a limited number of random G-buffer pixels per frame (the 2019 talk used 32768 or fewer) are lit with the pixel-list relight and averaged into their cell with an exponential weight.
+- Requests: a trace hit that finds a missing or stale cell appends a request. The next relight pass lights those cells using cell position, SDF-derived normal and albedo-scene colour.
+- Relighting adds direct light (sun with shadow, clustered lights) plus indirect light from the previous frame’s grid, which gives multiple bounces over time.
+- Refresh: each cell has a small random chance per frame (1 over refresh age) of being relit, so slow lighting changes propagate.
+
+### 6.4 Radiance grid
+
+- A probe stores an 8x8 octahedral radiance map in R11G11B10F. Three clips by default.
+- Selection: each frame processes one batch (1 over B of the probes) of one clip, rotating through clips. Skip probes outside the frustum, inside solids (per the SDF), or recently updated.
+- Trace: every texel of a selected probe traces one jittered ray through the SDF. A hit reads the surface cache. A miss samples a coarser clip, or the sky outside all clips.
+- Blend: new = lerp(history, traced, alpha), where alpha depends on probe age, so new probes converge fast and settled probes stay stable.
+- Irradiance: project each probe to SH L1 or ambient cubes so pixels and dynamic objects can use cheap trilinear sampling.
+- Leak control: offset probes out of solids, weight samples by visibility from the SDF, and shift the filtering position at convex borders.
+
+### 6.5 Screen probes
+
+- Placement: one probe per 16x16 tile at a blue-noise-jittered pixel, storing position, normal and depth. Add adaptive probes in tiles whose pixels deviate from the tile plane, within an allocation budget.
+- Trace: 8x8 octahedral directions (a hemisphere oriented to the normal), jittered per frame. Trace order is a short screen-space ray cast, then the SDF to a distance limit, then the radiance grid.
+- Hits read the surface cache. Misses queue relight requests. After the relight, missed texels are traced again (patched).
+- Temporal: reproject the previous probes using motion vectors and depth, then blend with an age-based alpha. Reset on invalid history.
+- Spatial: two or three edge-aware filter passes weighted by normal, depth and hit distance.
+- Convert to irradiance (SH3 when the octahedral resolution is 8 or higher, otherwise direct integration).
+- Upsample per pixel from the four nearest probes with plane, depth and normal weights. Pixels with no valid probe fall back to the radiance-grid irradiance.
+- Ray budget at 1080p: 120 x 68 = 8,160 base probes x 64 rays = 522,240 rays per frame, before adaptive probes.
+
+### 6.6 Shading integration
+
+- Diffuse indirect = albedo x irradiance, optionally multiplied by SSAO for fine contact detail. Sky light is included in the irradiance.
+- Direct lighting stays in the clustered deferred pass.
+- Specular: GI does not produce glossy reflections. Use irradiance to correct the brightness of reflection probes.
+- Transparent and dynamic objects sample the irradiance grid, blending between neighbouring clips.
+
+### 6.7 Dynamic content and invalidation
+
+- Pixels flagged as dynamic never write into the static SDF, albedo scene or cache. They receive GI from the grid.
+- Destruction and construction: invalidate an axis-aligned box (clear SDF, albedo and cache cells, then refill).
+- Teleport or level change: invalidate everything and refill one clip per frame, coarsest first.
+
+## 7. Pass schedule
+
+| Order | Pass | Type |
+| --- | --- | --- |
+| 1 | Clip update and slab refill | Compute |
+| 2 | Static geometry into SDF slabs | Raster or compute |
+| 3 | G-buffer, shadows | Renderer |
+| 4 | SDF mark and carve, albedo update, cache feed | Compute |
+| 5 | Radiance grid select, trace, blend, irradiance | Compute, indirect |
+| 6 | Screen probe place, trace, relight, patch, filter, irradiance | Compute, indirect |
+| 7 | Clustered deferred resolve with GI applied | Compute or fullscreen |
+| 8 | Transparent and dynamic lighting | Renderer |
+
+Passes 4 to 6 are candidates for the async compute queue in a later milestone.
+
+## 8. Settings and quality scaling
+
+Starting values, loosely based on Dagor defaults and to be tuned on target hardware:
+
+| Setting | Starting value |
+| --- | --- |
+| SDF clips | 5, 128 texels wide, finest voxel 0.15 m, vertical scale 0.5 |
+| Albedo scene clips | 2 |
+| Surface cache | 384K entries (6 MiB), base cell 0.25 m |
+| Radiance grid | 3 clips, 32 probes wide, 8x8 octahedral, 8 update batches |
+| Screen probes | 16 px tiles, 8x8 octahedral, updated every frame |
+| G-buffer feed | up to 32768 pixels per frame |
+
+A single quality value (0 to 1) scales feed pixels, trace distance and filter passes. At 0 the same algorithm runs as cheaply as possible.
+
+## 9. Memory and performance budget
+
+Estimates assume R11G11B10F for radiance, 1 byte per SDF voxel, and a 16-deep grid. They will change as the design firms up.
+
+| Item | Estimate |
+| --- | --- |
+| World SDF (5 clips of 128 x 128 x 64) | about 5 MiB |
+| Radiance grid (32 x 32 x 16 probes, 3 clips, 64 texels, 4 B) | about 12 MiB |
+| Surface cache | 6 MiB |
+| Screen probe radiance at 1080p (per buffer, before adaptive probes) | about 2 MiB |
+
+Reference from the 2019 talk: about 31 MB total, and roughly 0.7 ms (async or one bounce) to 1.6 ms (synchronous multi-bounce) on Xbox One.
+
+Proposed Phosphor targets (not yet measured): at most 3 ms for the full pipeline at 1080p on a mid-range GPU, at most 1.5 ms for the low preset, and under 100 MB of GPU memory.
+
+## 10. Vulkan requirements
+
+- Vulkan 1.2 as a baseline, with synchronization2 barriers where available.
+- Storage-image support for the formats used: R11G11B10\_UFLOAT, R16\_SFLOAT, R16G16B16A16\_SFLOAT, R8\_UNORM, including 3D storage images.
+- `shaderStorageImageReadWithoutFormat` and `shaderStorageImageWriteWithoutFormat`, or explicit formats declared in shaders.
+- Indirect dispatch (`vkCmdDispatchIndirect`) and 32-bit atomics for the hash cache.
+- Optional: a dedicated async compute queue.
+- Query these at startup. If a required capability is missing, fall back to a reduced mode (irradiance grid only) rather than failing.
+
+## 11. Module layout and API
+
+- New module outside the Kernel, for example `Renderer/Gi`, with a C API in the engine’s style.
+- Shaders written in HLSL and compiled to SPIR-V with DXC.
+- Persistent state allocated through the Kernel memory module (general-purpose and pool allocators); per-frame scratch through the linear allocator. Exact calls to be confirmed against the Kernel headers.
+
+API sketch:
+
+```c
+typedef struct GiSettings
+{
+	U8 SdfClips;
+	U16 SdfWidth;
+	F32 SdfVoxelSize;
+	U8 RadianceClips;
+	U32 SurfaceCacheEntries;
+	U8 ScreenProbeTileSize;
+} GiSettings;
+
+Bool Gi_Initialize(const GiSettings* Settings);
+void Gi_Shutdown();
+void Gi_BeginFrame(const GiFrameInfo* Frame);
+void Gi_RecordFeed(VkCommandBuffer Cmd, const GiGBuffer* GBuffer);
+void Gi_RecordTrace(VkCommandBuffer Cmd);
+void Gi_InvalidateBox(const F32* Min, const F32* Max);
+void Gi_InvalidateAll();
+void Gi_SetQuality(F32 Quality);
+```
+
+## 12. Milestones
+
+| Milestone | Scope | Exit criteria |
+| --- | --- | --- |
+| M0 | Renderer prerequisites: motion vectors, dynamic flag, pixel-list relight, history textures, debug overlay | Pixel-list relight matches the full-screen result exactly |
+| M1 | Clipmaps and world SDF | Debug slice view works; sphere-traced debug image matches the scene; camera movement shows no seams |
+| M2 | Radiance and irradiance grid with sky light | One bounce and sky light visible; converges in about a second; no flicker |
+| M3 | Surface cache and multi-bounce | Test room ceiling lit by second and third bounces; cache stats exposed |
+| M4 | Screen probes | Detailed contact GI, stable in motion, inside the cost budget |
+| M5 | Dynamic content, presets, async compute | Destruction, teleport and dynamic objects behave; presets measured |
+| M6 (optional) | Hardware RT tracing, reflection brightness correction | Decided after M5 |
+
+## 13. Risks and mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Light leaking through thin walls | Probe offsets, visibility weights, collision proxies for thin geometry |
+| Flicker and ghosting | Blue noise, age-based alpha, history validation and clamping |
+| SDF only sees visible surfaces | Static geometry rasterization, collision proxies, accept slow convergence for unseen areas |
+| Surface cache exhaustion | Eviction by age, statistics, budget setting |
+| Cost on low-end GPUs | Quality value, lower update rates, reduced mode |
+| Missing storage-image formats | Format fallbacks and startup capability checks |
+| Scope creep | Milestones with explicit exit criteria |
+
+## 14. Debugging and validation
+
+- Debug views: SDF slice, clip bounds, probe positions and radiance, screen probe tiles, cache occupancy heat map, probe age (convergence), GI only and GI off.
+- GPU timers per pass and per-frame statistics (ray counts, cache hit rate, failed inserts).
+- Vulkan validation layers in development builds; RenderDoc captures for pass inspection.
+- Test scenes: Cornell box, corridor with coloured walls, large outdoor area, destruction test.
+- Compare a few fixed views against an offline path-traced reference.
+
+## 15. Open questions
+
+1. What is the minimum supported GPU and Vulkan feature set?
+2. Does the engine have collision meshes for SDF rasterization, or only render meshes?
+3. Mostly flat open worlds or interiors? This sets the vertical SDF scale.
+4. Exposure handling: trace in pre-exposed units or in absolute radiance?
+5. Confirm HLSL through DXC as the shader language.
+6. Should hardware ray tracing be a planned later option?
