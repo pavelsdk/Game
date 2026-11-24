@@ -90,7 +90,10 @@ typedef struct FileSystemFile FileSystemFile;
 
 /* Open Path in one of the FileSystemModeXXX modes. Returns NULL when the
 * file cannot be opened in that mode (e.g. reading a missing file). Append
-* mode positions at the end of the file. */
+* mode writes land at the end of the file by OS semantics (FILE_APPEND_DATA),
+* so appends stay correct even when the file grows between open and write;
+* Seek on an append handle moves the read/Tell position but writes still
+* append. */
 FileSystemFile* FileSystem_Open(STR Path, U32 Mode);
 
 /* Close the OS handle and return the module allocation. Returns false (and

@@ -97,7 +97,7 @@ FileSystemFile* FileSystem_Open(STR Path, U32 Mode)
 		Disposition = CREATE_ALWAYS;
 		break;
 	case FileSystemModeAppend:
-		Access = GENERIC_WRITE;
+		Access = FILE_APPEND_DATA | SYNCHRONIZE; // every write lands at the end
 		Disposition = OPEN_ALWAYS;
 		break;
 	default:
@@ -120,6 +120,7 @@ FileSystemFile* FileSystem_Open(STR Path, U32 Mode)
 	File->Mode = Mode;
 	if (Mode == FileSystemModeAppend)
 	{
+		// informational only: FILE_APPEND_DATA writes land at the end anyway
 		LARGE_INTEGER Zero;
 		Zero.QuadPart = 0;
 		SetFilePointerEx(Handle, Zero, NULL, FILE_END);
@@ -340,29 +341,22 @@ Bool FileSystem_IsDirectory(STR Path)
 
 Bool FileSystem_GetSize(STR Path, ISize* SizeOut)
 {
-	FileSystemFile* File;
-	ISize Size;
+	WIN32_FILE_ATTRIBUTE_DATA Info;
 
 	if (SizeOut)
 	{
 		*SizeOut = 0;
 	}
-	if (Path == NULL || SizeOut == NULL || FileSystem_IsDirectory(Path))
+	if (Path == NULL || SizeOut == NULL)
 	{
 		return false;
 	}
-	File = FileSystem_Open(Path, FileSystemModeRead);
-	if (File == NULL)
+	if (!GetFileAttributesExA(Path, GetFileExInfoStandard, &Info)
+		|| (Info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 	{
 		return false;
 	}
-	Size = FileSystem_Size(File);
-	FileSystem_Close(File);
-	if (Size == 0 && !FileSystem_Exists(Path))
-	{
-		return false;
-	}
-	*SizeOut = Size;
+	*SizeOut = (ISize)((U64)Info.nFileSizeHigh << 32 | Info.nFileSizeLow);
 	return true;
 }
 
@@ -464,8 +458,10 @@ void FileSystem_End(FileSystemIter* Iter)
 
 ISize FileSystem_PathJoin(C8* Dst, ISize DstCap, STR Dir, STR Name)
 {
-	ISize Used = 0;
-	Bool NeedSep;
+	ISize DirLen = 0;
+	ISize NameLen = 0;
+	ISize Total;
+	ISize I;
 
 	if (Dst == NULL || DstCap <= 0)
 	{
@@ -474,33 +470,39 @@ ISize FileSystem_PathJoin(C8* Dst, ISize DstCap, STR Dir, STR Name)
 	Dir = Dir ? Dir : "";
 	Name = Name ? Name : "";
 
-	while (*Dir != '\0')
+	while (Dir[DirLen] != '\0')
 	{
-		if (Used + 1 >= DstCap)
-		{
-			return -1;
-		}
-		Dst[Used++] = *Dir++;
+		++DirLen;
 	}
-	NeedSep = Used > 0 && Dst[Used - 1] != '\\' && Dst[Used - 1] != '/' && *Name != '\0';
-	if (NeedSep)
+	while (Name[NameLen] != '\0')
 	{
-		if (Used + 1 >= DstCap)
-		{
-			return -1;
-		}
-		Dst[Used++] = '\\';
+		++NameLen;
 	}
-	while (*Name != '\0')
+	Total = DirLen + NameLen;
+	if (DirLen > 0 && NameLen > 0
+		&& Dir[DirLen - 1] != '\\' && Dir[DirLen - 1] != '/')
 	{
-		if (Used + 1 >= DstCap)
-		{
-			return -1;
-		}
-		Dst[Used++] = *Name++;
+		++Total; // separator
 	}
-	Dst[Used] = '\0';
-	return Used;
+	if (Total + 1 > DstCap)
+	{
+		return -1; // does not fit: Dst stays untouched
+	}
+	for (I = 0; I < DirLen; ++I)
+	{
+		Dst[I] = Dir[I];
+	}
+	if (Total > DirLen + NameLen)
+	{
+		Dst[DirLen] = '\\';
+		++DirLen;
+	}
+	for (I = 0; I < NameLen; ++I)
+	{
+		Dst[DirLen + I] = Name[I];
+	}
+	Dst[Total] = '\0';
+	return Total;
 }
 
 STR FileSystem_PathFileName(STR Path)
