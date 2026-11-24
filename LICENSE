@@ -2,43 +2,95 @@ PROPRIETARY SOFTWARE – LEGAL NOTICE
 
 Copyright © 2026 Pavel Sedlák. All Rights Reserved.
 
-This software, including but not limited to its source code, object code, architecture, algorithms, designs, documentation, and associated materials (collectively, the "Software"), is proprietary and confidential property of Pavel Sedlák.
+This software, including but not limited to its source code, object code, architecture, algorithms, designs, documentation, and associated materials (collectively, the "Software"), is proprietary and confidential property of Pavel Sedlák, except for Third-Party Components as defined below.
 
 1. Ownership
 
-All intellectual property rights, including copyrights, trade secrets, and other proprietary rights in and to the Software, are owned by or licensed to Pavel Sedlák.
+All intellectual property rights, including copyrights, trade secrets, and other proprietary rights in and to the original portions of the Software are owned by or licensed to Pavel Sedlák.
+
+Nothing in this license transfers ownership of the Software or any intellectual property rights belonging to Pavel Sedlák to any other person or entity.
 
 2. Restrictions on Use
 
-No person or entity may, without prior written authorization:
+No person or entity may, without prior written authorization from Pavel Sedlák:
 
-Copy, reproduce, or distribute the Software or any portion thereof.
-Modify, adapt, translate, or create derivative works.
+Copy, reproduce, or distribute the proprietary portions of the Software or any portion thereof.
+Modify, adapt, translate, or create derivative works of the proprietary portions of the Software.
 Reverse engineer, decompile, or disassemble the Software, except where expressly permitted by applicable law.
-Publish, disclose, sublicense, sell, lease, or otherwise make the Software available to third parties.
-Use the Software for commercial or non-commercial purposes outside the scope of an expressly granted license.
+Publish, disclose, sublicense, sell, lease, or otherwise make the proprietary portions of the Software available to third parties.
+Use the proprietary portions of the Software for commercial or non-commercial purposes outside the scope of an expressly granted license.
+
+These restrictions do not override rights expressly granted under applicable third-party licenses.
 
 3. Confidentiality
 
-The Software and its underlying implementation may contain confidential business information and trade secrets. Unauthorized access, disclosure, or use is strictly prohibited.
+The Software and its underlying implementation may contain confidential business information, proprietary information, and trade secrets.
+
+Unauthorized access, disclosure, copying, or use of such confidential information is prohibited, subject to applicable law and any rights expressly granted under applicable third-party licenses.
 
 4. No License Granted
 
-Access to or possession of this codebase does not constitute a transfer of ownership or grant any license or rights, whether express or implied, except as explicitly authorized in writing by Pavel Sedlák.
+Except for rights expressly granted under applicable third-party licenses, access to or possession of this codebase does not constitute a transfer of ownership or grant any license or rights, whether express or implied, to the proprietary portions of the Software.
 
-5. Disclaimer
+No permission to use, copy, modify, distribute, or otherwise exploit the proprietary portions of the Software is granted unless explicitly authorized in writing by Pavel Sedlák.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW.
+5. Third-Party Software and Dependencies
 
-6. Enforcement
+The Software may include, incorporate, use, or depend on third-party software, libraries, frameworks, packages, tools, modules, or other components (collectively, "Third-Party Components").
 
-Unauthorized copying, distribution, disclosure, modification, or use may result in civil or other legal action, subject to applicable law.
+Such Third-Party Components are not necessarily owned by Pavel Sedlák and may be subject to separate licenses, terms of use, copyright notices, and other legal conditions established by their respective authors, owners, or rights holders.
 
-7. Contact
+The following conditions apply:
 
-For licensing inquiries, permissions, or legal matters, contact:
+Separate Ownership: Third-Party Components remain the intellectual property of their respective authors, owners, or licensors.
+Separate Licensing: The use, modification, distribution, and redistribution of Third-Party Components are governed by their respective license agreements.
+License Compliance: Users must comply with all applicable third-party license terms and conditions.
+Copyright Notices: Required copyright notices, license texts, attribution requirements, and other legal notices must be preserved and complied with where required by the applicable licenses.
+No Ownership Claim: Nothing in this license is intended to claim ownership of third-party software or intellectual property belonging to other rights holders.
+License Documentation: Information about relevant Third-Party Components and their applicable licenses may be provided in accompanying documentation, a THIRD-PARTY-LICENSES file, a NOTICE file, or another designated location within the Software.
+
+In the event of a conflict between this proprietary license and a license governing a Third-Party Component, the applicable third-party license shall govern that component to the extent of the conflict.
+
+The proprietary restrictions contained in this license apply only to the portions of the Software owned by or licensed to Pavel Sedlák and do not grant additional rights over Third-Party Components.
+
+6. Disclaimer of Warranty
+
+THE PROPRIETARY PORTIONS OF THE SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT, TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW.
+
+Third-Party Components are provided subject to the warranties, disclaimers, and limitations contained in their respective licenses.
+
+7. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, PAVEL SEDLÁK SHALL NOT BE LIABLE FOR ANY DAMAGES ARISING OUT OF OR IN CONNECTION WITH THE USE, INABILITY TO USE, MODIFICATION, DISTRIBUTION, OR MISUSE OF THE PROPRIETARY PORTIONS OF THE SOFTWARE.
+
+THIS INCLUDES, WITHOUT LIMITATION, DIRECT, INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR OTHER DAMAGES, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+Nothing in this section excludes or limits liability that cannot legally be excluded or limited under applicable law.
+
+8. Enforcement
+
+Unauthorized copying, distribution, disclosure, modification, or use of the proprietary portions of the Software may result in civil or other legal action, subject to applicable law.
+
+Pavel Sedlák reserves all rights and remedies available under applicable intellectual property and other relevant laws.
+
+9. Governing Law
+
+This license shall be interpreted and applied in accordance with applicable law.
+
+Nothing in this license is intended to exclude mandatory legal protections or rights that cannot be waived under applicable law.
+
+10. Contact
+
+For licensing inquiries, permissions, legal matters, or other questions regarding the proprietary portions of the Software, contact:
 
 Pavel Sedlák
+
 Email: pavelsedlak.cz@gmail.com
 
-NOTICE: This is proprietary and protected software. All rights reserved. Unauthorized use, reproduction, or distribution is prohibited.
+NOTICE:
+
+This software contains proprietary and protected materials owned by or licensed to Pavel Sedlák, as well as potentially incorporated third-party software and libraries governed by their own respective licenses.
+
+All rights to the proprietary portions are reserved. Unauthorized use, reproduction, modification, or distribution of the proprietary portions is prohibited unless expressly authorized in writing or otherwise permitted by applicable law.
+
+Third-party components remain subject to their respective licenses.
