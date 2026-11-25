@@ -33,6 +33,7 @@ Bool Map_Initialize(const MapParams* Params)
         }
         GlobalMap.LastError[0] = '\0';
         GlobalMap.Initialized = 1;
+        MapEntities_RegisterBuiltIns();
         return true;
 }
 
@@ -42,6 +43,7 @@ void Map_Shutdown()
         {
                 return;
         }
+        MapEntities_ReleaseRegistry();
         MemoryGp_Destroy(GlobalMap.Gp);
         GlobalMap.Gp = NULL;
         GlobalMap.Initialized = 0;
@@ -122,6 +124,78 @@ static STR MapGetString(const Map* MapData, U32 Index)
         return MapData->StringData + MapData->StringOffsets[Index];
 }
 
+STR MapInternal_GetString(const Map* MapData, U32 Index)
+{
+        return MapGetString(MapData, Index);
+}
+
+// Render groups (the "group" property of map entities)
+
+U32 MapInternal_InternGroup(Map* MapData, STR Group)
+{
+        U32 I;
+
+        if (MapData == NULL || Group == NULL || Group[0] == '\0')
+        {
+                return 0;
+        }
+        for (I = 0; I < MapData->GroupCount; ++I)
+        {
+                if (strcmp(MapData->Groups[I].Name, Group) == 0)
+                {
+                        return I + 1;
+                }
+        }
+        if (MapData->GroupCount == MapData->GroupCapacity)
+        {
+                MapData->Groups = (MapGroupData*)MapInternal_GrowArray(MapData->Groups,
+                        &MapData->GroupCapacity, (ISize)sizeof(MapGroupData));
+                if (MapData->Groups == NULL)
+                {
+                        return 0;
+                }
+        }
+        snprintf(MapData->Groups[MapData->GroupCount].Name, sizeof(MapData->Groups[0].Name), "%s", Group);
+        MapData->Groups[MapData->GroupCount].Hidden = false;
+        ++MapData->GroupCount;
+        return MapData->GroupCount;
+}
+
+Bool Map_SetGroupVisible(Map* MapData, STR Group, Bool Visible)
+{
+        U32 Id = MapInternal_InternGroup(MapData, Group);
+
+        if (Id == 0)
+        {
+                return false;
+        }
+        MapData->Groups[Id - 1].Hidden = !Visible;
+        return true;
+}
+
+Bool Map_GetGroupVisible(const Map* MapData, STR Group)
+{
+        U32 I;
+
+        if (MapData == NULL || Group == NULL)
+        {
+                return true;
+        }
+        for (I = 0; I < MapData->GroupCount; ++I)
+        {
+                if (strcmp(MapData->Groups[I].Name, Group) == 0)
+                {
+                        return !MapData->Groups[I].Hidden;
+                }
+        }
+        return true; // unknown groups render
+}
+
+Bool Map_GetEntityGroup(const Map* MapData, U32 Entity, STR* Group)
+{
+        return MapData != NULL && Map_FindEntityProperty(MapData, Entity, "group", Group) && Group != NULL && *Group != NULL && (*Group)[0] != '\0';
+}
+
 // Map instance
 
 void Map_Destroy(Map* MapData)
@@ -148,6 +222,49 @@ void Map_GetBounds(const Map* MapData, F32 Min[3], F32 Max[3])
                 Max[1] = MapData ? MapData->Max[1] : 0.0f;
                 Max[2] = MapData ? MapData->Max[2] : 0.0f;
         }
+}
+
+// Material accessors
+
+U32 Map_GetMaterialCount(const Map* MapData)
+{
+        return MapData ? MapData->MaterialCount : 0;
+}
+
+Bool Map_GetMaterial(const Map* MapData, U32 Index, MapMaterialInfo* Out)
+{
+        if (MapData == NULL || Out == NULL || Index >= MapData->MaterialCount)
+        {
+                return false;
+        }
+        Out->Name = MapGetString(MapData, MapData->Materials[Index].Name);
+        memcpy(Out->BaseColor, MapData->Materials[Index].BaseColor, sizeof(Out->BaseColor));
+        Out->Roughness = MapData->Materials[Index].Roughness;
+        Out->Metallic = MapData->Materials[Index].Metallic;
+        Out->Alpha = MapData->Materials[Index].Alpha;
+        Out->Flags = MapData->Materials[Index].Flags;
+        Out->Diffuse = MapGetString(MapData, MapData->Materials[Index].Diffuse);
+        Out->Normal = MapGetString(MapData, MapData->Materials[Index].Normal);
+        Out->RoughnessMetallic = MapGetString(MapData, MapData->Materials[Index].RoughnessMetallic);
+        return true;
+}
+
+Bool Map_FindMaterial(const Map* MapData, STR Name, MapMaterialInfo* Out)
+{
+        U32 I;
+
+        if (MapData == NULL || Name == NULL)
+        {
+                return false;
+        }
+        for (I = 0; I < MapData->MaterialCount; ++I)
+        {
+                if (strcmp(MapGetString(MapData, MapData->Materials[I].Name), Name) == 0)
+                {
+                        return Map_GetMaterial(MapData, I, Out);
+                }
+        }
+        return false;
 }
 
 U32 Map_GetMeshCount(const Map* MapData)
@@ -178,6 +295,65 @@ U32 Map_GetEntityCount(const Map* MapData)
         return MapData ? MapData->EntityCount : 0;
 }
 
+// Entity properties
+
+U32 Map_GetEntityPropertyCount(const Map* MapData, U32 Entity)
+{
+        if (MapData == NULL || Entity >= MapData->EntityCount)
+        {
+                return 0;
+        }
+        return MapData->Entities[Entity].PropertyCount;
+}
+
+Bool Map_GetEntityProperty(const Map* MapData, U32 Entity, U32 Property, STR* Key, STR* Value)
+{
+        const MapEntityData* EntityData;
+
+        if (MapData == NULL || Entity >= MapData->EntityCount)
+        {
+                return false;
+        }
+        EntityData = &MapData->Entities[Entity];
+        if (Property >= EntityData->PropertyCount)
+        {
+                return false;
+        }
+        if (Key)
+        {
+                *Key = MapGetString(MapData, MapData->Properties[EntityData->PropertyFirst + Property].Key);
+        }
+        if (Value)
+        {
+                *Value = MapGetString(MapData, MapData->Properties[EntityData->PropertyFirst + Property].Value);
+        }
+        return true;
+}
+
+Bool Map_FindEntityProperty(const Map* MapData, U32 Entity, STR Key, STR* Value)
+{
+        const MapEntityData* EntityData;
+        U32 I;
+
+        if (MapData == NULL || Entity >= MapData->EntityCount || Key == NULL)
+        {
+                return false;
+        }
+        EntityData = &MapData->Entities[Entity];
+        for (I = 0; I < EntityData->PropertyCount; ++I)
+        {
+                if (strcmp(MapGetString(MapData, MapData->Properties[EntityData->PropertyFirst + I].Key), Key) == 0)
+                {
+                        if (Value)
+                        {
+                                *Value = MapGetString(MapData, MapData->Properties[EntityData->PropertyFirst + I].Value);
+                        }
+                        return true;
+                }
+        }
+        return false;
+}
+
 Bool Map_GetEntity(const Map* MapData, U32 Index, MapEntityInfo* Out)
 {
         if (MapData == NULL || Out == NULL || Index >= MapData->EntityCount)
@@ -194,16 +370,23 @@ Bool Map_GetEntity(const Map* MapData, U32 Index, MapEntityInfo* Out)
 
 U32 Map_GetLightCount(const Map* MapData)
 {
-        return MapData ? MapData->LightCount : 0;
+        return MapData ? MapData->LightCount + MapData->DynamicLightCount : 0;
 }
 
 Bool Map_GetLight(const Map* MapData, U32 Index, RendererLight* Out)
 {
-        if (MapData == NULL || Out == NULL || Index >= MapData->LightCount)
+        if (MapData == NULL || Out == NULL || Index >= MapData->LightCount + MapData->DynamicLightCount)
         {
                 return false;
         }
-        *Out = MapData->Lights[Index];
+        if (Index < MapData->LightCount)
+        {
+                *Out = MapData->Lights[Index];
+        }
+        else
+        {
+                *Out = MapData->DynamicLights[Index - MapData->LightCount];
+        }
         return true;
 }
 
@@ -238,6 +421,65 @@ Bool Map_FindTrigger(const Map* MapData, STR Name, MapTriggerInfo* Out)
                 if (strcmp(MapGetString(MapData, MapData->Triggers[I].Name), Name) == 0)
                 {
                         return Map_GetTrigger(MapData, I, Out);
+                }
+        }
+        return false;
+}
+
+// Trigger properties
+
+U32 Map_GetTriggerPropertyCount(const Map* MapData, U32 Trigger)
+{
+        if (MapData == NULL || Trigger >= MapData->TriggerCount)
+        {
+                return 0;
+        }
+        return MapData->Triggers[Trigger].PropertyCount;
+}
+
+Bool Map_GetTriggerProperty(const Map* MapData, U32 Trigger, U32 Property, STR* Key, STR* Value)
+{
+        const MapTriggerData* TriggerData;
+
+        if (MapData == NULL || Trigger >= MapData->TriggerCount)
+        {
+                return false;
+        }
+        TriggerData = &MapData->Triggers[Trigger];
+        if (Property >= TriggerData->PropertyCount)
+        {
+                return false;
+        }
+        if (Key)
+        {
+                *Key = MapGetString(MapData, MapData->Properties[TriggerData->PropertyFirst + Property].Key);
+        }
+        if (Value)
+        {
+                *Value = MapGetString(MapData, MapData->Properties[TriggerData->PropertyFirst + Property].Value);
+        }
+        return true;
+}
+
+Bool Map_FindTriggerProperty(const Map* MapData, U32 Trigger, STR Key, STR* Value)
+{
+        const MapTriggerData* TriggerData;
+        U32 I;
+
+        if (MapData == NULL || Trigger >= MapData->TriggerCount || Key == NULL)
+        {
+                return false;
+        }
+        TriggerData = &MapData->Triggers[Trigger];
+        for (I = 0; I < TriggerData->PropertyCount; ++I)
+        {
+                if (strcmp(MapGetString(MapData, MapData->Properties[TriggerData->PropertyFirst + I].Key), Key) == 0)
+                {
+                        if (Value)
+                        {
+                                *Value = MapGetString(MapData, MapData->Properties[TriggerData->PropertyFirst + I].Value);
+                        }
+                        return true;
                 }
         }
         return false;
@@ -282,11 +524,21 @@ Bool Map_FindSpawn(const Map* MapData, STR Name, MapSpawnInfo* Out)
 
 static void MapDrawEntity(const Map* MapData, RendererOutput* Output, U32 Entity)
 {
-        RendererMesh* Handle = MapData->Meshes[MapData->Entities[Entity].Mesh].Handle;
+        const MapEntityData* Data = &MapData->Entities[Entity];
+        const MapMeshData* Mesh = &MapData->Meshes[Data->Mesh];
+        RendererMesh* Handle = Mesh->Handle;
 
+        if (Mesh->NoDraw) // the engine nodraw material: solid but invisible
+        {
+                return;
+        }
+        if (Data->GroupId != 0 && MapData->Groups[Data->GroupId - 1].Hidden)
+        {
+                return;
+        }
         if (Handle)
         {
-                RendererOutput_DrawMesh(Output, Handle, MapData->Entities[Entity].Transform);
+                RendererOutput_DrawMesh(Output, Handle, Data->Transform);
         }
 }
 
@@ -726,6 +978,10 @@ void MapBuilder_Destroy(MapBuilder* Builder)
         {
                 MemoryGp_Free(MapInternal_Gp(), Builder->Meshes);
         }
+        if (Builder->Materials)
+        {
+                MemoryGp_Free(MapInternal_Gp(), Builder->Materials);
+        }
         if (Builder->Entities)
         {
                 MemoryGp_Free(MapInternal_Gp(), Builder->Entities);
@@ -742,7 +998,56 @@ void MapBuilder_Destroy(MapBuilder* Builder)
         {
                 MemoryGp_Free(MapInternal_Gp(), Builder->Spawns);
         }
+        if (Builder->PropertyPairs)
+        {
+                MemoryGp_Free(MapInternal_Gp(), Builder->PropertyPairs);
+        }
         MemoryGp_Free(MapInternal_Gp(), Builder);
+}
+
+Bool MapBuilder_AddMaterial(MapBuilder* Builder, const MapMaterialDefinition* Params, U32* IndexOut)
+{
+        MapBuilderMaterial* Entry;
+        U32 Name;
+
+        if (Builder == NULL || Params == NULL)
+        {
+                return false;
+        }
+        Name = MapBuilderAddString(Builder, Params->Name);
+        if (Name == (U32)-1)
+        {
+                return false;
+        }
+        if (Builder->MaterialCount == Builder->MaterialCapacity)
+        {
+                Builder->Materials = (MapBuilderMaterial*)MapInternal_GrowArray(Builder->Materials, &Builder->MaterialCapacity, (ISize)sizeof(MapBuilderMaterial));
+                if (Builder->Materials == NULL)
+                {
+                        return false;
+                }
+        }
+        Entry = &Builder->Materials[Builder->MaterialCount];
+        memset(Entry, 0, sizeof(*Entry));
+        Entry->Name = Name;
+        Entry->Flags = Params->Flags;
+        Entry->Diffuse = MapBuilderAddString(Builder, Params->Diffuse);
+        Entry->Normal = MapBuilderAddString(Builder, Params->Normal);
+        Entry->RoughnessMetallic = MapBuilderAddString(Builder, Params->RoughnessMetallic);
+        if (Entry->Diffuse == (U32)-1 || Entry->Normal == (U32)-1 || Entry->RoughnessMetallic == (U32)-1)
+        {
+                return false;
+        }
+        memcpy(Entry->BaseColor, Params->BaseColor, sizeof(Entry->BaseColor));
+        Entry->Roughness = Params->Roughness;
+        Entry->Metallic = Params->Metallic;
+        Entry->Alpha = Params->Alpha;
+        if (IndexOut)
+        {
+                *IndexOut = Builder->MaterialCount;
+        }
+        ++Builder->MaterialCount;
+        return true;
 }
 
 Bool MapBuilder_AddMesh(MapBuilder* Builder, const MapMeshDefinition* Params, U32* IndexOut)
@@ -751,7 +1056,8 @@ Bool MapBuilder_AddMesh(MapBuilder* Builder, const MapMeshDefinition* Params, U3
         U32 Name;
         U32 I;
 
-        if (Builder == NULL || Params == NULL || Params->Vertices == NULL || Params->VertexCount == 0
+        if (Builder == NULL || Params == NULL || Params->Material >= Builder->MaterialCount
+                || Params->Vertices == NULL || Params->VertexCount == 0
                 || Params->Indices == NULL || Params->IndexCount == 0)
         {
                 return false;
@@ -795,11 +1101,7 @@ Bool MapBuilder_AddMesh(MapBuilder* Builder, const MapMeshDefinition* Params, U3
         memcpy(Entry->Vertices, Params->Vertices, (USize)Params->VertexCount * sizeof(RendererVertex));
         memcpy(Entry->Indices, Params->Indices, (USize)Params->IndexCount * sizeof(U32));
         Entry->Name = Name;
-        Entry->Flags = Params->Flags;
-        memcpy(Entry->BaseColor, Params->BaseColor, sizeof(Entry->BaseColor));
-        Entry->Roughness = Params->Roughness;
-        Entry->Metallic = Params->Metallic;
-        Entry->Alpha = Params->Alpha;
+        Entry->Material = Params->Material;
         Entry->VertexCount = Params->VertexCount;
         Entry->IndexCount = Params->IndexCount;
         if (IndexOut)
@@ -810,10 +1112,55 @@ Bool MapBuilder_AddMesh(MapBuilder* Builder, const MapMeshDefinition* Params, U3
         return true;
 }
 
+/* Intern the key/value pairs of one definition into the flat property
+* storage; FirstOut receives the start index the definition records. */
+
+static Bool MapBuilderAddProperties(MapBuilder* Builder, const MapPropertyDefinition* Properties, U32 Count, U32* FirstOut)
+{
+        U32 First;
+        U32 I;
+
+        if (Count == 0)
+        {
+                *FirstOut = 0;
+                return true;
+        }
+        if (Properties == NULL)
+        {
+                return false;
+        }
+        while (Builder->PropertyCount + Count > Builder->PropertyCapacity)
+        {
+                Builder->PropertyPairs = (MapBuilderProperty*)MapInternal_GrowArray(Builder->PropertyPairs,
+                        &Builder->PropertyCapacity, (ISize)sizeof(MapBuilderProperty));
+                if (Builder->PropertyPairs == NULL)
+                {
+                        return false;
+                }
+        }
+        First = Builder->PropertyCount;
+        for (I = 0; I < Count; ++I)
+        {
+                U32 Key = MapBuilderAddString(Builder, Properties[I].Key);
+                U32 Value = MapBuilderAddString(Builder, Properties[I].Value);
+
+                if (Key == (U32)-1 || Value == (U32)-1)
+                {
+                        return false; // the interned strings are freed by the builder destroy
+                }
+                Builder->PropertyPairs[First + I].Key = Key;
+                Builder->PropertyPairs[First + I].Value = Value;
+        }
+        Builder->PropertyCount += Count;
+        *FirstOut = First;
+        return true;
+}
+
 Bool MapBuilder_AddEntity(MapBuilder* Builder, const MapEntityDefinition* Params, U32* IndexOut)
 {
         MapBuilderEntity* Entry;
         U32 Name;
+        U32 PropertyFirst;
         U32 I;
 
         if (Builder == NULL || Params == NULL || Params->Mesh >= Builder->MeshCount)
@@ -826,6 +1173,10 @@ Bool MapBuilder_AddEntity(MapBuilder* Builder, const MapEntityDefinition* Params
                 {
                         return false;
                 }
+        }
+        if (!MapBuilderAddProperties(Builder, Params->Properties, Params->PropertyCount, &PropertyFirst))
+        {
+                return false;
         }
         Name = MapBuilderAddString(Builder, Params->Name);
         if (Name == (U32)-1)
@@ -843,6 +1194,8 @@ Bool MapBuilder_AddEntity(MapBuilder* Builder, const MapEntityDefinition* Params
         Entry = &Builder->Entities[Builder->EntityCount];
         Entry->Mesh = Params->Mesh;
         Entry->Name = Name;
+        Entry->PropertyFirst = PropertyFirst;
+        Entry->PropertyCount = Params->PropertyCount;
         memcpy(Entry->Transform, Params->Transform, sizeof(Entry->Transform));
         if (IndexOut)
         {
@@ -883,8 +1236,13 @@ Bool MapBuilder_AddTrigger(MapBuilder* Builder, const MapTriggerDefinition* Para
         MapBuilderTrigger* Entry;
         U32 Name;
         U32 Data;
+        U32 PropertyFirst;
 
         if (Builder == NULL || Params == NULL)
+        {
+                return false;
+        }
+        if (!MapBuilderAddProperties(Builder, Params->Properties, Params->PropertyCount, &PropertyFirst))
         {
                 return false;
         }
@@ -909,6 +1267,8 @@ Bool MapBuilder_AddTrigger(MapBuilder* Builder, const MapTriggerDefinition* Para
         Entry = &Builder->Triggers[Builder->TriggerCount];
         Entry->Name = Name;
         Entry->Data = Data;
+        Entry->PropertyFirst = PropertyFirst;
+        Entry->PropertyCount = Params->PropertyCount;
         memcpy(Entry->Min, Params->Min, sizeof(Entry->Min));
         memcpy(Entry->Max, Params->Max, sizeof(Entry->Max));
         if (IndexOut)
@@ -951,6 +1311,107 @@ Bool MapBuilder_AddSpawn(MapBuilder* Builder, const MapSpawnDefinition* Params, 
         }
         ++Builder->SpawnCount;
         return true;
+}
+
+/* Place one entity template the Source way: light classes compile into the
+* light table, player start classes into the spawn table, every other class
+* becomes a map entity that carries "classname" and the merged properties
+* (Mesh is the geometry brush or instance it is placed on, ignored for the
+* compiled categories). */
+Bool MapBuilder_AddClassEntity(MapBuilder* Builder, STR ClassName, STR Name, const F32 Transform[16], U32 Mesh, const MapPropertyDefinition* Extra, U32 ExtraCount)
+{
+        MapEntityClassInfo Info;
+        MapPropertyDefinition* Merged = NULL;
+        U32 MergedCount = 0;
+        U32 Capacity;
+        U32 I;
+        Bool Ok = false;
+
+        if (Builder == NULL || ClassName == NULL || Transform == NULL)
+        {
+                return false;
+        }
+        if (!MapEntities_FindClass(ClassName, &Info))
+        {
+                MapInternal_SetError("entity class '%s' is not registered", ClassName);
+                return false;
+        }
+        if (Extra == NULL && ExtraCount != 0)
+        {
+                return false;
+        }
+        if (Info.Category == MapEntityCategoryLight)
+        {
+                RendererLight Light;
+
+                if (!MapEntities_CompileLight(ClassName, Extra, ExtraCount, &Transform[12], &Light))
+                {
+                        return false;
+                }
+                Ok = MapBuilder_AddLight(Builder, &Light, NULL);
+                goto Cleanup;
+        }
+        if (Info.Category == MapEntityCategoryPlayer)
+        {
+                MapSpawnDefinition Spawn;
+                STR Value = NULL;
+
+                memset(&Spawn, 0, sizeof(Spawn));
+                Spawn.Name = Name;
+                Spawn.Position[0] = Transform[12];
+                Spawn.Position[1] = Transform[13];
+                Spawn.Position[2] = Transform[14];
+                Spawn.Yaw = 0.0f;
+                if (MapEntities_FindClassProperty(ClassName, "yaw", &Value))
+                {
+                        Spawn.Yaw = (F32)strtod(Value, NULL);
+                }
+                Ok = MapBuilder_AddSpawn(Builder, &Spawn, NULL);
+                goto Cleanup;
+        }
+        if (Mesh >= Builder->MeshCount)
+        {
+                MapInternal_SetError("entity class '%s' needs a valid mesh index", ClassName);
+                return false;
+        }
+        Capacity = Info.PropertyCount + ExtraCount + 1;
+        Merged = (MapPropertyDefinition*)MemoryGp_Alloc(MapInternal_Gp(),
+                (ISize)Capacity * (ISize)sizeof(MapPropertyDefinition), MemoryTagTemp);
+        if (Merged == NULL)
+        {
+                MapInternal_SetError("class entity allocation failed");
+                return false;
+        }
+        if (!MapEntities_CompileProperties(ClassName, Extra, ExtraCount, Merged + 1, Capacity - 1, &MergedCount))
+        {
+                goto Cleanup;
+        }
+        Merged[0].Key = "classname";
+        Merged[0].Value = Info.Name;
+        for (I = 0; I < MergedCount; ++I) // drop a duplicated classname override
+        {
+                if (strcmp(Merged[1 + I].Key, "classname") == 0)
+                {
+                        memcpy(&Merged[1 + I], &Merged[1 + MergedCount - 1], sizeof(Merged[0]));
+                        --MergedCount;
+                        break;
+                }
+        }
+        {
+                MapEntityDefinition Entity;
+
+                memset(&Entity, 0, sizeof(Entity));
+                Entity.Name = Name;
+                Entity.Mesh = Mesh;
+                memcpy(Entity.Transform, Transform, sizeof(Entity.Transform));
+                Entity.Properties = Merged;
+                Entity.PropertyCount = 1 + MergedCount;
+                Ok = MapBuilder_AddEntity(Builder, &Entity, NULL);
+        }
+
+Cleanup:
+        MemoryGp_Free(MapInternal_Gp(), Merged);
+        return Ok;
 }
 
 Bool MapBuilder_Save(const MapBuilder* Builder, STR Path)

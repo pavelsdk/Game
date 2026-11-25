@@ -153,8 +153,13 @@ static Bool PoolFreeImpl(MemoryPool* P, void* Obj, STR File, int Line)
 	MemoryPoison_Fill(Obj, (ISize)P->Stride, MemoryPoisonFreed);
 	MemoryStat_Free(&P->Stats, P->ObjectSize);
 
-	// re-arm the exhaustion report: the next full drain reports again
-	MEMORY_REL_STORE64(&P->ExhaustedFlag, 0);
+	// re-arm the exhaustion report gate only when it actually fired: the
+	// flag sits on the hot free path, and an unconditional store dirties
+	// its cache line on every single free for nothing
+	if (MEMORY_LOAD64(&P->ExhaustedFlag) != 0)
+	{
+		MEMORY_REL_STORE64(&P->ExhaustedFlag, 0);
+	}
 
 	// push onto the free stack
 	for (;;)

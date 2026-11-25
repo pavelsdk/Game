@@ -36,12 +36,35 @@
         ================================================================================
         - Format (.pmap): one little-endian binary image, magic "PMAP",
                         MAP_FORMAT_VERSION. A fixed header carries the table counts and
-                        the absolute byte offsets of six tables (strings, meshes, entities,
-                        lights, triggers, spawns) followed by the vertex/index blob region.
-                        Strings are shared, NUL-terminated in memory; meshes, entities,
-                        lights and triggers reference them by index. Vertex blobs are
-                        16-byte aligned in the file, so the loader points the renderer
-                        straight at the mapped file image.
+                        the absolute byte offsets of eight tables (strings, materials,
+                        meshes, entities, lights, triggers, spawns, properties) followed
+                        by the vertex/index blob region. Strings are shared, NUL-terminated
+                        in memory; every other table references them by index. Vertex
+                        blobs are 16-byte aligned in the file, so the loader points the
+                        renderer straight at the mapped file image.
+        - Materials are shared the Source way: a map has few materials and
+                        many meshes, so the material parameters live in their own
+                        table and every mesh references one by index. One renderer
+                        mesh maps to exactly one map material. A material also carries
+                        three optional texture paths (diffuse, normal, packed
+                        roughness-metallic); the renderer cannot sample them yet, but
+                        the format and the runtime tables are ready for it.
+        - Entities and triggers carry key/value properties (Source style):
+                        the engine stores and reports them, the game logic interprets
+                        them. Triggers additionally keep the Data shortcut string for
+                        the common single-payload case ("maps/level02.pmap|start").
+        - Entity classes (Kernel\Map\Entities, see MapEntities.h): a modular
+                        registry of Source style entity templates. Map_Initialize
+                        registers the engine built-ins (point / spot / environment
+                        lights, skybox, player start, visibility control), game code
+                        registers its own and JSON template files add more. Map
+                        entities that carry a "classname" property become runtime
+                        instances of that class at load: light classes add dynamic
+                        lights, func_visibility hides render groups, the rest stays
+                        data for the game. The engine built-in materials
+                        (Map_FindBuiltInMaterial, e.g. "engine/nodraw" - the Source
+                        NODRAW: solid for queries and ray casts, never rendered)
+                        cover the texture side until the renderer samples textures.
         - The async pipeline: the worker thread reads the file, validates it and
                         builds the BVH (it touches only the memory, threading and file
                         system modules, all documented thread safe). MapJob_Finalize then
@@ -81,10 +104,14 @@
 #define MAP_FORMAT_MAGIC 0x50414D50u
 
 // Version of the on-disk layout this build reads and writes.
-#define MAP_FORMAT_VERSION 1u
+#define MAP_FORMAT_VERSION 3u
 
 // Longest path (or string) the module copies into its own storage.
 #define MAP_MAX_STRING 264
+
+// Sentinels of the entity class system (see Entities/MapEntities.h).
+#define MAP_ENTITY_NO_ENTITY 0xFFFFFFFFu // runtime-created instance
+#define MAP_ENTITY_NO_LIGHT 0xFFFFFFFFu // returned by a failed Map_AddLight
 
 typedef struct MapParams
 {
@@ -115,20 +142,42 @@ typedef struct MapJob MapJob;
 typedef struct MapBuilder MapBuilder;
 typedef struct MapTriggerTracker MapTriggerTracker;
 
-// One authored mesh of the map (vertex/index data plus inline material).
-typedef struct MapMeshDefinition
+// One material of the map. Meshes share materials by index the Source way:
+// few materials, many meshes. The values map one to one onto the renderer
+// mesh params; the texture paths are carried for the future texture system
+// (the renderer ignores them until it can sample).
+typedef struct MapMaterialDefinition
 {
         STR Name; // optional, copied
-        const RendererVertex* Vertices; // required, VertexCount entries
-        U32 VertexCount; // required, > 0
-        const U32* Indices; // required, IndexCount entries
-        U32 IndexCount; // required, > 0
         F32 BaseColor[3]; // linear albedo, default white when all zero
         F32 Roughness; // 0..1, clamped by the renderer
         F32 Metallic; // 0..1, clamped by the renderer
         F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
         ShaderFlags Flags; // ShaderFlag* bits, masked by the renderer
+        STR Diffuse; // optional texture path, copied, "" when NULL
+        STR Normal; // optional normal map path, copied, "" when NULL
+        STR RoughnessMetallic; // optional packed roughness/metallic path, copied
+} MapMaterialDefinition;
+
+// One authored mesh of the map (vertex/index data); the look is shared
+// through the material table, the geometry is not.
+typedef struct MapMeshDefinition
+{
+        STR Name; // optional, copied
+        U32 Material; // index of a previously added material
+        const RendererVertex* Vertices; // required, VertexCount entries
+        U32 VertexCount; // required, > 0
+        const U32* Indices; // required, IndexCount entries
+        U32 IndexCount; // required, > 0
 } MapMeshDefinition;
+
+// One key/value pair of an entity or trigger. The engine stores and reports
+// pairs verbatim; every interpretation lives in game logic.
+typedef struct MapPropertyDefinition
+{
+        STR Key; // required, copied
+        STR Value; // optional, copied, "" when NULL
+} MapPropertyDefinition;
 
 // One placed mesh instance. Transform is column-major 4x4.
 typedef struct MapEntityDefinition
@@ -136,16 +185,20 @@ typedef struct MapEntityDefinition
         STR Name; // optional, copied
         U32 Mesh; // index of a previously added mesh
         F32 Transform[16]; // column major, world space
+        const MapPropertyDefinition* Properties; // optional, PropertyCount entries, copied
+        U32 PropertyCount;
 } MapEntityDefinition;
 
-// One placed trigger volume. Data is a game-defined payload the engine never
-// interprets (e.g. "maps/level02.pmap|EntranceA").
+// One placed trigger volume. Data is the shortcut payload of the common case
+// (e.g. "maps/level02.pmap|EntranceA"); Properties carry everything else.
 typedef struct MapTriggerDefinition
 {
         STR Name; // optional, copied
         STR Data; // optional, copied, "" when NULL
         F32 Min[3]; // world bounds
         F32 Max[3];
+        const MapPropertyDefinition* Properties; // optional, PropertyCount entries, copied
+        U32 PropertyCount;
 } MapTriggerDefinition;
 
 // One named spawn point.
@@ -155,6 +208,20 @@ typedef struct MapSpawnDefinition
         F32 Position[3];
         F32 Yaw; // radians around the world up axis
 } MapSpawnDefinition;
+
+// Material as the engine sees it after a load.
+typedef struct MapMaterialInfo
+{
+        STR Name; // engine string, valid until Map_Destroy
+        F32 BaseColor[3]; // linear albedo
+        F32 Roughness; // 0..1
+        F32 Metallic; // 0..1
+        F32 Alpha; // 0..1
+        ShaderFlags Flags; // ShaderFlag* bits
+        STR Diffuse; // texture path, "" when absent
+        STR Normal; // texture path, "" when absent
+        STR RoughnessMetallic; // texture path, "" when absent
+} MapMaterialInfo;
 
 // Entity as the engine sees it after a load.
 typedef struct MapEntityInfo
@@ -224,6 +291,10 @@ void Map_Destroy(Map* MapData);
 STR Map_GetPath(const Map* MapData); // path it was loaded from
 void Map_GetBounds(const Map* MapData, F32 Min[3], F32 Max[3]); // union of all entity bounds
 
+U32 Map_GetMaterialCount(const Map* MapData);
+Bool Map_GetMaterial(const Map* MapData, U32 Index, MapMaterialInfo* Out);
+Bool Map_FindMaterial(const Map* MapData, STR Name, MapMaterialInfo* Out); // first name match
+
 U32 Map_GetMeshCount(const Map* MapData);
 STR Map_GetMeshName(const Map* MapData, U32 Mesh); // NULL when out of range
 RendererMesh* Map_GetMeshHandle(const Map* MapData, U32 Mesh); // NULL before finalize or out of range
@@ -231,12 +302,65 @@ RendererMesh* Map_GetMeshHandle(const Map* MapData, U32 Mesh); // NULL before fi
 U32 Map_GetEntityCount(const Map* MapData);
 Bool Map_GetEntity(const Map* MapData, U32 Index, MapEntityInfo* Out);
 
-U32 Map_GetLightCount(const Map* MapData);
+/* Key/value pairs of one entity (count first, then indexed access and the
+* name lookup). Key and Value receive engine strings valid until
+* Map_Destroy; the functions return false for a bad index or a missing key. */
+U32 Map_GetEntityPropertyCount(const Map* MapData, U32 Entity);
+Bool Map_GetEntityProperty(const Map* MapData, U32 Entity, U32 Property, STR* Key, STR* Value);
+Bool Map_FindEntityProperty(const Map* MapData, U32 Entity, STR Key, STR* Value); // first key match
+
+U32 Map_GetLightCount(const Map* MapData); // static plus dynamic lights
 Bool Map_GetLight(const Map* MapData, U32 Index, RendererLight* Out);
+
+// Dynamic lights (entity instances and game code add them at runtime)
+
+/* Append one light to the map's dynamic lights. Returns its dynamic index
+* (valid until a remove swaps another light into it) or MAP_ENTITY_NO_LIGHT
+* on a bad input. */
+U32 Map_AddLight(Map* MapData, const RendererLight* Light);
+
+/* Remove one dynamic light (swap remove; the owning entity instance, if
+* any, keeps tracking). Indices of later dynamic lights shift down. */
+Bool Map_RemoveLight(Map* MapData, U32 DynamicIndex);
+
+U32 Map_GetStaticLightCount(const Map* MapData); // lights of the file only
+
+/* Copy the static plus dynamic lights into Out (at most Cap; NULL / 0 only
+* counts) and return the total. Feed the result into
+* RendererOutput_BeginFrame. */
+U32 Map_CollectLights(const Map* MapData, RendererLight* Out, U32 Cap);
+
+// Render groups (entities with a "group" property)
+
+/* Show or hide every map entity of the group (created when unknown).
+* Map_Draw and Map_DrawFrustum skip hidden groups; queries and ray casts do
+* not. Returns false for a NULL map or an empty group name. */
+Bool Map_SetGroupVisible(Map* MapData, STR Group, Bool Visible);
+
+/* Visibility of one group; unknown groups and NULL map read as visible. */
+Bool Map_GetGroupVisible(const Map* MapData, STR Group);
+
+/* The "group" property of one map entity, false when it has none. */
+Bool Map_GetEntityGroup(const Map* MapData, U32 Entity, STR* Group);
+
+// Engine built-in materials
+
+/* Count, indexed access and name lookup of the engine material table
+* ("engine/nodraw", "engine/sky", the engine/dev set, "engine/metal"); feed a
+* definition into MapBuilder_AddMaterial. Meshes using the nodraw material
+* never render but stay solid for the queries and the ray cast. */
+U32 Map_GetBuiltInMaterialCount();
+Bool Map_GetBuiltInMaterial(U32 Index, MapMaterialDefinition* Out);
+Bool Map_FindBuiltInMaterial(STR Name, MapMaterialDefinition* Out);
 
 U32 Map_GetTriggerCount(const Map* MapData);
 Bool Map_GetTrigger(const Map* MapData, U32 Index, MapTriggerInfo* Out);
 Bool Map_FindTrigger(const Map* MapData, STR Name, MapTriggerInfo* Out); // first name match
+
+/* Key/value pairs of one trigger, same contract as the entity versions. */
+U32 Map_GetTriggerPropertyCount(const Map* MapData, U32 Trigger);
+Bool Map_GetTriggerProperty(const Map* MapData, U32 Trigger, U32 Property, STR* Key, STR* Value);
+Bool Map_FindTriggerProperty(const Map* MapData, U32 Trigger, STR Key, STR* Value); // first key match
 
 U32 Map_GetSpawnCount(const Map* MapData);
 Bool Map_GetSpawn(const Map* MapData, U32 Index, MapSpawnInfo* Out);
@@ -294,6 +418,10 @@ Bool MapTriggerTracker_Update(MapTriggerTracker* Tracker, Map* MapData, const F3
 MapBuilder* MapBuilder_Create();
 void MapBuilder_Destroy(MapBuilder* Builder);
 
+/* Append one material (meshes reference it by index). IndexOut (optional)
+* receives the material index. */
+Bool MapBuilder_AddMaterial(MapBuilder* Builder, const MapMaterialDefinition* Params, U32* IndexOut);
+
 /* Append one mesh (the vertex and index data is copied). IndexOut (optional)
 * receives the mesh index entities reference. */
 Bool MapBuilder_AddMesh(MapBuilder* Builder, const MapMeshDefinition* Params, U32* IndexOut);
@@ -301,6 +429,13 @@ Bool MapBuilder_AddEntity(MapBuilder* Builder, const MapEntityDefinition* Params
 Bool MapBuilder_AddLight(MapBuilder* Builder, const RendererLight* Light, U32* IndexOut);
 Bool MapBuilder_AddTrigger(MapBuilder* Builder, const MapTriggerDefinition* Params, U32* IndexOut);
 Bool MapBuilder_AddSpawn(MapBuilder* Builder, const MapSpawnDefinition* Params, U32* IndexOut);
+
+/* Place one entity template the Source way (the editor backend): light
+* classes compile into the light table, player start classes into the spawn
+* table, every other class becomes a map entity carrying "classname" and the
+* class defaults merged with Extra (Mesh is the geometry the class is placed
+* on, ignored for the compiled categories). */
+Bool MapBuilder_AddClassEntity(MapBuilder* Builder, STR ClassName, STR Name, const F32 Transform[16], U32 Mesh, const MapPropertyDefinition* Extra, U32 ExtraCount);
 
 /* Write the map to Path as one whole .pmap file (truncates an existing one).
 * Returns false on a bad builder state, an invalid entity reference or an I/O

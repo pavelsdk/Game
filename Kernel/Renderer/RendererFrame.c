@@ -98,7 +98,7 @@ static Bool RendererFrame_WaitForFrameSlot(RendererFrame* Frame)
 static void RendererFrame_ReadTimestamps(RendererOutput* Output)
 {
         U64 Ticks[RENDERER_TIMESTAMP_QUERIES];
-        U64 Diff[RENDERER_TIMESTAMP_QUERIES - 1];
+        U64 Diff[4];
         U32 First = Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES;
         F32 Scale;
         U32 I;
@@ -122,13 +122,17 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         {
                 return; // never written or not ready yet: keep the previous values
         }
-        // Subtract first and mask the difference afterwards: masking each
-        // tick separately breaks the deltas whenever the counter wrapped
-        // between two queries of one frame.
-        for (I = 0; I + 1 < RENDERER_TIMESTAMP_QUERIES; ++I)
-        {
-                Diff[I] = Ticks[I + 1] - Ticks[I];
-        }
+        // Pass times as pairs inside one command buffer each: 0-1 G-buffer,
+        // 1-2 binning, 2-3 lighting and 4-5 composition (4 fires only after
+        // the acquire wait of the composition batch). The gap between the two
+        // batches - the swapchain acquire stall under vsync - lands in none of
+        // them and is reported separately as LastCpuAcquireWaitMs.
+        Diff[0] = Ticks[1] - Ticks[0];
+        Diff[1] = Ticks[2] - Ticks[1];
+        Diff[2] = Ticks[3] - Ticks[2];
+        Diff[3] = Ticks[5] - Ticks[4];
+        // Mask the differences afterwards: masking each tick separately breaks
+        // the deltas whenever the counter wrapped between two queries.
         if (GlobalRenderer.TimestampValidBits > 0 && GlobalRenderer.TimestampValidBits < 64)
         {
                 U64 Mask = ((U64)1 << GlobalRenderer.TimestampValidBits) - 1;
@@ -143,6 +147,8 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         Output->Stats.GpuBinningMs = (F32)Diff[1] * Scale;
         Output->Stats.GpuLightingMs = (F32)Diff[2] * Scale;
         Output->Stats.GpuCompositionMs = (F32)Diff[3] * Scale;
+        // The GPU busy time is the sum of the pass times; the acquire stall
+        // between the batches is deliberately not part of it.
         Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3]) * Scale;
         Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
 }
@@ -434,6 +440,14 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
                         return false;
                 }
                 Result = Vk.AcquireNextImageKHR(GlobalRenderer.Device, Output->Swapchain, UINT64_MAX, Frame->AcquireSemaphore, VK_NULL_HANDLE, &Output->ImageIndex);
+                if (Result == VK_SUCCESS || Result == VK_SUBOPTIMAL_KHR)
+                {
+                        // The recreate changed the width, height, aspect and the
+                        // cluster grid: the uniforms written above describe the
+                        // retired targets (the lighting shader could read past the
+                        // new cluster buffer for a frame). Write them again.
+                        RendererFrame_WriteUniforms(Output, Camera, Environment, Lights, LightCount);
+                }
         }
         Output->Stats.LastCpuAcquireWaitMs = RendererFrame_ClockMs(WaitStart);
         Output->Stats.SmoothedCpuAcquireWaitMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuAcquireWaitMs, Output->Stats.LastCpuAcquireWaitMs);
@@ -879,6 +893,16 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
+        // Composition start, written at the color attachment stage: the
+        // acquire semaphore wait of this batch blocks exactly that stage, so
+        // the query fires once the image is available and the pass duration
+        // (query 4 to 5) excludes the swapchain wait.
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
+        }
+
         // (9) composition: fullscreen triangle tone-mapped into the swapchain
         ClearValue.color.float32[0] = 0.0f;
         ClearValue.color.float32[1] = 0.0f;
@@ -918,7 +942,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
         }
 
         // (10) hand the swapchain image to the presentation engine

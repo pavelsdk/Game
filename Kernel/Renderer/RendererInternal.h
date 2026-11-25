@@ -24,8 +24,12 @@
 #define RENDERER_ARRAY_COUNT(A) (sizeof(A) / sizeof((A)[0]))
 
 // Timestamps written per frame slot: frame start, after the G-buffer pass,
-// after light binning, after lighting, after composition.
-#define RENDERER_TIMESTAMP_QUERIES 5
+// after light binning, after lighting, composition start (written at the
+// color attachment stage, so it fires after the acquire semaphore wait) and
+// composition end. The two composition queries form an in-batch pair: the
+// swapchain acquire stall between the batches lands in none of the pass
+// times, and the acquire wait is reported on its own (LastCpuAcquireWaitMs).
+#define RENDERER_TIMESTAMP_QUERIES 6
 
 /* Every Vulkan command the module uses, resolved at initialization
  * (instance level via vkGetInstanceProcAddr, device level via

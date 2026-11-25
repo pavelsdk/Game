@@ -37,7 +37,12 @@ layout(location = 1) out vec2 OutUv;
 
 void main()
 {
-        mat3 NormalMatrix = transpose(inverse(mat3(Push.Model)));
+        // A degenerate (zero scale) model matrix would push NaNs through the
+        // inverse; fall back to the identity normal matrix so the collapsed
+        // geometry keeps defined, if wrong, normals.
+        mat3 Model3 = mat3(Push.Model);
+        float Determinant = dot(cross(Model3[0], Model3[1]), Model3[2]);
+        mat3 NormalMatrix = Determinant != 0.0 ? transpose(inverse(Model3)) : mat3(1.0);
 
         gl_Position = Frame.ViewProj * (Push.Model * vec4(InPosition, 1.0));
         OutNormal = mat3(Frame.View) * (NormalMatrix * InNormal);

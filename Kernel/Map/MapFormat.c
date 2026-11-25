@@ -6,6 +6,7 @@
 #include "MapInternal.h"
 
 #include <stdarg.h>
+#include <ctype.h>
 
 /*
         On-disk layout (little endian; every offset is absolute from the file
@@ -14,11 +15,14 @@
 
         MapFileHeader   magic "PMAP", version, counts, table offsets
         String table    MapFileString[Count]: U32 length + raw bytes
-        Mesh table      MapFileMesh[Count]
+        Material table  MapFileMaterial[Count]: shared material parameters
+        Mesh table      MapFileMesh[Count]: geometry plus a material index
         Entity table    MapFileEntity[Count]
         Light table     MapFileLight[Count]
         Trigger table   MapFileTrigger[Count]
         Spawn table     MapFileSpawn[Count]
+        Property table  MapFileProperty[Count]: shared key/value pairs of
+                        entities and triggers (two string indices each)
         Blob region     vertex and index data of every mesh, 16-byte aligned
 */
 
@@ -28,39 +32,54 @@ typedef struct MapFileHeader
         U32 Version;
         U32 Flags; // reserved, always 0
         U32 StringCount;
+        U32 MaterialCount;
         U32 MeshCount;
         U32 EntityCount;
         U32 LightCount;
         U32 TriggerCount;
         U32 SpawnCount;
+        U32 PropertyCount;
         U32 Pad; // keeps the offsets 8-aligned, always 0
         U64 StringTableOffset;
+        U64 MaterialTableOffset;
         U64 MeshTableOffset;
         U64 EntityTableOffset;
         U64 LightTableOffset;
         U64 TriggerTableOffset;
         U64 SpawnTableOffset;
+        U64 PropertyTableOffset;
         U64 BlobRegionOffset;
 } MapFileHeader;
 
-typedef struct MapFileMesh
+typedef struct MapFileMaterial
 {
         U32 Name;
         U32 Flags;
-        U32 VertexCount;
-        U32 IndexCount;
-        U64 VertexOffset;
-        U64 IndexOffset;
+        U32 Diffuse; // string index of the diffuse texture path
+        U32 Normal; // string index of the normal map path
+        U32 RoughnessMetallic; // string index of the packed roughness/metallic path
         F32 BaseColor[3];
         F32 Roughness;
         F32 Metallic;
         F32 Alpha;
+} MapFileMaterial;
+
+typedef struct MapFileMesh
+{
+        U32 Name;
+        U32 Material;
+        U32 VertexCount;
+        U32 IndexCount;
+        U64 VertexOffset;
+        U64 IndexOffset;
 } MapFileMesh;
 
 typedef struct MapFileEntity
 {
         U32 Mesh;
         U32 Name;
+        U32 PropertyFirst; // range into the property table
+        U32 PropertyCount;
         F32 Transform[16];
 } MapFileEntity;
 
@@ -76,6 +95,8 @@ typedef struct MapFileTrigger
 {
         U32 Name;
         U32 Data;
+        U32 PropertyFirst; // range into the property table
+        U32 PropertyCount;
         F32 Min[3];
         F32 Max[3];
 } MapFileTrigger;
@@ -87,12 +108,20 @@ typedef struct MapFileSpawn
         F32 Yaw;
 } MapFileSpawn;
 
-_Static_assert(sizeof(MapFileHeader) == 96, "MapFileHeader layout");
-_Static_assert(sizeof(MapFileMesh) == 56, "MapFileMesh layout");
-_Static_assert(sizeof(MapFileEntity) == 72, "MapFileEntity layout");
+typedef struct MapFileProperty
+{
+        U32 Key; // string index
+        U32 Value; // string index
+} MapFileProperty;
+
+_Static_assert(sizeof(MapFileHeader) == 120, "MapFileHeader layout");
+_Static_assert(sizeof(MapFileMaterial) == 44, "MapFileMaterial layout");
+_Static_assert(sizeof(MapFileMesh) == 32, "MapFileMesh layout");
+_Static_assert(sizeof(MapFileEntity) == 80, "MapFileEntity layout");
 _Static_assert(sizeof(MapFileLight) == 32, "MapFileLight layout");
-_Static_assert(sizeof(MapFileTrigger) == 32, "MapFileTrigger layout");
+_Static_assert(sizeof(MapFileTrigger) == 40, "MapFileTrigger layout");
 _Static_assert(sizeof(MapFileSpawn) == 20, "MapFileSpawn layout");
+_Static_assert(sizeof(MapFileProperty) == 8, "MapFileProperty layout");
 
 // Reader helpers
 
@@ -126,6 +155,20 @@ static Bool MapFormatFinite(const F32* Values, U32 Count)
 static Bool MapFormatTableFits(U64 Offset, U64 Count, U64 EntrySize, U64 FileSize)
 {
         return Offset <= FileSize && Count * EntrySize <= FileSize - Offset;
+}
+
+static Bool MapFormatEqualsNoCase(STR A, STR B)
+{
+        while (*A != '\0' && *B != '\0')
+        {
+                if (tolower((unsigned char)*A) != tolower((unsigned char)*B))
+                {
+                        return false;
+                }
+                ++A;
+                ++B;
+        }
+        return *A == '\0' && *B == '\0';
 }
 
 // Reader
@@ -189,11 +232,13 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 return NULL;
         }
         if (!MapFormatTableFits(Header.StringTableOffset, Header.StringCount, 4, (U64)FileSize)
+                || !MapFormatTableFits(Header.MaterialTableOffset, Header.MaterialCount, sizeof(MapFileMaterial), (U64)FileSize)
                 || !MapFormatTableFits(Header.MeshTableOffset, Header.MeshCount, sizeof(MapFileMesh), (U64)FileSize)
                 || !MapFormatTableFits(Header.EntityTableOffset, Header.EntityCount, sizeof(MapFileEntity), (U64)FileSize)
                 || !MapFormatTableFits(Header.LightTableOffset, Header.LightCount, sizeof(MapFileLight), (U64)FileSize)
                 || !MapFormatTableFits(Header.TriggerTableOffset, Header.TriggerCount, sizeof(MapFileTrigger), (U64)FileSize)
                 || !MapFormatTableFits(Header.SpawnTableOffset, Header.SpawnCount, sizeof(MapFileSpawn), (U64)FileSize)
+                || !MapFormatTableFits(Header.PropertyTableOffset, Header.PropertyCount, sizeof(MapFileProperty), (U64)FileSize)
                 || Header.BlobRegionOffset > (U64)FileSize)
         {
                 MapFormatError(Error, ErrorCap, "'%s' has a corrupt header", Path);
@@ -270,6 +315,44 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 MapData->StringOffsets[Header.StringCount] = Write;
         }
 
+        // Materials: straight copies after validation.
+
+        MapData->MaterialCount = Header.MaterialCount;
+        if (Header.MaterialCount)
+        {
+                MapData->Materials = (MapMaterialData*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.MaterialCount * (ISize)sizeof(MapMaterialData), MemoryTagAssets);
+                if (MapData->Materials == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "material table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                for (I = 0; I < Header.MaterialCount; ++I)
+                {
+                        MapFileMaterial File;
+
+                        memcpy(&File, (const U8*)FileData + Header.MaterialTableOffset + (U64)I * sizeof(MapFileMaterial), sizeof(File));
+                        if (File.Name >= Header.StringCount || File.Diffuse >= Header.StringCount
+                                || File.Normal >= Header.StringCount || File.RoughnessMetallic >= Header.StringCount
+                                || !MapFormatFinite(File.BaseColor, 3) || !isfinite(File.Roughness) || !isfinite(File.Metallic) || !isfinite(File.Alpha))
+                        {
+                                MapFormatError(Error, ErrorCap, "'%s' material %u is invalid", Path, I);
+                                MapLoad_DestroyMap(MapData);
+                                return NULL;
+                        }
+                        MapData->Materials[I].Name = File.Name;
+                        MapData->Materials[I].Diffuse = File.Diffuse;
+                        MapData->Materials[I].Normal = File.Normal;
+                        MapData->Materials[I].RoughnessMetallic = File.RoughnessMetallic;
+                        MapData->Materials[I].Flags = File.Flags;
+                        memcpy(MapData->Materials[I].BaseColor, File.BaseColor, sizeof(File.BaseColor));
+                        MapData->Materials[I].Roughness = File.Roughness;
+                        MapData->Materials[I].Metallic = File.Metallic;
+                        MapData->Materials[I].Alpha = File.Alpha;
+                }
+        }
+
         // Meshes: entries plus the blob pointers validated against the file.
 
         MapData->MeshCount = Header.MeshCount;
@@ -294,8 +377,8 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 U32 K;
 
                 memcpy(&File, (const U8*)FileData + Header.MeshTableOffset + (U64)I * sizeof(MapFileMesh), sizeof(File));
-                if (File.Name >= Header.StringCount || File.VertexCount == 0 || File.IndexCount == 0
-                        || !MapFormatFinite(File.BaseColor, 3) || !isfinite(File.Roughness) || !isfinite(File.Metallic) || !isfinite(File.Alpha))
+                if (File.Name >= Header.StringCount || File.Material >= Header.MaterialCount
+                        || File.VertexCount == 0 || File.IndexCount == 0)
                 {
                         MapFormatError(Error, ErrorCap, "'%s' mesh %u is invalid", Path, I);
                         MapLoad_DestroyMap(MapData);
@@ -325,15 +408,22 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                         }
                 }
                 Mesh->Name = File.Name;
-                Mesh->Flags = File.Flags;
-                memcpy(Mesh->BaseColor, File.BaseColor, sizeof(File.BaseColor));
-                Mesh->Roughness = File.Roughness;
-                Mesh->Metallic = File.Metallic;
-                Mesh->Alpha = File.Alpha;
+                Mesh->Material = File.Material;
                 Mesh->VertexCount = File.VertexCount;
                 Mesh->IndexCount = File.IndexCount;
                 Mesh->Vertices = (const RendererVertex*)((const U8*)FileData + File.VertexOffset);
                 Mesh->Indices = (const U32*)((const U8*)FileData + File.IndexOffset);
+        }
+
+        // Nodraw meshes (the engine built-in material) render nothing but
+        // stay solid for the queries and the ray cast.
+
+        for (I = 0; I < Header.MeshCount; ++I)
+        {
+                STR MaterialName = MapInternal_GetString(MapData, MapData->Materials[MapData->Meshes[I].Material].Name);
+
+                MapData->Meshes[I].NoDraw = MapFormatEqualsNoCase(MaterialName, MAP_BUILTIN_MATERIAL_NODRAW)
+                        || MapFormatEqualsNoCase(MaterialName, "nodraw");
         }
 
         // Entities: entries plus the exact world bounds of the placed mesh.
@@ -349,6 +439,7 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                         MapLoad_DestroyMap(MapData);
                         return NULL;
                 }
+                memset(MapData->Entities, 0, (ISize)Header.EntityCount * (ISize)sizeof(MapEntityData));
         }
         for (I = 0; I < Header.EntityCount; ++I)
         {
@@ -356,7 +447,8 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 MapEntityData* Entity = &MapData->Entities[I];
 
                 memcpy(&File, (const U8*)FileData + Header.EntityTableOffset + (U64)I * sizeof(MapFileEntity), sizeof(File));
-                if (File.Mesh >= Header.MeshCount || File.Name >= Header.StringCount || !MapFormatFinite(File.Transform, 16))
+                if (File.Mesh >= Header.MeshCount || File.Name >= Header.StringCount || !MapFormatFinite(File.Transform, 16)
+                        || File.PropertyFirst > Header.PropertyCount || File.PropertyCount > Header.PropertyCount - File.PropertyFirst)
                 {
                         MapFormatError(Error, ErrorCap, "'%s' entity %u is invalid", Path, I);
                         MapLoad_DestroyMap(MapData);
@@ -364,6 +456,8 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 }
                 Entity->Mesh = File.Mesh;
                 Entity->Name = File.Name;
+                Entity->PropertyFirst = File.PropertyFirst;
+                Entity->PropertyCount = File.PropertyCount;
                 memcpy(Entity->Transform, File.Transform, sizeof(File.Transform));
                 MapInternal_TransformBounds(Entity->Transform,
                         MapData->Meshes[File.Mesh].Vertices, MapData->Meshes[File.Mesh].VertexCount,
@@ -435,7 +529,8 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                         MapFileTrigger File;
 
                         memcpy(&File, (const U8*)FileData + Header.TriggerTableOffset + (U64)I * sizeof(MapFileTrigger), sizeof(File));
-                        if (File.Name >= Header.StringCount || File.Data >= Header.StringCount || !MapFormatFinite(File.Min, 3) || !MapFormatFinite(File.Max, 3))
+                        if (File.Name >= Header.StringCount || File.Data >= Header.StringCount || !MapFormatFinite(File.Min, 3) || !MapFormatFinite(File.Max, 3)
+                                || File.PropertyFirst > Header.PropertyCount || File.PropertyCount > Header.PropertyCount - File.PropertyFirst)
                         {
                                 MapFormatError(Error, ErrorCap, "'%s' trigger %u is invalid", Path, I);
                                 MapLoad_DestroyMap(MapData);
@@ -443,6 +538,8 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                         }
                         MapData->Triggers[I].Name = File.Name;
                         MapData->Triggers[I].Data = File.Data;
+                        MapData->Triggers[I].PropertyFirst = File.PropertyFirst;
+                        MapData->Triggers[I].PropertyCount = File.PropertyCount;
                         memcpy(MapData->Triggers[I].Min, File.Min, sizeof(File.Min));
                         memcpy(MapData->Triggers[I].Max, File.Max, sizeof(File.Max));
                 }
@@ -473,6 +570,35 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                         MapData->Spawns[I].Name = File.Name;
                         memcpy(MapData->Spawns[I].Position, File.Position, sizeof(File.Position));
                         MapData->Spawns[I].Yaw = File.Yaw;
+                }
+        }
+
+        // Properties: shared key/value pairs, validated against the strings.
+
+        MapData->PropertyCount = Header.PropertyCount;
+        if (Header.PropertyCount)
+        {
+                MapData->Properties = (MapPropertyData*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.PropertyCount * (ISize)sizeof(MapPropertyData), MemoryTagAssets);
+                if (MapData->Properties == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "property table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                for (I = 0; I < Header.PropertyCount; ++I)
+                {
+                        MapFileProperty File;
+
+                        memcpy(&File, (const U8*)FileData + Header.PropertyTableOffset + (U64)I * sizeof(MapFileProperty), sizeof(File));
+                        if (File.Key >= Header.StringCount || File.Value >= Header.StringCount)
+                        {
+                                MapFormatError(Error, ErrorCap, "'%s' property %u is invalid", Path, I);
+                                MapLoad_DestroyMap(MapData);
+                                return NULL;
+                        }
+                        MapData->Properties[I].Key = File.Key;
+                        MapData->Properties[I].Value = File.Value;
                 }
         }
 
@@ -523,6 +649,14 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
                         return false;
                 }
         }
+        for (I = 0; I < Builder->MeshCount; ++I)
+        {
+                if (Builder->Meshes[I].Material >= Builder->MaterialCount)
+                {
+                        MapInternal_SetError("mesh %u references material %u of %u", I, Builder->Meshes[I].Material, Builder->MaterialCount);
+                        return false;
+                }
+        }
 
         MeshEntries = NULL;
         if (Builder->MeshCount)
@@ -547,18 +681,22 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
         Header.Magic = MAP_FORMAT_MAGIC;
         Header.Version = MAP_FORMAT_VERSION;
         Header.StringCount = Builder->StringCount;
+        Header.MaterialCount = Builder->MaterialCount;
         Header.MeshCount = Builder->MeshCount;
         Header.EntityCount = Builder->EntityCount;
         Header.LightCount = Builder->LightCount;
         Header.TriggerCount = Builder->TriggerCount;
         Header.SpawnCount = Builder->SpawnCount;
+        Header.PropertyCount = Builder->PropertyCount;
         Header.StringTableOffset = sizeof(MapFileHeader);
-        Header.MeshTableOffset = MapFormatAlign(Header.StringTableOffset + StringBytes, 8);
+        Header.MaterialTableOffset = MapFormatAlign(Header.StringTableOffset + StringBytes, 8);
+        Header.MeshTableOffset = Header.MaterialTableOffset + (U64)Builder->MaterialCount * sizeof(MapFileMaterial);
         Header.EntityTableOffset = Header.MeshTableOffset + (U64)Builder->MeshCount * sizeof(MapFileMesh);
         Header.LightTableOffset = Header.EntityTableOffset + (U64)Builder->EntityCount * sizeof(MapFileEntity);
         Header.TriggerTableOffset = Header.LightTableOffset + (U64)Builder->LightCount * sizeof(MapFileLight);
         Header.SpawnTableOffset = Header.TriggerTableOffset + (U64)Builder->TriggerCount * sizeof(MapFileTrigger);
-        Header.BlobRegionOffset = MapFormatAlign(Header.SpawnTableOffset + (U64)Builder->SpawnCount * sizeof(MapFileSpawn), 16);
+        Header.PropertyTableOffset = Header.SpawnTableOffset + (U64)Builder->SpawnCount * sizeof(MapFileSpawn);
+        Header.BlobRegionOffset = MapFormatAlign(Header.PropertyTableOffset + (U64)Builder->PropertyCount * sizeof(MapFileProperty), 16);
 
         Offset = Header.BlobRegionOffset;
         for (I = 0; I < Builder->MeshCount; ++I)
@@ -568,16 +706,12 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
 
                 memset(Entry, 0, sizeof(*Entry));
                 Entry->Name = Mesh->Name;
-                Entry->Flags = Mesh->Flags;
+                Entry->Material = Mesh->Material;
                 Entry->VertexCount = Mesh->VertexCount;
                 Entry->IndexCount = Mesh->IndexCount;
                 Entry->VertexOffset = MapFormatAlign(Offset, 16);
                 Entry->IndexOffset = MapFormatAlign(Entry->VertexOffset + (U64)Mesh->VertexCount * sizeof(RendererVertex), 4);
                 Offset = Entry->IndexOffset + (U64)Mesh->IndexCount * sizeof(U32);
-                memcpy(Entry->BaseColor, Mesh->BaseColor, sizeof(Mesh->BaseColor));
-                Entry->Roughness = Mesh->Roughness;
-                Entry->Metallic = Mesh->Metallic;
-                Entry->Alpha = Mesh->Alpha;
         }
 
         BufferSize = (ISize)Offset;
@@ -603,6 +737,24 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
                 memcpy(Buffer + Write, Builder->Strings[I].Text, Builder->Strings[I].Length);
                 Write += Builder->Strings[I].Length;
         }
+        Write = Header.MaterialTableOffset;
+        for (I = 0; I < Builder->MaterialCount; ++I)
+        {
+                MapFileMaterial Entry;
+
+                memset(&Entry, 0, sizeof(Entry));
+                Entry.Name = Builder->Materials[I].Name;
+                Entry.Flags = Builder->Materials[I].Flags;
+                Entry.Diffuse = Builder->Materials[I].Diffuse;
+                Entry.Normal = Builder->Materials[I].Normal;
+                Entry.RoughnessMetallic = Builder->Materials[I].RoughnessMetallic;
+                memcpy(Entry.BaseColor, Builder->Materials[I].BaseColor, sizeof(Entry.BaseColor));
+                Entry.Roughness = Builder->Materials[I].Roughness;
+                Entry.Metallic = Builder->Materials[I].Metallic;
+                Entry.Alpha = Builder->Materials[I].Alpha;
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
         Write = Header.MeshTableOffset;
         if (Builder->MeshCount)
         {
@@ -617,6 +769,8 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
                 memset(&Entry, 0, sizeof(Entry));
                 Entry.Mesh = Builder->Entities[I].Mesh;
                 Entry.Name = Builder->Entities[I].Name;
+                Entry.PropertyFirst = Builder->Entities[I].PropertyFirst;
+                Entry.PropertyCount = Builder->Entities[I].PropertyCount;
                 memcpy(Entry.Transform, Builder->Entities[I].Transform, sizeof(Entry.Transform));
                 memcpy(Buffer + Write, &Entry, sizeof(Entry));
                 Write += sizeof(Entry);
@@ -638,6 +792,8 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
                 memset(&Entry, 0, sizeof(Entry));
                 Entry.Name = Builder->Triggers[I].Name;
                 Entry.Data = Builder->Triggers[I].Data;
+                Entry.PropertyFirst = Builder->Triggers[I].PropertyFirst;
+                Entry.PropertyCount = Builder->Triggers[I].PropertyCount;
                 memcpy(Entry.Min, Builder->Triggers[I].Min, sizeof(Entry.Min));
                 memcpy(Entry.Max, Builder->Triggers[I].Max, sizeof(Entry.Max));
                 memcpy(Buffer + Write, &Entry, sizeof(Entry));
@@ -652,6 +808,16 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
                 Entry.Name = Builder->Spawns[I].Name;
                 memcpy(Entry.Position, Builder->Spawns[I].Position, sizeof(Entry.Position));
                 Entry.Yaw = Builder->Spawns[I].Yaw;
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
+        Write = Header.PropertyTableOffset;
+        for (I = 0; I < Builder->PropertyCount; ++I)
+        {
+                MapFileProperty Entry;
+
+                Entry.Key = Builder->PropertyPairs[I].Key;
+                Entry.Value = Builder->PropertyPairs[I].Value;
                 memcpy(Buffer + Write, &Entry, sizeof(Entry));
                 Write += sizeof(Entry);
         }

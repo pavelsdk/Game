@@ -13,6 +13,7 @@ void MapLoad_DestroyMap(Map* MapData)
         {
                 return;
         }
+        MapEntities_Detach(MapData); // Destroy callbacks still see a live map
         if (MapData->Meshes)
         {
                 for (I = 0; I < MapData->MeshCount; ++I)
@@ -23,6 +24,10 @@ void MapLoad_DestroyMap(Map* MapData)
                         }
                 }
                 MemoryGp_Free(MapInternal_Gp(), MapData->Meshes);
+        }
+        if (MapData->Materials)
+        {
+                MemoryGp_Free(MapInternal_Gp(), MapData->Materials);
         }
         if (MapData->Entities)
         {
@@ -39,6 +44,10 @@ void MapLoad_DestroyMap(Map* MapData)
         if (MapData->Spawns)
         {
                 MemoryGp_Free(MapInternal_Gp(), MapData->Spawns);
+        }
+        if (MapData->Properties)
+        {
+                MemoryGp_Free(MapInternal_Gp(), MapData->Properties);
         }
         if (MapData->StringData)
         {
@@ -72,6 +81,7 @@ Bool MapLoad_UploadMeshes(Map* MapData)
         for (I = 0; I < MapData->MeshCount; ++I)
         {
                 MapMeshData* Mesh = &MapData->Meshes[I];
+                const MapMaterialData* Material = &MapData->Materials[Mesh->Material];
                 RendererMeshParams Params;
 
                 memset(&Params, 0, sizeof(Params));
@@ -79,11 +89,11 @@ Bool MapLoad_UploadMeshes(Map* MapData)
                 Params.VertexCount = Mesh->VertexCount;
                 Params.Indices = Mesh->Indices;
                 Params.IndexCount = Mesh->IndexCount;
-                memcpy(Params.BaseColor, Mesh->BaseColor, sizeof(Mesh->BaseColor));
-                Params.Roughness = Mesh->Roughness;
-                Params.Metallic = Mesh->Metallic;
-                Params.Flags = Mesh->Flags;
-                Params.Alpha = Mesh->Alpha;
+                memcpy(Params.BaseColor, Material->BaseColor, sizeof(Material->BaseColor));
+                Params.Roughness = Material->Roughness;
+                Params.Metallic = Material->Metallic;
+                Params.Flags = Material->Flags;
+                Params.Alpha = Material->Alpha;
                 Mesh->Handle = RendererMesh_Create(&Params);
                 if (Mesh->Handle == NULL)
                 {
@@ -136,6 +146,7 @@ Map* Map_Load(STR Path)
                 MapLoad_DestroyMap(MapData);
                 return NULL;
         }
+        MapEntities_Attach(MapData);
         return MapData;
 }
 
@@ -222,6 +233,7 @@ Map* MapJob_Finalize(MapJob* Job)
                 MemoryGp_Free(MapInternal_Gp(), Job);
                 return NULL;
         }
+        MapEntities_Attach(MapData);
         MemoryGp_Free(MapInternal_Gp(), Job);
         return MapData;
 }

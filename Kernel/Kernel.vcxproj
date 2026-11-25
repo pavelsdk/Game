@@ -23,6 +23,7 @@
     <ClInclude Include="FileSystem\FileSystem.h" />
     <ClInclude Include="Map\Map.h" />
     <ClInclude Include="Map\MapInternal.h" />
+    <ClInclude Include="Map\Entities\MapEntities.h" />
     <ClInclude Include="Logging\Crash.h" />
     <ClInclude Include="Memory\Memory.h" />
     <ClInclude Include="Memory\MemoryInternal.h" />
@@ -268,6 +269,8 @@
     <ClCompile Include="Map\MapBvh.c" />
     <ClCompile Include="Map\MapFormat.c" />
     <ClCompile Include="Map\MapLoad.c" />
+    <ClCompile Include="Map\Entities\MapEntities.c" />
+    <ClCompile Include="Map\Entities\MapEntitiesBuiltIn.c" />
     <ClCompile Include="Ui\UI.c" />
     <ClCompile Include="Renderer\RendererCore.c" />
     <ClCompile Include="Renderer\RendererDispatch.c" />

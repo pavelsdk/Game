@@ -1,62 +1,66 @@
 #pragma once
 
 /*
-	Central Memory Management Module
+        Central Memory Management Module
 
-	Rules
-	================================================================================
-	- Call Memory_Initialize() before anything else, from the main thread.
-	- Create/destroy are NOT thread safe per allocator instance (create
-			allocators during startup, or externally synchronize). Alloc/free ARE
-			thread safe.
-	- Buddy allocations are freed with the size (and alignment) they were
-			allocated with: the price of a zero-overhead headerless buddy.
-	- Freeing a pointer that was never handed out by that allocator but falls
-			inside its span is undefined behaviour (as with free()); it usually
-			trips a validation check, but may crash if the memory is not mapped.
-	- Sizes are never zero; misaligned/invalid parameters return NULL / false
-			and are reported through the report sink.
+        Rules
+        ================================================================================
+        - Call Memory_Initialize() before anything else, from the main thread.
+        - Create/destroy are NOT thread safe per allocator instance (create
+                        allocators during startup, or externally synchronize). Alloc/free ARE
+                        thread safe.
+        - Buddy allocations are freed with the size (and alignment) they were
+                        allocated with: the price of a zero-overhead headerless buddy.
+        - Freeing a pointer that was never handed out by that allocator but falls
+                        inside its span is undefined behaviour (as with free()); it usually
+                        trips a validation check, but may crash if the memory is not mapped.
+        - Sizes are never zero; misaligned/invalid parameters return NULL / false
+                        and are reported through the report sink.
 
-	Limits
-	================================================================================
-	- The default 2 GiB reservation is shared by every allocator, and a buddy
-			arena is aligned to its own size: a 1 GiB buddy needs 1 GiB of
-			alignment inside the reservation, so huge arenas can fail to place even
-			when raw bytes remain.
-	- MEMORY_MAX_SLAB_CACHES bounds the live magazine-backed caches. A gp
-			consumes MEMORY_GP_CLASS_COUNT (20) of them, so at most 6 gp instances
-			are alive at once by default.
-	- Gp has no realloc or usable-size query; sizes are exact at alloc time.
-	- Debug callstack capture (MemoryFlagNoStacks off) pays one
-			CaptureStackBackTrace per tracked allocation.
+        Limits
+        ================================================================================
+        - The default 2 GiB reservation is shared by every allocator, and a buddy
+                        arena is aligned to its own size: a 1 GiB buddy needs 1 GiB of
+                        alignment inside the reservation, so huge arenas can fail to place even
+                        when raw bytes remain.
+        - MEMORY_MAX_SLAB_CACHES bounds the live magazine-backed caches. A gp
+                        consumes MEMORY_GP_CLASS_COUNT (20) of them, so at most 16 gp instances
+                        are alive at once by default. The engine itself already runs five (memory,
+                        filesystem, threading, renderer, ui) and the map module a sixth; slots are
+                        claimed lazily, so a gp over the limit fails on its first allocation from a
+                        fresh size class rather than at creation. Raise the define when adding
+                        more engine modules.
+        - Gp has no realloc or usable-size query; sizes are exact at alloc time.
+        - Debug callstack capture (MemoryFlagNoStacks off) pays one
+                        CaptureStackBackTrace per tracked allocation.
 
-	Build (standalone static library)
-	- From an "x64 Native Tools Command Prompt for VS", in Kernel/Memory:
-			Build.bat             release memory.lib (/O2 /MT)
-			Build.bat debug       debug memory.lib (MEMORY_DEBUG, /MTd)
-			Build.bat release md  release memory.lib against the DLL CRT
-	- Both the plain and the Dbg entry points are always exported; MEMORY_DEBUG
-			only picks which one the Memory* macros forward to.
+        Build (standalone static library)
+        - From an "x64 Native Tools Command Prompt for VS", in Kernel/Memory:
+                        Build.bat             release memory.lib (/O2 /MT)
+                        Build.bat debug       debug memory.lib (MEMORY_DEBUG, /MTd)
+                        Build.bat release md  release memory.lib against the DLL CRT
+        - Both the plain and the Dbg entry points are always exported; MEMORY_DEBUG
+                        only picks which one the Memory* macros forward to.
 
-	Allocators
-	================================================================================
-	- Buddy: power-of-two variable blocks, zero per-allocation overhead, best
-			fit, coalescing; per-call alignment up to the arena size.
-	- Slab: growable fixed-object caches with per-thread lock-free magazines;
-			alignment fixed at create time. Magazines are returned automatically
-			when a thread exits (FLS callback); MemorySlab_ThreadDetach() is
-			optional.
-	- Pool: fixed capacity, fixed object size, fully lock-free.
-	- Linear/frame: atomic bump pointer with mark/rewind; memory is never
-			returned per allocation.
-	- Gp: general purpose, the engine "malloc" - 20 size classes over slab
-			caches plus an internal buddy arena for large blocks.
-	- Every pointer is at least 16-byte aligned by default
-			(MEMORY_DEFAULT_ALIGNMENT); gp serves alignments up to
-			MEMORY_GP_MAX_ALIGN.
-	- Debug (on when NDEBUG is not defined, runtime flags in MemoryInitParams):
-			leak registry with tag/file/line/owner/callstack, poison fill and
-			use-after-free detection, per-tag usage.
+        Allocators
+        ================================================================================
+        - Buddy: power-of-two variable blocks, zero per-allocation overhead, best
+                        fit, coalescing; per-call alignment up to the arena size.
+        - Slab: growable fixed-object caches with per-thread lock-free magazines;
+                        alignment fixed at create time. Magazines are returned automatically
+                        when a thread exits (FLS callback); MemorySlab_ThreadDetach() is
+                        optional.
+        - Pool: fixed capacity, fixed object size, fully lock-free.
+        - Linear/frame: atomic bump pointer with mark/rewind; memory is never
+                        returned per allocation.
+        - Gp: general purpose, the engine "malloc" - 20 size classes over slab
+                        caches plus an internal buddy arena for large blocks.
+        - Every pointer is at least 16-byte aligned by default
+                        (MEMORY_DEFAULT_ALIGNMENT); gp serves alignments up to
+                        MEMORY_GP_MAX_ALIGN.
+        - Debug (on when NDEBUG is not defined, runtime flags in MemoryInitParams):
+                        leak registry with tag/file/line/owner/callstack, poison fill and
+                        use-after-free detection, per-tag usage.
 */
 
 #include "../Utils/Types.h"
@@ -77,7 +81,7 @@
 /* Maximum number of live slab caches that use thread magazines. Each
  * MemoryGp_Create() consumes MEMORY_GP_CLASS_COUNT of them. */
 #ifndef MEMORY_MAX_SLAB_CACHES
-#define MEMORY_MAX_SLAB_CACHES 128
+#define MEMORY_MAX_SLAB_CACHES 320
 #endif
 
  /* MEMORY_DEBUG turns on the leak registry, callstack capture and poisoning by
@@ -96,17 +100,17 @@
   // Memory tags (for the leak report; add your own >= MemoryTagUser)
 enum
 {
-	MemoryTagUnknown = 0,
-	MemoryTagEngine = 1,
-	MemoryTagRenderer = 2,
-	MemoryTagAudio = 3,
-	MemoryTagPhysics = 4,
-	MemoryTagGameplay = 5,
-	MemoryTagScript = 6,
-	MemoryTagAssets = 7,
-	MemoryTagNetwork = 8,
-	MemoryTagTemp = 9,
-	MemoryTagUser = 1024 // and above: custom engine tags
+        MemoryTagUnknown = 0,
+        MemoryTagEngine = 1,
+        MemoryTagRenderer = 2,
+        MemoryTagAudio = 3,
+        MemoryTagPhysics = 4,
+        MemoryTagGameplay = 5,
+        MemoryTagScript = 6,
+        MemoryTagAssets = 7,
+        MemoryTagNetwork = 8,
+        MemoryTagTemp = 9,
+        MemoryTagUser = 1024 // and above: custom engine tags
 };
 
 // Printable name for a tag ("USER" / "UNKNOWN" for anything else).
@@ -121,33 +125,33 @@ STR Memory_TagName(U32 Tag);
  * features off. */
 enum
 {
-	MemoryFlagDefaults = 0,
-	MemoryFlagNoPoison = 1U << 0, // disable poison fill/verify
-	MemoryFlagNoTrack = 1U << 1, // disable the leak registry
-	MemoryFlagNoReport = 1U << 2, // disable all reports (silent failure)
-	MemoryFlagStats = 1U << 3, // enable per-allocator counters
-	MemoryFlagNoStats = 1U << 4, // disable per-allocator counters
-	MemoryFlagNoStacks = 1U << 5, // disable callstack capture (registry)
-	MemoryFlagPoison = 1U << 6, // enable poison even in release builds
-	MemoryFlagTrack = 1U << 7 // enable the registry even in release
+        MemoryFlagDefaults = 0,
+        MemoryFlagNoPoison = 1U << 0, // disable poison fill/verify
+        MemoryFlagNoTrack = 1U << 1, // disable the leak registry
+        MemoryFlagNoReport = 1U << 2, // disable all reports (silent failure)
+        MemoryFlagStats = 1U << 3, // enable per-allocator counters
+        MemoryFlagNoStats = 1U << 4, // disable per-allocator counters
+        MemoryFlagNoStacks = 1U << 5, // disable callstack capture (registry)
+        MemoryFlagPoison = 1U << 6, // enable poison even in release builds
+        MemoryFlagTrack = 1U << 7 // enable the registry even in release
 };
 
 typedef struct MemoryInitParams
 {
-	ISize ReserveBytes; // 0 -> 2 GiB total VirtualAlloc reservation
-	ISize MetaBytes; // 0 -> 4 MiB internal metadata region
-	U32 Flags; // MemoryFlagXXX, 0 = defaults
+        ISize ReserveBytes; // 0 -> 2 GiB total VirtualAlloc reservation
+        ISize MetaBytes; // 0 -> 4 MiB internal metadata region
+        U32 Flags; // MemoryFlagXXX, 0 = defaults
 } MemoryInitParams;
 
 // Global counters (snapshot).
 typedef struct MemoryGlobalStats
 {
-	U64 ReservedBytes;
-	U64 CommittedBytes;
-	U64 PeakCommittedBytes;
-	U64 MetaBytesUsed;
-	U64 AllocatorsAlive;
-	U64 LiveAllocations;
+        U64 ReservedBytes;
+        U64 CommittedBytes;
+        U64 PeakCommittedBytes;
+        U64 MetaBytesUsed;
+        U64 AllocatorsAlive;
+        U64 LiveAllocations;
 } MemoryGlobalStats;
 
 /* Reserve the central region. Call once at engine startup (main thread).
@@ -173,10 +177,10 @@ void Memory_SetReportSink(MemoryReportFn Fn);
 // Per-allocator snapshot. Zero when stats are disabled.
 typedef struct MemoryStats
 {
-	U64 LiveAllocations;
-	U64 LiveBytes;
-	U64 PeakAllocations;
-	U64 PeakBytes;
+        U64 LiveAllocations;
+        U64 LiveBytes;
+        U64 PeakAllocations;
+        U64 PeakBytes;
 } MemoryStats;
 
 // Buddy allocator - variable size, power-of-two blocks, coalescing
@@ -185,9 +189,9 @@ typedef struct MemoryBuddy MemoryBuddy;
 
 typedef struct MemoryBuddyParams
 {
-	ISize ArenaSize; // 0 -> 64 MiB; must be a power of two
-	ISize MinBlock; // 0 -> 64 B; power of two in [16, arena/2]
-	STR Name; // optional, copied, shown in reports
+        ISize ArenaSize; // 0 -> 64 MiB; must be a power of two
+        ISize MinBlock; // 0 -> 64 B; power of two in [16, arena/2]
+        STR Name; // optional, copied, shown in reports
 } MemoryBuddyParams;
 
 MemoryBuddy* MemoryBuddy_Create(const MemoryBuddyParams* Params);
@@ -230,10 +234,10 @@ typedef struct MemorySlab MemorySlab;
 
 typedef struct MemorySlabParams
 {
-	ISize ObjectSize; // required, > 0
-	ISize Alignment; // 0 -> MEMORY_DEFAULT_ALIGNMENT (16); power of two
-	ISize SlabBytes; // 0 -> 64 KiB; rounded up to a power of two
-	STR Name; // optional, copied, shown in reports
+        ISize ObjectSize; // required, > 0
+        ISize Alignment; // 0 -> MEMORY_DEFAULT_ALIGNMENT (16); power of two
+        ISize SlabBytes; // 0 -> 64 KiB; rounded up to a power of two
+        STR Name; // optional, copied, shown in reports
 } MemorySlabParams;
 
 MemorySlab* MemorySlab_Create(const MemorySlabParams* Params);
@@ -283,10 +287,10 @@ typedef struct MemoryPool MemoryPool;
 
 typedef struct MemoryPoolParams
 {
-	ISize ObjectSize; // required, > 0, <= 3 MiB
-	ISize Alignment; // 0 -> MEMORY_DEFAULT_ALIGNMENT (16); power of two
-	ISize Capacity; // required, > 0 (number of objects)
-	STR Name; // optional, copied, shown in reports
+        ISize ObjectSize; // required, > 0, <= 3 MiB
+        ISize Alignment; // 0 -> MEMORY_DEFAULT_ALIGNMENT (16); power of two
+        ISize Capacity; // required, > 0 (number of objects)
+        STR Name; // optional, copied, shown in reports
 } MemoryPoolParams;
 
 MemoryPool* MemoryPool_Create(const MemoryPoolParams* Params);
@@ -315,8 +319,8 @@ typedef struct MemoryLinear MemoryLinear;
 
 typedef struct MemoryLinearParams
 {
-	ISize SizeBytes; // 0 -> 256 MiB reservation (lazily committed)
-	STR Name; // optional, copied, shown in reports
+        ISize SizeBytes; // 0 -> 256 MiB reservation (lazily committed)
+        STR Name; // optional, copied, shown in reports
 } MemoryLinearParams;
 
 MemoryLinear* MemoryLinear_Create(const MemoryLinearParams* Params);
@@ -357,11 +361,11 @@ typedef struct MemoryGp MemoryGp;
 
 typedef struct MemoryGpParams
 {
-	/* Buddy arena for allocations above MEMORY_GP_MAX_SMALL and for aligned
-	 * requests above 16. 0 -> 64 MiB default; (ISize)-1 disables the
-	 * large path. */
-	ISize LargeArenaSize;
-	STR Name; // optional, copied, shown in reports
+        /* Buddy arena for allocations above MEMORY_GP_MAX_SMALL and for aligned
+         * requests above 16. 0 -> 64 MiB default; (ISize)-1 disables the
+         * large path. */
+        ISize LargeArenaSize;
+        STR Name; // optional, copied, shown in reports
 } MemoryGpParams;
 
 MemoryGp* MemoryGp_Create(const MemoryGpParams* Params);

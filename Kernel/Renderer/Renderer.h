@@ -315,12 +315,12 @@ typedef struct RendererStats
         F32 SmoothedCpuFenceWaitMs; // exponentially smoothed fence wait
         F32 LastCpuAcquireWaitMs; // swapchain image acquire wait inside BeginFrame of the last frame
         F32 SmoothedCpuAcquireWaitMs; // exponentially smoothed acquire wait
-        F32 LastGpuFrameMs; // GPU busy time of the last completed frame
+        F32 LastGpuFrameMs; // GPU busy time of the last completed frame (sum of the pass times; the swapchain acquire stall between the batches is not part of it, it is reported as LastCpuAcquireWaitMs)
         F32 SmoothedGpuFrameMs; // exponentially smoothed GPU frame time
         F32 GpuGBufferMs; // GPU time of the last G-buffer pass
         F32 GpuBinningMs; // GPU time of the last light binning dispatch
         F32 GpuLightingMs; // GPU time of the last lighting dispatch
-        F32 GpuCompositionMs; // GPU time of the last tone mapping pass
+        F32 GpuCompositionMs; // GPU time of the last tone mapping pass, measured inside the composition batch after the swapchain image became available
         U32 DrawCalls; // draws recorded by the last frame
         U32 LightCount; // lights accepted by the last frame
         U32 ClusterCount; // clusters of the current grid

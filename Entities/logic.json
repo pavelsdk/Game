@@ -1,0 +1,24 @@
+[
+        {
+                "class": "info_landmark",
+                "category": "logic",
+                "description": "level transition landmark (pairs with a trigger Data payload)",
+                "flags": ["point"],
+                "editor": { "color": [1.0, 0.85, 0.3], "size": 8 },
+                "properties": {
+                        "name": ""
+                }
+        },
+        {
+                "class": "logic_relay",
+                "category": "logic",
+                "description": "fires its target when a trigger or game code calls it",
+                "flags": ["point"],
+                "editor": { "color": [0.9, 0.9, 0.9], "size": 8 },
+                "properties": {
+                        "target": "",
+                        "delay": "0",
+                        "repeatable": "1"
+                }
+        }
+]

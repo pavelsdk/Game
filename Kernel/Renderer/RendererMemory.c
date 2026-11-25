@@ -288,6 +288,7 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
         while (Total > 0)
         {
                 VkBufferCopy Copies[RENDERER_UPLOAD_MAX_REGIONS * 4]; // four chunks per region per pass at most
+                U32 CopyRegion[RENDERER_UPLOAD_MAX_REGIONS * 4]; // owning region index of each copy record
                 VkDeviceSize StagingOffset = 0;
                 U32 CopyCount = 0;
                 Bool More = false;
@@ -323,6 +324,7 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
                                 Copies[CopyCount].srcOffset = StagingOffset;
                                 Copies[CopyCount].dstOffset = Regions[R].Offset + Done[R];
                                 Copies[CopyCount].size = Chunk;
+                                CopyRegion[CopyCount] = R; // the copy stays bound to its region, not to its slot
                                 Done[R] += Chunk;
                                 StagingOffset += Chunk;
                                 Total -= Chunk;
@@ -339,7 +341,7 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
                 }
                 for (R = 0; R < CopyCount; ++R)
                 {
-                        Vk.CmdCopyBuffer(GlobalRenderer.UploadCommand, GlobalRenderer.UploadStagingBuffer, Regions[R].Dst->Buffer, 1, &Copies[R]);
+                        Vk.CmdCopyBuffer(GlobalRenderer.UploadCommand, GlobalRenderer.UploadStagingBuffer, Regions[CopyRegion[R]].Dst->Buffer, 1, &Copies[R]);
                 }
                 if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
                 {

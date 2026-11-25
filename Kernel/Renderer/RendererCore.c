@@ -253,9 +253,43 @@ static Bool RendererCore_PickPhysicalDevice()
 #define RENDERER_CACHE_FILE "phosphor_pipeline_cache.bin"
 #define RENDERER_CACHE_MAX_BYTES (64 * 1024 * 1024)
 
+// Absolute path of the cache blob: the directory of the executable plus the
+// file name (built once, on first use). The working directory - which Visual
+// Studio and shortcuts change - is never used, matching the documented
+// "next to the executable" behavior and the crash log placement.
+
+static C8 RendererCachePath[264] = "";
+
+static const C8* RendererCore_CachePath()
+{
+        C8 ExePath[264];
+        U32 Length = 0;
+
+        if (RendererCachePath[0] != '\0')
+        {
+                return RendererCachePath;
+        }
+        ExePath[0] = '\0';
+        if (GetModuleFileNameA(NULL, ExePath, sizeof(ExePath)) == 0)
+        {
+                return RENDERER_CACHE_FILE; // resolution failed: fall back to the working directory
+        }
+        while (ExePath[Length] != '\0')
+        {
+                ++Length;
+        }
+        while (Length > 0 && ExePath[Length - 1] != '\\' && ExePath[Length - 1] != '/')
+        {
+                --Length; // cut the file name, keep the directory
+        }
+        ExePath[Length] = '\0';
+        snprintf(RendererCachePath, sizeof(RendererCachePath), "%s%s", ExePath, RENDERER_CACHE_FILE);
+        return RendererCachePath;
+}
+
 static void* RendererCore_LoadCacheBlob(USize* OutSize)
 {
-        FILE* File = fopen(RENDERER_CACHE_FILE, "rb");
+        FILE* File = fopen(RendererCore_CachePath(), "rb");
         long Length = 0;
         void* Data;
 
@@ -287,7 +321,8 @@ static void* RendererCore_LoadCacheBlob(USize* OutSize)
 
 static void RendererCore_SaveCacheBlob(const void* Data, USize Size)
 {
-        FILE* File = fopen(RENDERER_CACHE_FILE, "wb");
+        const C8* Path = RendererCore_CachePath();
+        FILE* File = fopen(Path, "wb");
 
         if (File == NULL)
         {
@@ -295,7 +330,7 @@ static void RendererCore_SaveCacheBlob(const void* Data, USize Size)
         }
         if (fwrite(Data, 1, Size, File) != Size)
         {
-                remove(RENDERER_CACHE_FILE); // never leave a truncated blob behind
+                remove(Path); // never leave a truncated blob behind
         }
         fclose(File);
 }

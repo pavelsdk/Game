@@ -6,9 +6,11 @@
 */
 
 #include "Map.h"
+#include "Entities/MapEntities.h"
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 
 #define MAP_UNUSED(X) ((void)(X))
@@ -37,20 +39,33 @@ void MapInternal_SetError(const C8* Format, ...);
 * content over and frees it. Returns NULL when the allocation fails. */
 void* MapInternal_GrowArray(void* Data, U32* Capacity, ISize ElementSize);
 
+/* Interned string of one loaded map by index ("" for bad input). */
+STR MapInternal_GetString(const Map* MapData, U32 Index);
+
 /* World bounds of a transformed mesh: transforms every vertex of Vertices
 * with the column-major matrix and accumulates the min/max. */
 void MapInternal_TransformBounds(const F32 Transform[16], const RendererVertex* Vertices, U32 VertexCount, F32 Min[3], F32 Max[3]);
 
 // Runtime tables
 
-typedef struct MapMeshData
+typedef struct MapMaterialData
 {
         U32 Name; // string index
+        U32 Diffuse; // string index, always valid ("" when absent)
+        U32 Normal; // string index
+        U32 RoughnessMetallic; // string index
         ShaderFlags Flags;
         F32 BaseColor[3];
         F32 Roughness;
         F32 Metallic;
         F32 Alpha;
+} MapMaterialData;
+
+typedef struct MapMeshData
+{
+        U32 Name; // string index
+        U32 Material; // material index
+        Bool NoDraw; // the material is the engine nodraw: never rendered
         U32 VertexCount;
         U32 IndexCount;
         const RendererVertex* Vertices; // points into FileData until the upload
@@ -62,10 +77,40 @@ typedef struct MapEntityData
 {
         U32 Mesh; // mesh index
         U32 Name; // string index
+        U32 GroupId; // render group (its "group" property), 0 = none
         F32 Transform[16]; // column major, world space
         F32 Min[3]; // exact world bounds
         F32 Max[3];
+        U32 PropertyFirst; // range into Properties
+        U32 PropertyCount;
 } MapEntityData;
+
+// One render group of a loaded map (entity "group" property values).
+typedef struct MapGroupData
+{
+        C8 Name[MAP_ENTITY_NAME];
+        Bool Hidden;
+} MapGroupData;
+
+// One key/value pair of an entity class instance.
+typedef struct MapInstanceProperty
+{
+        C8 Key[MAP_ENTITY_NAME];
+        C8 Value[MAP_MAX_STRING];
+} MapInstanceProperty;
+
+// One entity class instance living on a map (Entities/MapEntities.c).
+struct MapEntityInstance
+{
+        U32 Class; // registry index, stable while the module is alive
+        U32 Entity; // owning map entity index, MAP_ENTITY_NO_ENTITY when runtime-created
+        C8 Name[MAP_ENTITY_NAME];
+        F32 Position[3];
+        MapInstanceProperty* Properties;
+        U32 PropertyCount;
+        U32 PropertyCapacity;
+        U32 Light; // dynamic light index, MAP_ENTITY_NO_LIGHT when none
+};
 
 typedef struct MapTriggerData
 {
@@ -73,7 +118,16 @@ typedef struct MapTriggerData
         U32 Data; // string index, always valid ("" when absent)
         F32 Min[3];
         F32 Max[3];
+        U32 PropertyFirst; // range into Properties
+        U32 PropertyCount;
 } MapTriggerData;
+
+// One interned key/value pair (string indices into StringData).
+typedef struct MapPropertyData
+{
+        U32 Key;
+        U32 Value;
+} MapPropertyData;
 
 typedef struct MapSpawnData
 {
@@ -109,6 +163,8 @@ struct Map
         U32 StringCount;
         C8* StringData; // NUL-terminated strings, back to back
         U32* StringOffsets; // StringCount + 1 offsets into StringData
+        U32 MaterialCount;
+        MapMaterialData* Materials;
         U32 MeshCount;
         MapMeshData* Meshes;
         U32 EntityCount;
@@ -119,6 +175,17 @@ struct Map
         MapTriggerData* Triggers;
         U32 SpawnCount;
         MapSpawnData* Spawns;
+        U32 PropertyCount;
+        MapPropertyData* Properties; // shared by entities and triggers
+        U32 InstanceCount; // entity class instances (Entities/MapEntities.c)
+        MapEntityInstance* Instances;
+        U32 InstanceCapacity;
+        U32 GroupCount;
+        MapGroupData* Groups; // GroupId is the index plus one
+        U32 GroupCapacity;
+        U32 DynamicLightCount; // lights added at runtime (instances, game code)
+        RendererLight* DynamicLights;
+        U32 DynamicLightCapacity;
         F32 Min[3]; // union of the entity bounds
         F32 Max[3];
         MapBvh Bvh;
@@ -143,14 +210,23 @@ typedef struct MapBuilderString
         U32 Length;
 } MapBuilderString;
 
-typedef struct MapBuilderMesh
+typedef struct MapBuilderMaterial
 {
         U32 Name;
+        U32 Diffuse;
+        U32 Normal;
+        U32 RoughnessMetallic;
         ShaderFlags Flags;
         F32 BaseColor[3];
         F32 Roughness;
         F32 Metallic;
         F32 Alpha;
+} MapBuilderMaterial;
+
+typedef struct MapBuilderMesh
+{
+        U32 Name;
+        U32 Material;
         U32 VertexCount;
         U32 IndexCount;
         RendererVertex* Vertices;
@@ -162,6 +238,8 @@ typedef struct MapBuilderEntity
         U32 Mesh;
         U32 Name;
         F32 Transform[16];
+        U32 PropertyFirst; // range into PropertyPairs
+        U32 PropertyCount;
 } MapBuilderEntity;
 
 typedef struct MapBuilderTrigger
@@ -170,7 +248,16 @@ typedef struct MapBuilderTrigger
         U32 Data;
         F32 Min[3];
         F32 Max[3];
+        U32 PropertyFirst; // range into PropertyPairs
+        U32 PropertyCount;
 } MapBuilderTrigger;
+
+// One interned key/value pair of the builder (string indices).
+typedef struct MapBuilderProperty
+{
+        U32 Key;
+        U32 Value;
+} MapBuilderProperty;
 
 typedef struct MapBuilderSpawn
 {
@@ -184,6 +271,9 @@ struct MapBuilder
         MapBuilderString* Strings;
         U32 StringCount;
         U32 StringCapacity;
+        MapBuilderMaterial* Materials;
+        U32 MaterialCount;
+        U32 MaterialCapacity;
         MapBuilderMesh* Meshes;
         U32 MeshCount;
         U32 MeshCapacity;
@@ -199,6 +289,9 @@ struct MapBuilder
         MapBuilderSpawn* Spawns;
         U32 SpawnCount;
         U32 SpawnCapacity;
+        MapBuilderProperty* PropertyPairs;
+        U32 PropertyCount;
+        U32 PropertyCapacity;
 };
 
 // Bvh (MapBvh.c)
@@ -247,3 +340,24 @@ Bool MapLoad_UploadMeshes(Map* MapData);
 
 /* Full teardown of a parsed or finalized map (renderer meshes included). */
 void MapLoad_DestroyMap(Map* MapData);
+
+// Entity classes and instances (Entities/MapEntities.c)
+
+/* Register the engine built-in classes (Map_Initialize calls it). */
+void MapEntities_RegisterBuiltIns();
+
+/* Free the class registry (Map_Shutdown calls it). */
+void MapEntities_ReleaseRegistry();
+
+/* Load pass on the main thread (after the mesh upload): intern the render
+* groups and create one instance per entity with a known "classname",
+* firing the class Spawn behavior. */
+void MapEntities_Attach(Map* MapData);
+
+/* Teardown: fire the Destroy behavior of every instance and free the
+* instances, groups and dynamic lights of the map. */
+void MapEntities_Detach(Map* MapData);
+
+/* Intern one group name into the map's group table and return its id
+* (index plus one, 0 only for a NULL or empty name). */
+U32 MapInternal_InternGroup(Map* MapData, STR Group);

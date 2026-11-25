@@ -441,13 +441,19 @@ Bool Threading_OnceCall(ThreadingOnce* Once, ThreadingOnceFn Fn, void* Param)
 		}
 		if (State == (void*)ThreadingOnceRunning)
 		{
-			Threading_Yield(); // another caller is inside Fn
+			// another caller is inside Fn: block on the state instead of
+			// spinning - the init function may take arbitrarily long
+			void* Compare = (void*)ThreadingOnceRunning;
+
+			WaitOnAddress(&Once->State, &Compare, sizeof(Compare), INFINITE);
 			continue;
 		}
 		{
 			Bool Ok = Fn(Param);
+
 			InterlockedExchangePointer(&Once->State,
 				Ok ? (void*)ThreadingOnceDone : (void*)ThreadingOnceIdle);
+			WakeByAddressAll(&Once->State); // release everyone blocked on it
 			return Ok;
 		}
 	}

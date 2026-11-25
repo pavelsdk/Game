@@ -43,6 +43,9 @@
     <Filter Include="Renderer">
       <UniqueIdentifier>{7C1E4A90-3B6D-4F8E-9A25-D1F0C6B8E421}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Map\Entities">
+      <UniqueIdentifier>{7c4f9d33-2e18-4f0a-9b6d-1f2a3c5e8a01}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Map">
       <UniqueIdentifier>{6B4F2C9A-8E17-4D53-9A2C-0F5B8D7E4A31}</UniqueIdentifier>
     </Filter>
@@ -77,6 +80,9 @@
     </ClInclude>
     <ClInclude Include="Map\MapInternal.h">
       <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map\Entities\MapEntities.h">
+      <Filter>Map\Entities</Filter>
     </ClInclude>
     <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
       <Filter>ThirdParty\Stb</Filter>
@@ -816,6 +822,12 @@
     </ClCompile>
     <ClCompile Include="Map\MapLoad.c">
       <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map\Entities\MapEntities.c">
+      <Filter>Map\Entities</Filter>
+    </ClCompile>
+    <ClCompile Include="Map\Entities\MapEntitiesBuiltIn.c">
+      <Filter>Map\Entities</Filter>
     </ClCompile>
     <ClCompile Include="ThirdParty\Miniz\miniz.c">
       <Filter>ThirdParty\Miniz</Filter>

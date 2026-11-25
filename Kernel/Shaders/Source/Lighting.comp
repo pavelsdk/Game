@@ -79,7 +79,10 @@ void main()
         float Depth = texelFetch(GDepth, Pixel, 0).r;
         if (Depth >= 1.0)
         {
-                imageStore(HdrImage, Pixel, vec4(0.01, 0.015, 0.02, 1.0)); // dark sky
+                // dark sky: exposure applies to the sky exactly like every
+                // other path, otherwise a bright sky clips or a dark one stays
+                // too dark when only the exposure changes
+                imageStore(HdrImage, Pixel, vec4(vec3(0.01, 0.015, 0.02) * Frame.Params.y, 1.0));
                 return;
         }
         vec2 Uv = (vec2(Pixel) + 0.5) / vec2(Size);
@@ -94,7 +97,10 @@ void main()
         float Roughness = clamp(NormalRoughness.w, 0.05, 1.0);
         vec3 View = normalize(-ViewPosition);
 
-        vec3 Color = Frame.Ambient.rgb * Albedo;
+        // Ambient is diffuse only: a fully metallic surface has no diffuse
+        // lobe, so its ambient contribution fades out with the metallic
+        // parameter instead of tinting the metal with the albedo.
+        vec3 Color = Frame.Ambient.rgb * Albedo * (1.0 - Metallic);
         if (dot(Frame.SunColor.rgb, Frame.SunColor.rgb) > 0.0)
         {
                 vec3 Direction = normalize(-Frame.SunDirection.xyz);
