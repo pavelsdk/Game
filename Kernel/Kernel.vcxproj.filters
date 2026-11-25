@@ -43,6 +43,9 @@
     <Filter Include="Renderer">
       <UniqueIdentifier>{7C1E4A90-3B6D-4F8E-9A25-D1F0C6B8E421}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Map">
+      <UniqueIdentifier>{6B4F2C9A-8E17-4D53-9A2C-0F5B8D7E4A31}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Shaders">
       <UniqueIdentifier>{4D9B2F17-8E5A-4C63-B7D2-2E8A9F5C1B36}</UniqueIdentifier>
     </Filter>
@@ -68,6 +71,12 @@
     </ClInclude>
     <ClInclude Include="Threading\Threading.h">
       <Filter>Hlavičkové soubory</Filter>
+    </ClInclude>
+    <ClInclude Include="Map\Map.h">
+      <Filter>Map</Filter>
+    </ClInclude>
+    <ClInclude Include="Map\MapInternal.h">
+      <Filter>Map</Filter>
     </ClInclude>
     <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
       <Filter>ThirdParty\Stb</Filter>
@@ -795,6 +804,18 @@
     </ClCompile>
     <ClCompile Include="Shaders\Shaders.c">
       <Filter>Shaders</Filter>
+    </ClCompile>
+    <ClCompile Include="Map\Map.c">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map\MapBvh.c">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map\MapFormat.c">
+      <Filter>Map</Filter>
+    </ClCompile>
+    <ClCompile Include="Map\MapLoad.c">
+      <Filter>Map</Filter>
     </ClCompile>
     <ClCompile Include="ThirdParty\Miniz\miniz.c">
       <Filter>ThirdParty\Miniz</Filter>

@@ -1,0 +1,678 @@
+/*
+        MapFormat.c - the .pmap binary format: whole-file reader with full
+        validation and the in-memory writer behind MapBuilder_Save.
+*/
+
+#include "MapInternal.h"
+
+#include <stdarg.h>
+
+/*
+        On-disk layout (little endian; every offset is absolute from the file
+        start; the header and the mesh entry are padded to keep the 8-byte
+        fields naturally aligned):
+
+        MapFileHeader   magic "PMAP", version, counts, table offsets
+        String table    MapFileString[Count]: U32 length + raw bytes
+        Mesh table      MapFileMesh[Count]
+        Entity table    MapFileEntity[Count]
+        Light table     MapFileLight[Count]
+        Trigger table   MapFileTrigger[Count]
+        Spawn table     MapFileSpawn[Count]
+        Blob region     vertex and index data of every mesh, 16-byte aligned
+*/
+
+typedef struct MapFileHeader
+{
+        U32 Magic;
+        U32 Version;
+        U32 Flags; // reserved, always 0
+        U32 StringCount;
+        U32 MeshCount;
+        U32 EntityCount;
+        U32 LightCount;
+        U32 TriggerCount;
+        U32 SpawnCount;
+        U32 Pad; // keeps the offsets 8-aligned, always 0
+        U64 StringTableOffset;
+        U64 MeshTableOffset;
+        U64 EntityTableOffset;
+        U64 LightTableOffset;
+        U64 TriggerTableOffset;
+        U64 SpawnTableOffset;
+        U64 BlobRegionOffset;
+} MapFileHeader;
+
+typedef struct MapFileMesh
+{
+        U32 Name;
+        U32 Flags;
+        U32 VertexCount;
+        U32 IndexCount;
+        U64 VertexOffset;
+        U64 IndexOffset;
+        F32 BaseColor[3];
+        F32 Roughness;
+        F32 Metallic;
+        F32 Alpha;
+} MapFileMesh;
+
+typedef struct MapFileEntity
+{
+        U32 Mesh;
+        U32 Name;
+        F32 Transform[16];
+} MapFileEntity;
+
+typedef struct MapFileLight
+{
+        F32 Position[3];
+        F32 Color[3];
+        F32 Intensity;
+        F32 Radius;
+} MapFileLight;
+
+typedef struct MapFileTrigger
+{
+        U32 Name;
+        U32 Data;
+        F32 Min[3];
+        F32 Max[3];
+} MapFileTrigger;
+
+typedef struct MapFileSpawn
+{
+        U32 Name;
+        F32 Position[3];
+        F32 Yaw;
+} MapFileSpawn;
+
+_Static_assert(sizeof(MapFileHeader) == 96, "MapFileHeader layout");
+_Static_assert(sizeof(MapFileMesh) == 56, "MapFileMesh layout");
+_Static_assert(sizeof(MapFileEntity) == 72, "MapFileEntity layout");
+_Static_assert(sizeof(MapFileLight) == 32, "MapFileLight layout");
+_Static_assert(sizeof(MapFileTrigger) == 32, "MapFileTrigger layout");
+_Static_assert(sizeof(MapFileSpawn) == 20, "MapFileSpawn layout");
+
+// Reader helpers
+
+static void MapFormatError(C8* Error, ISize ErrorCap, const C8* Format, ...)
+{
+        va_list Arguments;
+
+        if (Error == NULL || ErrorCap <= 0)
+        {
+                return;
+        }
+        va_start(Arguments, Format);
+        vsnprintf(Error, (USize)ErrorCap, Format, Arguments);
+        va_end(Arguments);
+}
+
+static Bool MapFormatFinite(const F32* Values, U32 Count)
+{
+        U32 I;
+
+        for (I = 0; I < Count; ++I)
+        {
+                if (!isfinite(Values[I]))
+                {
+                        return false;
+                }
+        }
+        return true;
+}
+
+static Bool MapFormatTableFits(U64 Offset, U64 Count, U64 EntrySize, U64 FileSize)
+{
+        return Offset <= FileSize && Count * EntrySize <= FileSize - Offset;
+}
+
+// Reader
+
+Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
+{
+        MemoryGp* Gp = MapInternal_Gp();
+        MapFileHeader Header;
+        Map* MapData;
+        void* FileData = NULL;
+        ISize FileSize = 0;
+        U64 StringBytes;
+        U64 Cursor;
+        U32 I;
+
+        if (Error && ErrorCap > 0)
+        {
+                Error[0] = '\0';
+        }
+        if (Gp == NULL)
+        {
+                MapFormatError(Error, ErrorCap, "map module is not initialized");
+                return NULL;
+        }
+        if (!FileSystem_IsInitialized())
+        {
+                MapFormatError(Error, ErrorCap, "file system module is not initialized");
+                return NULL;
+        }
+        if (Path == NULL || Path[0] == '\0')
+        {
+                MapFormatError(Error, ErrorCap, "invalid path");
+                return NULL;
+        }
+        if (!FileSystem_ReadFile(Gp, Path, &FileSize, &FileData, MemoryTagAssets) || FileData == NULL || FileSize < (ISize)sizeof(MapFileHeader))
+        {
+                MapFormatError(Error, ErrorCap, "'%s' is missing, unreadable or truncated", Path);
+                if (FileData)
+                {
+                        MemoryGp_Free(Gp, FileData);
+                }
+                return NULL;
+        }
+        memcpy(&Header, FileData, sizeof(Header));
+        if (Header.Magic != MAP_FORMAT_MAGIC)
+        {
+                MapFormatError(Error, ErrorCap, "'%s' is not a %s map", Path, MAP_EXTENSION);
+                MemoryGp_Free(Gp, FileData);
+                return NULL;
+        }
+        if (Header.Version != MAP_FORMAT_VERSION)
+        {
+                MapFormatError(Error, ErrorCap, "'%s' is map format version %u, expected %u", Path, Header.Version, MAP_FORMAT_VERSION);
+                MemoryGp_Free(Gp, FileData);
+                return NULL;
+        }
+        if (Header.Flags != 0)
+        {
+                MapFormatError(Error, ErrorCap, "'%s' uses unknown map flags %u", Path, Header.Flags);
+                MemoryGp_Free(Gp, FileData);
+                return NULL;
+        }
+        if (!MapFormatTableFits(Header.StringTableOffset, Header.StringCount, 4, (U64)FileSize)
+                || !MapFormatTableFits(Header.MeshTableOffset, Header.MeshCount, sizeof(MapFileMesh), (U64)FileSize)
+                || !MapFormatTableFits(Header.EntityTableOffset, Header.EntityCount, sizeof(MapFileEntity), (U64)FileSize)
+                || !MapFormatTableFits(Header.LightTableOffset, Header.LightCount, sizeof(MapFileLight), (U64)FileSize)
+                || !MapFormatTableFits(Header.TriggerTableOffset, Header.TriggerCount, sizeof(MapFileTrigger), (U64)FileSize)
+                || !MapFormatTableFits(Header.SpawnTableOffset, Header.SpawnCount, sizeof(MapFileSpawn), (U64)FileSize)
+                || Header.BlobRegionOffset > (U64)FileSize)
+        {
+                MapFormatError(Error, ErrorCap, "'%s' has a corrupt header", Path);
+                MemoryGp_Free(Gp, FileData);
+                return NULL;
+        }
+
+        MapData = (Map*)MemoryGp_Alloc(Gp, (ISize)sizeof(Map), MemoryTagAssets);
+        if (MapData == NULL)
+        {
+                MapFormatError(Error, ErrorCap, "map allocation failed");
+                MemoryGp_Free(Gp, FileData);
+                return NULL;
+        }
+        memset(MapData, 0, sizeof(*MapData));
+        snprintf(MapData->Path, sizeof(MapData->Path), "%s", Path);
+        MapData->FileData = (U8*)FileData;
+        MapData->FileSize = FileSize;
+
+        // Strings: one NUL-terminated copy plus an offset per string.
+
+        StringBytes = 0;
+        Cursor = Header.StringTableOffset;
+        for (I = 0; I < Header.StringCount; ++I)
+        {
+                U32 Length;
+
+                if (Cursor + 4 > (U64)FileSize)
+                {
+                        MapFormatError(Error, ErrorCap, "'%s' has a corrupt string table", Path);
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                memcpy(&Length, (const U8*)FileData + Cursor, sizeof(Length));
+                Cursor += 4;
+                if (Cursor + Length > (U64)FileSize)
+                {
+                        MapFormatError(Error, ErrorCap, "'%s' has a corrupt string table", Path);
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                StringBytes += Length + 1;
+                Cursor += Length;
+        }
+        MapData->StringCount = Header.StringCount;
+        if (Header.StringCount)
+        {
+                U64 Read = Header.StringTableOffset;
+                U32 Write = 0;
+                U32 S;
+
+                MapData->StringData = (C8*)MemoryGp_Alloc(Gp, (ISize)StringBytes, MemoryTagAssets);
+                MapData->StringOffsets = (U32*)MemoryGp_Alloc(Gp,
+                        ((ISize)Header.StringCount + 1) * (ISize)sizeof(U32), MemoryTagAssets);
+                if (MapData->StringData == NULL || MapData->StringOffsets == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "string table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                for (S = 0; S < Header.StringCount; ++S)
+                {
+                        U32 Length;
+
+                        memcpy(&Length, (const U8*)FileData + Read, sizeof(Length));
+                        Read += 4;
+                        MapData->StringOffsets[S] = Write;
+                        memcpy(MapData->StringData + Write, (const U8*)FileData + Read, Length);
+                        Write += Length;
+                        MapData->StringData[Write] = '\0';
+                        ++Write;
+                        Read += Length;
+                }
+                MapData->StringOffsets[Header.StringCount] = Write;
+        }
+
+        // Meshes: entries plus the blob pointers validated against the file.
+
+        MapData->MeshCount = Header.MeshCount;
+        if (Header.MeshCount)
+        {
+                MapData->Meshes = (MapMeshData*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.MeshCount * (ISize)sizeof(MapMeshData), MemoryTagAssets);
+                if (MapData->Meshes == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "mesh table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                memset(MapData->Meshes, 0, (ISize)Header.MeshCount * (ISize)sizeof(MapMeshData));
+        }
+        for (I = 0; I < Header.MeshCount; ++I)
+        {
+                MapFileMesh File;
+                MapMeshData* Mesh = &MapData->Meshes[I];
+                U64 VertexBytes;
+                U64 IndexBytes;
+                U32 K;
+
+                memcpy(&File, (const U8*)FileData + Header.MeshTableOffset + (U64)I * sizeof(MapFileMesh), sizeof(File));
+                if (File.Name >= Header.StringCount || File.VertexCount == 0 || File.IndexCount == 0
+                        || !MapFormatFinite(File.BaseColor, 3) || !isfinite(File.Roughness) || !isfinite(File.Metallic) || !isfinite(File.Alpha))
+                {
+                        MapFormatError(Error, ErrorCap, "'%s' mesh %u is invalid", Path, I);
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                VertexBytes = (U64)File.VertexCount * (U64)sizeof(RendererVertex);
+                IndexBytes = (U64)File.IndexCount * (U64)sizeof(U32);
+                if (File.VertexOffset < Header.BlobRegionOffset || File.VertexOffset % 16 != 0
+                        || File.IndexOffset < Header.BlobRegionOffset || File.IndexOffset % 4 != 0
+                        || VertexBytes > (U64)FileSize - File.VertexOffset || IndexBytes > (U64)FileSize - File.IndexOffset)
+                {
+                        MapFormatError(Error, ErrorCap, "'%s' mesh %u has a corrupt vertex or index blob", Path, I);
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                {
+                        const U32* Indices = (const U32*)((const U8*)FileData + File.IndexOffset);
+
+                        for (K = 0; K < File.IndexCount; ++K)
+                        {
+                                if (Indices[K] >= File.VertexCount)
+                                {
+                                        MapFormatError(Error, ErrorCap, "'%s' mesh %u index %u is out of range", Path, I, K);
+                                        MapLoad_DestroyMap(MapData);
+                                        return NULL;
+                                }
+                        }
+                }
+                Mesh->Name = File.Name;
+                Mesh->Flags = File.Flags;
+                memcpy(Mesh->BaseColor, File.BaseColor, sizeof(File.BaseColor));
+                Mesh->Roughness = File.Roughness;
+                Mesh->Metallic = File.Metallic;
+                Mesh->Alpha = File.Alpha;
+                Mesh->VertexCount = File.VertexCount;
+                Mesh->IndexCount = File.IndexCount;
+                Mesh->Vertices = (const RendererVertex*)((const U8*)FileData + File.VertexOffset);
+                Mesh->Indices = (const U32*)((const U8*)FileData + File.IndexOffset);
+        }
+
+        // Entities: entries plus the exact world bounds of the placed mesh.
+
+        MapData->EntityCount = Header.EntityCount;
+        if (Header.EntityCount)
+        {
+                MapData->Entities = (MapEntityData*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.EntityCount * (ISize)sizeof(MapEntityData), MemoryTagAssets);
+                if (MapData->Entities == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "entity table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+        }
+        for (I = 0; I < Header.EntityCount; ++I)
+        {
+                MapFileEntity File;
+                MapEntityData* Entity = &MapData->Entities[I];
+
+                memcpy(&File, (const U8*)FileData + Header.EntityTableOffset + (U64)I * sizeof(MapFileEntity), sizeof(File));
+                if (File.Mesh >= Header.MeshCount || File.Name >= Header.StringCount || !MapFormatFinite(File.Transform, 16))
+                {
+                        MapFormatError(Error, ErrorCap, "'%s' entity %u is invalid", Path, I);
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                Entity->Mesh = File.Mesh;
+                Entity->Name = File.Name;
+                memcpy(Entity->Transform, File.Transform, sizeof(File.Transform));
+                MapInternal_TransformBounds(Entity->Transform,
+                        MapData->Meshes[File.Mesh].Vertices, MapData->Meshes[File.Mesh].VertexCount,
+                        Entity->Min, Entity->Max);
+                if (I == 0)
+                {
+                        memcpy(MapData->Min, Entity->Min, sizeof(Entity->Min));
+                        memcpy(MapData->Max, Entity->Max, sizeof(Entity->Max));
+                }
+                else
+                {
+                        U32 Axis;
+
+                        for (Axis = 0; Axis < 3; ++Axis)
+                        {
+                                if (Entity->Min[Axis] < MapData->Min[Axis])
+                                {
+                                        MapData->Min[Axis] = Entity->Min[Axis];
+                                }
+                                if (Entity->Max[Axis] > MapData->Max[Axis])
+                                {
+                                        MapData->Max[Axis] = Entity->Max[Axis];
+                                }
+                        }
+                }
+        }
+
+        // Lights, triggers and spawns: straight copies after validation.
+
+        MapData->LightCount = Header.LightCount;
+        if (Header.LightCount)
+        {
+                MapData->Lights = (RendererLight*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.LightCount * (ISize)sizeof(RendererLight), MemoryTagAssets);
+                if (MapData->Lights == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "light table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                for (I = 0; I < Header.LightCount; ++I)
+                {
+                        MapFileLight File;
+
+                        memcpy(&File, (const U8*)FileData + Header.LightTableOffset + (U64)I * sizeof(MapFileLight), sizeof(File));
+                        if (!MapFormatFinite(&File.Position[0], 8))
+                        {
+                                MapFormatError(Error, ErrorCap, "'%s' light %u is invalid", Path, I);
+                                MapLoad_DestroyMap(MapData);
+                                return NULL;
+                        }
+                        memcpy(&MapData->Lights[I], &File, sizeof(RendererLight));
+                }
+        }
+
+        MapData->TriggerCount = Header.TriggerCount;
+        if (Header.TriggerCount)
+        {
+                MapData->Triggers = (MapTriggerData*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.TriggerCount * (ISize)sizeof(MapTriggerData), MemoryTagAssets);
+                if (MapData->Triggers == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "trigger table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                for (I = 0; I < Header.TriggerCount; ++I)
+                {
+                        MapFileTrigger File;
+
+                        memcpy(&File, (const U8*)FileData + Header.TriggerTableOffset + (U64)I * sizeof(MapFileTrigger), sizeof(File));
+                        if (File.Name >= Header.StringCount || File.Data >= Header.StringCount || !MapFormatFinite(File.Min, 3) || !MapFormatFinite(File.Max, 3))
+                        {
+                                MapFormatError(Error, ErrorCap, "'%s' trigger %u is invalid", Path, I);
+                                MapLoad_DestroyMap(MapData);
+                                return NULL;
+                        }
+                        MapData->Triggers[I].Name = File.Name;
+                        MapData->Triggers[I].Data = File.Data;
+                        memcpy(MapData->Triggers[I].Min, File.Min, sizeof(File.Min));
+                        memcpy(MapData->Triggers[I].Max, File.Max, sizeof(File.Max));
+                }
+        }
+
+        MapData->SpawnCount = Header.SpawnCount;
+        if (Header.SpawnCount)
+        {
+                MapData->Spawns = (MapSpawnData*)MemoryGp_Alloc(Gp,
+                        (ISize)Header.SpawnCount * (ISize)sizeof(MapSpawnData), MemoryTagAssets);
+                if (MapData->Spawns == NULL)
+                {
+                        MapFormatError(Error, ErrorCap, "spawn table allocation failed");
+                        MapLoad_DestroyMap(MapData);
+                        return NULL;
+                }
+                for (I = 0; I < Header.SpawnCount; ++I)
+                {
+                        MapFileSpawn File;
+
+                        memcpy(&File, (const U8*)FileData + Header.SpawnTableOffset + (U64)I * sizeof(MapFileSpawn), sizeof(File));
+                        if (File.Name >= Header.StringCount || !MapFormatFinite(File.Position, 3) || !isfinite(File.Yaw))
+                        {
+                                MapFormatError(Error, ErrorCap, "'%s' spawn %u is invalid", Path, I);
+                                MapLoad_DestroyMap(MapData);
+                                return NULL;
+                        }
+                        MapData->Spawns[I].Name = File.Name;
+                        memcpy(MapData->Spawns[I].Position, File.Position, sizeof(File.Position));
+                        MapData->Spawns[I].Yaw = File.Yaw;
+                }
+        }
+
+        if (!MapBvh_Build(&MapData->Bvh, MapData->Entities, MapData->EntityCount))
+        {
+                MapFormatError(Error, ErrorCap, "bvh allocation failed");
+                MapLoad_DestroyMap(MapData);
+                return NULL;
+        }
+        return MapData;
+}
+
+// Writer
+
+static U64 MapFormatAlign(U64 Value, U64 Alignment)
+{
+        return (Value + Alignment - 1) / Alignment * Alignment;
+}
+
+Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
+{
+        MemoryGp* Gp = MapInternal_Gp();
+        MapFileHeader Header;
+        MapFileMesh* MeshEntries;
+        U8* Buffer;
+        ISize BufferSize;
+        U64 StringBytes;
+        U64 Offset;
+        U64 Write;
+        U32 I;
+        Bool Result;
+
+        if (Gp == NULL)
+        {
+                MapInternal_SetError("map module is not initialized");
+                return false;
+        }
+        if (Builder == NULL || Path == NULL || Path[0] == '\0')
+        {
+                MapInternal_SetError("invalid builder or path");
+                return false;
+        }
+        for (I = 0; I < Builder->EntityCount; ++I)
+        {
+                if (Builder->Entities[I].Mesh >= Builder->MeshCount)
+                {
+                        MapInternal_SetError("entity %u references mesh %u of %u", I, Builder->Entities[I].Mesh, Builder->MeshCount);
+                        return false;
+                }
+        }
+
+        MeshEntries = NULL;
+        if (Builder->MeshCount)
+        {
+                MeshEntries = (MapFileMesh*)MemoryGp_Alloc(Gp,
+                        (ISize)Builder->MeshCount * (ISize)sizeof(MapFileMesh), MemoryTagTemp);
+                if (MeshEntries == NULL)
+                {
+                        MapInternal_SetError("mesh table allocation failed");
+                        return false;
+                }
+        }
+
+        // Layout pass: table offsets, then the 16-aligned blob region.
+
+        StringBytes = 0;
+        for (I = 0; I < Builder->StringCount; ++I)
+        {
+                StringBytes += 4 + Builder->Strings[I].Length;
+        }
+        memset(&Header, 0, sizeof(Header));
+        Header.Magic = MAP_FORMAT_MAGIC;
+        Header.Version = MAP_FORMAT_VERSION;
+        Header.StringCount = Builder->StringCount;
+        Header.MeshCount = Builder->MeshCount;
+        Header.EntityCount = Builder->EntityCount;
+        Header.LightCount = Builder->LightCount;
+        Header.TriggerCount = Builder->TriggerCount;
+        Header.SpawnCount = Builder->SpawnCount;
+        Header.StringTableOffset = sizeof(MapFileHeader);
+        Header.MeshTableOffset = MapFormatAlign(Header.StringTableOffset + StringBytes, 8);
+        Header.EntityTableOffset = Header.MeshTableOffset + (U64)Builder->MeshCount * sizeof(MapFileMesh);
+        Header.LightTableOffset = Header.EntityTableOffset + (U64)Builder->EntityCount * sizeof(MapFileEntity);
+        Header.TriggerTableOffset = Header.LightTableOffset + (U64)Builder->LightCount * sizeof(MapFileLight);
+        Header.SpawnTableOffset = Header.TriggerTableOffset + (U64)Builder->TriggerCount * sizeof(MapFileTrigger);
+        Header.BlobRegionOffset = MapFormatAlign(Header.SpawnTableOffset + (U64)Builder->SpawnCount * sizeof(MapFileSpawn), 16);
+
+        Offset = Header.BlobRegionOffset;
+        for (I = 0; I < Builder->MeshCount; ++I)
+        {
+                const MapBuilderMesh* Mesh = &Builder->Meshes[I];
+                MapFileMesh* Entry = &MeshEntries[I];
+
+                memset(Entry, 0, sizeof(*Entry));
+                Entry->Name = Mesh->Name;
+                Entry->Flags = Mesh->Flags;
+                Entry->VertexCount = Mesh->VertexCount;
+                Entry->IndexCount = Mesh->IndexCount;
+                Entry->VertexOffset = MapFormatAlign(Offset, 16);
+                Entry->IndexOffset = MapFormatAlign(Entry->VertexOffset + (U64)Mesh->VertexCount * sizeof(RendererVertex), 4);
+                Offset = Entry->IndexOffset + (U64)Mesh->IndexCount * sizeof(U32);
+                memcpy(Entry->BaseColor, Mesh->BaseColor, sizeof(Mesh->BaseColor));
+                Entry->Roughness = Mesh->Roughness;
+                Entry->Metallic = Mesh->Metallic;
+                Entry->Alpha = Mesh->Alpha;
+        }
+
+        BufferSize = (ISize)Offset;
+        Buffer = (U8*)MemoryGp_Alloc(Gp, BufferSize, MemoryTagTemp);
+        if (Buffer == NULL)
+        {
+                if (MeshEntries)
+                {
+                        MemoryGp_Free(Gp, MeshEntries);
+                }
+                MapInternal_SetError("map file allocation failed");
+                return false;
+        }
+        memset(Buffer, 0, (USize)BufferSize);
+
+        Write = 0;
+        memcpy(Buffer + Write, &Header, sizeof(Header));
+        Write = Header.StringTableOffset;
+        for (I = 0; I < Builder->StringCount; ++I)
+        {
+                memcpy(Buffer + Write, &Builder->Strings[I].Length, sizeof(U32));
+                Write += 4;
+                memcpy(Buffer + Write, Builder->Strings[I].Text, Builder->Strings[I].Length);
+                Write += Builder->Strings[I].Length;
+        }
+        Write = Header.MeshTableOffset;
+        if (Builder->MeshCount)
+        {
+                memcpy(Buffer + Write, MeshEntries, (USize)Builder->MeshCount * sizeof(MapFileMesh));
+                Write += (U64)Builder->MeshCount * sizeof(MapFileMesh);
+        }
+        Write = Header.EntityTableOffset;
+        for (I = 0; I < Builder->EntityCount; ++I)
+        {
+                MapFileEntity Entry;
+
+                memset(&Entry, 0, sizeof(Entry));
+                Entry.Mesh = Builder->Entities[I].Mesh;
+                Entry.Name = Builder->Entities[I].Name;
+                memcpy(Entry.Transform, Builder->Entities[I].Transform, sizeof(Entry.Transform));
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
+        Write = Header.LightTableOffset;
+        for (I = 0; I < Builder->LightCount; ++I)
+        {
+                MapFileLight Entry;
+
+                memcpy(&Entry, &Builder->Lights[I], sizeof(Entry));
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
+        Write = Header.TriggerTableOffset;
+        for (I = 0; I < Builder->TriggerCount; ++I)
+        {
+                MapFileTrigger Entry;
+
+                memset(&Entry, 0, sizeof(Entry));
+                Entry.Name = Builder->Triggers[I].Name;
+                Entry.Data = Builder->Triggers[I].Data;
+                memcpy(Entry.Min, Builder->Triggers[I].Min, sizeof(Entry.Min));
+                memcpy(Entry.Max, Builder->Triggers[I].Max, sizeof(Entry.Max));
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
+        Write = Header.SpawnTableOffset;
+        for (I = 0; I < Builder->SpawnCount; ++I)
+        {
+                MapFileSpawn Entry;
+
+                memset(&Entry, 0, sizeof(Entry));
+                Entry.Name = Builder->Spawns[I].Name;
+                memcpy(Entry.Position, Builder->Spawns[I].Position, sizeof(Entry.Position));
+                Entry.Yaw = Builder->Spawns[I].Yaw;
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
+        for (I = 0; I < Builder->MeshCount; ++I)
+        {
+                memcpy(Buffer + MeshEntries[I].VertexOffset, Builder->Meshes[I].Vertices,
+                        (USize)Builder->Meshes[I].VertexCount * sizeof(RendererVertex));
+                memcpy(Buffer + MeshEntries[I].IndexOffset, Builder->Meshes[I].Indices,
+                        (USize)Builder->Meshes[I].IndexCount * sizeof(U32));
+        }
+
+        Result = FileSystem_WriteFile(Path, Buffer, BufferSize);
+        MemoryGp_Free(Gp, Buffer);
+        if (MeshEntries)
+        {
+                MemoryGp_Free(Gp, MeshEntries);
+        }
+        if (!Result)
+        {
+                MapInternal_SetError("writing '%s' failed", Path);
+                return false;
+        }
+        return true;
+}
