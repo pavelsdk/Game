@@ -26,14 +26,14 @@ typedef struct RendererPoolRange
         VkDeviceSize Size;
 } RendererPoolRange;
 
-struct RendererMemoryPoolBlock
+typedef struct RendererMemoryPoolBlock
 {
         VkDeviceMemory Memory;
         U32 MemoryType;
         RendererPoolRange* Frees; // sorted by offset, coalesced
         U32 FreeCount;
         U32 FreeCapacity;
-};
+} RendererMemoryPoolBlock;
 
 static RendererMemoryPoolBlock RendererPools[RENDERER_POOL_MAX_BLOCKS];
 static U32 RendererPoolCount;

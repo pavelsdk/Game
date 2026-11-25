@@ -74,14 +74,18 @@ float ShadowFactor(vec3 WorldPosition, vec3 Normal, vec3 LightDirection)
         // whole cascade range, so this is a few centimeters of world space
         float NdotL = max(dot(Normal, LightDirection), 0.0);
         Coord.z -= 0.0015 + 0.002 * (1.0 - NdotL);
+        // textureOffset requires compile-time constant offsets, so the 3x3
+        // percentage-closer filter is unrolled explicitly
         float Shadow = 0.0;
-        for (int X = -1; X <= 1; ++X)
-        {
-                for (int Y = -1; Y <= 1; ++Y)
-                {
-                        Shadow += textureOffset(ShadowMap, Coord, ivec2(X, Y));
-                }
-        }
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(-1, -1));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(0, -1));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(1, -1));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(-1, 0));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(0, 0));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(1, 0));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(-1, 1));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(0, 1));
+        Shadow += textureOffset(ShadowMap, Coord, ivec2(1, 1));
         return Shadow / 9.0;
 }
 

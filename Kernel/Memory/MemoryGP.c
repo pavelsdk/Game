@@ -63,7 +63,7 @@ typedef struct GpClass
 {
 	MemorySlab* Cache; // created lazily under g->lock
 	MemorySlab* CacheA[2]; // 32 and 64 byte aligned variants, lazily and
-					only for the classes a request actually aligns to
+	// only for the classes a request actually aligns to
 	U32 Stride;
 } GpClass;
 

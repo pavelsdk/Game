@@ -18,7 +18,8 @@ enum
 	ShaderClusterBinning = 1,
 	ShaderLighting = 2,
 	ShaderComposition = 3,
-	ShaderCount = 4
+	ShaderShadow = 4,
+	ShaderCount = 5
 };
 
 // Largest variant count of a single shader.
