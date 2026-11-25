@@ -1,6 +1,7 @@
 /*
         RendererMemory.c - dedicated device allocations (buffers, images), the
-        synchronous staging upload and the mesh objects.
+        synchronous staging upload, the deferred mesh deletion queue and the
+        mesh objects.
 */
 
 #include "RendererInternal.h"
@@ -225,29 +226,75 @@ static Bool RendererMemory_WaitUploadFence()
         return false;
 }
 
-Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, const void* Src, ISize Size)
+// Keep the upload fence invariant after a failed submit: an empty command
+// buffer signals the fence (the frame path has RendererFrame_SignalFence for
+// exactly this), so the next upload does not wait 5 s and fail.
+
+static Bool RendererMemory_SignalUploadFence()
 {
         VkCommandBufferBeginInfo BeginInfo;
         VkSubmitInfo SubmitInfo;
-        VkDeviceSize Offset = 0;
+        VkResult Result;
 
-        if (!GlobalRenderer.Initialized || Dst == NULL || Dst->Buffer == VK_NULL_HANDLE || Src == NULL || Size <= 0)
+        memset(&BeginInfo, 0, sizeof(BeginInfo));
+        BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo) != VK_SUCCESS)
         {
                 return false;
         }
-        while (Offset < (VkDeviceSize)Size)
+        if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
         {
-                VkBufferCopy Region;
-                VkDeviceSize Chunk = (VkDeviceSize)Size - Offset;
+                return false;
+        }
+        memset(&SubmitInfo, 0, sizeof(SubmitInfo));
+        SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        SubmitInfo.commandBufferCount = 1;
+        SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
+        Result = Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence);
+        Vk.DeviceWaitIdle(GlobalRenderer.Device); // the scratch command buffer must not stay pending
+        return Result == VK_SUCCESS;
+}
 
-                // the previous chunk must be done with the staging buffer (the fence starts signaled)
-                if (!RendererMemory_WaitUploadFence())
+// Regions of one upload call (the vertex and index data of a mesh share a
+// single submit-and-wait cycle while they fit into the staging buffer).
+#define RENDERER_UPLOAD_MAX_REGIONS 8
+
+Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count)
+{
+        VkCommandBufferBeginInfo BeginInfo;
+        VkSubmitInfo SubmitInfo;
+        VkDeviceSize Done[RENDERER_UPLOAD_MAX_REGIONS];
+        VkDeviceSize Total = 0;
+        U32 R;
+
+        if (!GlobalRenderer.Initialized || Regions == NULL || Count == 0 || Count > RENDERER_UPLOAD_MAX_REGIONS)
+        {
+                return false;
+        }
+        memset(Done, 0, sizeof(Done));
+        for (R = 0; R < Count; ++R)
+        {
+                if (Regions[R].Dst == NULL || Regions[R].Dst->Buffer == VK_NULL_HANDLE
+                        || Regions[R].Src == NULL || Regions[R].Size <= 0)
                 {
                         return false;
                 }
-                if (Chunk > GlobalRenderer.UploadStagingSize)
+                Total += (VkDeviceSize)Regions[R].Size;
+        }
+
+        // One pass per staging buffer fill: everything that fits is copied in
+        // a single submit-and-wait cycle (the fence starts signaled).
+        while (Total > 0)
+        {
+                VkBufferCopy Copies[RENDERER_UPLOAD_MAX_REGIONS * 4]; // four chunks per region per pass at most
+                VkDeviceSize StagingOffset = 0;
+                U32 CopyCount = 0;
+                Bool More = false;
+
+                if (!RendererMemory_WaitUploadFence())
                 {
-                        Chunk = GlobalRenderer.UploadStagingSize;
+                        return false;
                 }
                 memset(&BeginInfo, 0, sizeof(BeginInfo));
                 BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -256,12 +303,44 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
                 {
                         return false;
                 }
-                memcpy(GlobalRenderer.UploadStagingMapped, (const C8*)Src + Offset, (USize)Chunk);
-                memset(&Region, 0, sizeof(Region));
-                Region.srcOffset = 0;
-                Region.dstOffset = DstOffset + Offset;
-                Region.size = Chunk;
-                Vk.CmdCopyBuffer(GlobalRenderer.UploadCommand, GlobalRenderer.UploadStagingBuffer, Dst->Buffer, 1, &Region);
+                for (R = 0; R < Count && CopyCount < RENDERER_ARRAY_COUNT(Copies); ++R)
+                {
+                        VkDeviceSize RegionSize = (VkDeviceSize)Regions[R].Size;
+
+                        while (Done[R] < RegionSize && StagingOffset < GlobalRenderer.UploadStagingSize
+                                && CopyCount < RENDERER_ARRAY_COUNT(Copies))
+                        {
+                                VkDeviceSize Chunk = RegionSize - Done[R];
+                                VkDeviceSize Space = GlobalRenderer.UploadStagingSize - StagingOffset;
+
+                                if (Chunk > Space)
+                                {
+                                        Chunk = Space;
+                                }
+                                memcpy((C8*)GlobalRenderer.UploadStagingMapped + StagingOffset,
+                                        (const C8*)Regions[R].Src + Done[R], (USize)Chunk);
+                                memset(&Copies[CopyCount], 0, sizeof(Copies[CopyCount]));
+                                Copies[CopyCount].srcOffset = StagingOffset;
+                                Copies[CopyCount].dstOffset = Regions[R].Offset + Done[R];
+                                Copies[CopyCount].size = Chunk;
+                                Done[R] += Chunk;
+                                StagingOffset += Chunk;
+                                Total -= Chunk;
+                                ++CopyCount;
+                        }
+                }
+                for (R = 0; R < Count; ++R)
+                {
+                        if (Done[R] < (VkDeviceSize)Regions[R].Size)
+                        {
+                                More = true; // a region larger than the staging buffer: tiled over passes
+                                break;
+                        }
+                }
+                for (R = 0; R < CopyCount; ++R)
+                {
+                        Vk.CmdCopyBuffer(GlobalRenderer.UploadCommand, GlobalRenderer.UploadStagingBuffer, Regions[R].Dst->Buffer, 1, &Copies[R]);
+                }
                 if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
                 {
                         return false;
@@ -273,21 +352,167 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
                 Vk.ResetFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence);
                 if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence) != VK_SUCCESS)
                 {
+                        RendererMemory_SignalUploadFence();
                         return false;
                 }
                 if (!RendererMemory_WaitUploadFence())
                 {
                         return false;
                 }
-                Offset += Chunk;
+                if (!More && Total > 0)
+                {
+                        return false; // unreachable: guards a stuck accounting bug from looping forever
+                }
         }
         return true;
+}
+
+Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, const void* Src, ISize Size)
+{
+        RendererUploadRegion Region;
+
+        Region.Dst = Dst;
+        Region.Offset = DstOffset;
+        Region.Src = Src;
+        Region.Size = Size;
+        return RendererMemory_UploadRegions(&Region, 1);
+}
+
+// Deferred mesh destruction
+
+// A destroyed mesh's buffers may still be referenced by the frame submissions
+// that are in flight. Instead of a full device stall per mesh, the deletion
+// is queued with a mark per live output (its submission serial at the queue
+// moment) and retired once every output's frame slot fence waits advanced
+// past it - see the CompletedSerial tracking in RendererFrame.c.
+
+typedef struct RendererDeferredMark
+{
+        RendererOutput* Output;
+        U32 Serial;
+} RendererDeferredMark;
+
+struct RendererDeferredDelete
+{
+        RendererBuffer Buffers[2]; // index buffer, vertex buffer
+        void* Memory; // the RendererMesh allocation
+        RendererDeferredDelete* Next;
+        U32 MarkCount;
+        RendererDeferredMark Marks[1];
+};
+
+static Bool RendererMemory_DeferredReady(RendererDeferredDelete* Entry)
+{
+        U32 I;
+
+        for (I = 0; I < Entry->MarkCount; ++I)
+        {
+                if (Entry->Marks[I].Output->CompletedSerial < Entry->Marks[I].Serial)
+                {
+                        return false;
+                }
+        }
+        return true;
+}
+
+static void RendererMemory_RetireDeferred(RendererDeferredDelete* Entry)
+{
+        RendererMemory_DestroyBuffer(&Entry->Buffers[0]);
+        RendererMemory_DestroyBuffer(&Entry->Buffers[1]);
+        MemoryGp_Free(GlobalRenderer.Gp, Entry->Memory);
+        MemoryGp_Free(GlobalRenderer.Gp, Entry);
+}
+
+void RendererMemory_DeferMesh(RendererMesh* Mesh)
+{
+        RendererDeferredDelete* Entry;
+        RendererOutput* Output;
+        ISize Size;
+        U32 Count = 0;
+        U32 I = 0;
+
+        if (Mesh == NULL)
+        {
+                return;
+        }
+        for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
+        {
+                ++Count;
+        }
+        Size = (ISize)sizeof(RendererDeferredDelete) + (ISize)(Count > 0 ? Count - 1 : 0) * (ISize)sizeof(RendererDeferredMark);
+        Entry = (RendererDeferredDelete*)MemoryGp_Alloc(GlobalRenderer.Gp, Size, MemoryTagRenderer);
+        if (Entry == NULL)
+        {
+                // the queue allocation failed: fall back to the full stall, slow but correct
+                Vk.DeviceWaitIdle(GlobalRenderer.Device);
+                RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
+                RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
+                MemoryGp_Free(GlobalRenderer.Gp, Mesh);
+                return;
+        }
+        memset(Entry, 0, (USize)Size);
+        Entry->Buffers[0] = Mesh->IndexBuffer;
+        Entry->Buffers[1] = Mesh->VertexBuffer;
+        Entry->Memory = Mesh;
+        Entry->MarkCount = Count;
+        for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
+        {
+                Entry->Marks[I].Output = Output;
+                Entry->Marks[I].Serial = Output->SubmissionSerial;
+                ++I;
+        }
+        Entry->Next = GlobalRenderer.DeferredDeletes;
+        GlobalRenderer.DeferredDeletes = Entry;
+}
+
+void RendererMemory_FlushDeferred()
+{
+        RendererDeferredDelete* Previous = NULL;
+        RendererDeferredDelete* Entry = GlobalRenderer.DeferredDeletes;
+
+        while (Entry != NULL)
+        {
+                RendererDeferredDelete* Next = Entry->Next;
+
+                if (RendererMemory_DeferredReady(Entry))
+                {
+                        RendererMemory_RetireDeferred(Entry);
+                        if (Previous == NULL)
+                        {
+                                GlobalRenderer.DeferredDeletes = Next;
+                        }
+                        else
+                        {
+                                Previous->Next = Next;
+                        }
+                }
+                else
+                {
+                        Previous = Entry;
+                }
+                Entry = Next;
+        }
+}
+
+void RendererMemory_FlushAllDeferred()
+{
+        RendererDeferredDelete* Entry = GlobalRenderer.DeferredDeletes;
+
+        while (Entry != NULL)
+        {
+                RendererDeferredDelete* Next = Entry->Next;
+
+                RendererMemory_RetireDeferred(Entry);
+                Entry = Next;
+        }
+        GlobalRenderer.DeferredDeletes = NULL;
 }
 
 // Meshes
 
 RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
 {
+        RendererUploadRegion Regions[2];
         RendererMesh* Mesh;
         VkDeviceSize VertexSize;
         VkDeviceSize IndexSize;
@@ -315,15 +540,24 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         IndexSize = (VkDeviceSize)Params->IndexCount * sizeof(U32);
         if (!RendererMemory_CreateBuffer(&Mesh->VertexBuffer, VertexSize,
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                || !RendererMemory_Upload(&Mesh->VertexBuffer, 0, Params->Vertices, (ISize)VertexSize))
+                || !RendererMemory_CreateBuffer(&Mesh->IndexBuffer, IndexSize,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
         {
+                RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                 RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
                 MemoryGp_Free(GlobalRenderer.Gp, Mesh);
                 return NULL;
         }
-        if (!RendererMemory_CreateBuffer(&Mesh->IndexBuffer, IndexSize,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                || !RendererMemory_Upload(&Mesh->IndexBuffer, 0, Params->Indices, (ISize)IndexSize))
+        // both uploads share one submit-and-wait cycle while they fit into the staging buffer
+        Regions[0].Dst = &Mesh->VertexBuffer;
+        Regions[0].Offset = 0;
+        Regions[0].Src = Params->Vertices;
+        Regions[0].Size = (ISize)VertexSize;
+        Regions[1].Dst = &Mesh->IndexBuffer;
+        Regions[1].Offset = 0;
+        Regions[1].Src = Params->Indices;
+        Regions[1].Size = (ISize)IndexSize;
+        if (!RendererMemory_UploadRegions(Regions, 2))
         {
                 RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                 RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
@@ -357,8 +591,5 @@ void RendererMesh_Destroy(RendererMesh* Mesh)
         {
                 return;
         }
-        Vk.DeviceWaitIdle(GlobalRenderer.Device);
-        RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
-        RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
-        MemoryGp_Free(GlobalRenderer.Gp, Mesh);
+        RendererMemory_DeferMesh(Mesh); // retired once the in-flight frames are done, no device stall
 }

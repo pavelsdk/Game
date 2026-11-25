@@ -45,16 +45,24 @@
                         into the swapchain image.
         - The cluster grid is ClusterX x ClusterY x RENDERER_CLUSTER_SLICES with
                         16 pixel tiles and a logarithmic depth split between the camera
-                        near and far planes. The cluster bounding boxes are rebuilt (with a
-                        short device stall) whenever the output size or the camera near/far
-                        planes change; everything else is rebuilt without any stall.
+                        near and far planes. The cluster bounding boxes are derived
+                        analytically inside the binning shader from the projection and
+                        the tile bounds, so no box buffer exists and camera or size
+                        changes never stall the device. The light lists are tile-major
+                        (one workgroup covers two tiles), the counts one contiguous
+                        array.
         - Light binning caps at RENDERER_MAX_CLUSTER_LIGHTS lights per cluster and
                         silently drops the overflow; the light array itself is capped at
                         RENDERER_MAX_LIGHTS and the overflow is dropped the same way.
         - Vertex data is 32 bytes: Position[3], Normal[3], Uv[2] (all F32), and
                         indices are U32. Mesh uploads run through a 16 MiB staging buffer
-                        (tiled in chunks for larger meshes) and block until the copy
+                        (tiled in chunks for larger meshes, the vertex and index data
+                        share one submit-and-wait cycle) and block until the copy
                         finishes; create meshes at load time, not per frame.
+        - RendererMesh_Destroy does not stall the device: the buffers retire
+                        a few frames later, once every submission that was in flight
+                        at the destroy call has finished (keyed to the frame slot
+                        fences). A mesh must not be drawn after its destroy call.
         - Each buffer and image owns one dedicated VkDeviceMemory (no suballocation
                         v1); the module never reserves device memory beyond the resources
                         the caller creates.
@@ -67,14 +75,21 @@
                         G-buffer pipeline per compiled G-buffer variant and picks it per
                         draw from the mesh flags; nothing is ever compiled at runtime.
         - RendererOutput_BeginFrame handles window resizing and minimization: a
-                        resize recreates the swapchain and the render targets at the next
-                        begin, a minimized window skips frames until it is visible again.
+                        resize recreates only the swapchain, the render targets and the
+                        cluster storage at the next begin (the pipelines, layouts and
+                        pools stay; the previous swapchain is passed as oldSwapchain), a
+                        minimized window skips frames until it is visible again. A failed
+                        recreate restores the previous targets and retries at the next
+                        begin, so one transient error never breaks the output for good.
         - Present mode is FIFO (vsync) or MAILBOX / IMMEDIATE without vsync,
                         whatever the surface supports; RendererOutput_SetVsync switches at runtime.
         - RendererStats carries GPU pass timings from timestamp queries
                         (frame total, G-buffer, binning, lighting, composition) next to the
-                        CPU frame time, smoothed and raw; they stay 0 on queues without
-                        timestamp support.
+                        CPU frame time and the fence / acquire waits it includes, smoothed
+                        and raw; they stay 0 on queues without timestamp support. The frame
+                        is submitted in two batches: everything up to lighting runs
+                        unblocked, only the composition batch waits on the swapchain
+                        acquire.
         - The pipeline cache is persisted to phosphor_pipeline_cache.bin next to
                         the executable and reused by the next start; a stale or foreign blob
                         is rejected by the driver and silently rebuilt.
@@ -267,7 +282,8 @@ void RendererOutput_Destroy(RendererOutput* Output);
 * Returns false when the output is NULL or rendering cannot continue this
 * frame (e.g. the surface is lost); a minimized window returns true and skips
 * drawing until it is visible again. Lights beyond RENDERER_MAX_LIGHTS are
-* dropped. */
+* dropped, and a NULL Lights array with a nonzero count is treated as no
+* lights instead of crashing. */
 Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Camera, const RendererEnvironment* Environment, const RendererLight* Lights, U32 LightCount);
 
 /* Append one draw of Mesh with the given model matrix. Transform is column
@@ -293,8 +309,12 @@ Bool RendererOutput_SetVsync(RendererOutput* Output, Bool Vsync);
 typedef struct RendererStats
 {
         U64 FrameCount; // frames presented since the output was created
-        F32 LastCpuFrameMs; // BeginFrame..EndFrame wall time of the last frame
+        F32 LastCpuFrameMs; // BeginFrame..EndFrame wall time of the last frame (waits included)
         F32 SmoothedCpuFrameMs; // exponentially smoothed CPU frame time
+        F32 LastCpuFenceWaitMs; // frame slot fence wait inside BeginFrame of the last frame
+        F32 SmoothedCpuFenceWaitMs; // exponentially smoothed fence wait
+        F32 LastCpuAcquireWaitMs; // swapchain image acquire wait inside BeginFrame of the last frame
+        F32 SmoothedCpuAcquireWaitMs; // exponentially smoothed acquire wait
         F32 LastGpuFrameMs; // GPU busy time of the last completed frame
         F32 SmoothedGpuFrameMs; // exponentially smoothed GPU frame time
         F32 GpuGBufferMs; // GPU time of the last G-buffer pass

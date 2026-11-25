@@ -305,8 +305,9 @@ int main()
 
                 if ((Frame % 120) == 0 && RendererOutput_GetStats(Output, &Stats))
                 {
-                        printf("frame %llu: cpu %.2f ms (avg %.2f), gpu %.2f ms (avg %.2f): gbuffer %.2f, binning %.2f, lighting %.2f, composition %.2f; %u draws, %u lights, %u clusters %ux%u\n",
+                        printf("frame %llu: cpu %.2f ms (avg %.2f, fence wait %.2f, acquire wait %.2f), gpu %.2f ms (avg %.2f): gbuffer %.2f, binning %.2f, lighting %.2f, composition %.2f; %u draws, %u lights, %u clusters %ux%u\n",
                                 (unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.SmoothedCpuFrameMs,
+                                Stats.LastCpuFenceWaitMs, Stats.LastCpuAcquireWaitMs,
                                 Stats.LastGpuFrameMs, Stats.SmoothedGpuFrameMs, Stats.GpuGBufferMs, Stats.GpuBinningMs,
                                 Stats.GpuLightingMs, Stats.GpuCompositionMs, Stats.DrawCalls,
                                 Stats.LightCount, Stats.ClusterCount, Stats.Width, Stats.Height);

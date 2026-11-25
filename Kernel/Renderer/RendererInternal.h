@@ -138,6 +138,8 @@ extern RendererDispatch Vk;
 
 // Module state (defined in RendererCore.c, main thread only)
 
+typedef struct RendererDeferredDelete RendererDeferredDelete;
+
 typedef struct RendererState
 {
         volatile long Initialized;
@@ -157,6 +159,8 @@ typedef struct RendererState
         VkQueue Queue;
         VkPhysicalDeviceMemoryProperties MemoryProperties;
         VkPipelineCache PipelineCache; // shared by every pipeline creation
+        RendererOutput* Outputs; // every live output, for deferred delete progress tracking
+        RendererDeferredDelete* DeferredDeletes; // mesh buffers waiting for their last frame to retire
         VkFormat AlbedoFormat; // R8G8B8A8_UNORM
         VkFormat NormalFormat; // R16G16B16A16_SFLOAT
         VkFormat DepthFormat; // D32_SFLOAT or D24_UNORM_S8_UINT
@@ -186,7 +190,7 @@ typedef struct RendererGpuFrame
         F32 Ambient[4]; // rgb ambient color, w unused
         F32 SunDirection[4]; // xyz view space, w unused
         F32 SunColor[4]; // rgb, w unused
-        F32 Params[4]; // x: light count, y: exposure, z,w unused
+        F32 Params[4]; // x: light count, y: exposure, z: output width, w: output height
 } RendererGpuFrame;
 
 typedef struct RendererGpuLight
@@ -194,12 +198,6 @@ typedef struct RendererGpuLight
         F32 PositionRadius[4]; // view-space xyz, radius
         F32 ColorIntensity[4]; // rgb, intensity
 } RendererGpuLight;
-
-typedef struct RendererGpuCluster
-{
-        F32 Min[4]; // view-space aabb min, w unused
-        F32 Max[4]; // view-space aabb max, w unused
-} RendererGpuCluster;
 
 // Per-allocation Vulkan resource wrappers (one dedicated VkDeviceMemory each)
 
@@ -226,7 +224,8 @@ typedef struct RendererImage
 
 typedef struct RendererFrame
 {
-        VkCommandBuffer Command;
+        VkCommandBuffer Command; // G-buffer, binning and lighting: never waits on the acquire
+        VkCommandBuffer CompositionCommand; // swapchain transition and composition: waits on the acquire
         VkFence Fence;
         VkSemaphore AcquireSemaphore;
         VkDescriptorSet FrameSet; // set 0 of the frame uniform
@@ -235,18 +234,17 @@ typedef struct RendererFrame
         Bool TimestampsWritten; // false until the slot's command buffer (which resets and writes its queries) has been submitted at least once
 } RendererFrame;
 
+// Cluster light list layout (tile major, so one binning workgroup writes a
+// contiguous range): counts at [ClusterIndex], light indices at
+// [ClusterCount + ClusterIndex * MaxLightsPerCluster].
 typedef struct RendererClusterGrid
 {
         U32 GridX;
         U32 GridY;
         U32 GridZ;
         U32 ClusterCount;
-        F32 NearZ;
-        F32 FarZ;
-        F32 FovYRadians;
         VkDeviceSize LightsSize; // bytes of the cluster light list
-        RendererBuffer Aabb; // mapped, rebuilt on resize / camera change
-        RendererBuffer Lights; // device local, zeroed and rebuilt every frame
+        RendererBuffer Lights; // device local, counts and indices rebuilt every frame
 } RendererClusterGrid;
 
 typedef struct RendererDraw
@@ -271,13 +269,17 @@ struct RendererMesh
 struct RendererOutput
 {
         UiWindow* Window;
+        struct RendererOutput* Next; // live output list, for deferred delete progress tracking
         VkSurfaceKHR Surface;
         VkSwapchainKHR Swapchain;
         VkFormat SwapchainFormat;
+        VkFormat PipelineFormat; // swapchain format the pipelines were built for
         U32 Width;
         U32 Height;
         U32 ImageCount;
         U32 ImageIndex;
+        U32 SubmissionSerial; // completed EndFrame submits of this output
+        U32 CompletedSerial; // submissions known finished on the device (fence waits)
         VkImage SwapchainImages[RENDERER_MAX_SWAPCHAIN_IMAGES];
         VkImageView SwapchainViews[RENDERER_MAX_SWAPCHAIN_IMAGES];
         VkSemaphore RenderSemaphores[RENDERER_MAX_SWAPCHAIN_IMAGES]; // signaled per acquired image, waited on by present
@@ -341,6 +343,10 @@ VkShaderModule RendererCore_CreateShaderModule(const ShaderBinary* Binary);
  * extension, so callers do not need to check). */
 void RendererCore_NameObject(VkObjectType Type, U64 Handle, const C8* Name);
 
+/* Aspect mask a depth image barrier needs: depth only for D32, depth and
+ * stencil for the D24S8 fallback (VUID-VkImageMemoryBarrier2-aspectMask). */
+VkImageAspectFlags RendererCore_DepthBarrierAspect();
+
 // Column-major math (right-handed view, Vulkan NDC: y down, depth 0..1).
 // Matrices are 16 floats: m[Column * 4 + Row]; translation in m[12..14].
 
@@ -372,51 +378,95 @@ void RendererMemory_DestroyImage(RendererImage* Image);
  * Returns false when Dst is not device local (or an upload failed). */
 Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, const void* Src, ISize Size);
 
+/* One upload region of RendererMemory_UploadRegions. */
+typedef struct RendererUploadRegion
+{
+        const RendererBuffer* Dst;
+        VkDeviceSize Offset;
+        const void* Src;
+        ISize Size;
+} RendererUploadRegion;
+
+/* Same as RendererMemory_Upload for several regions (the vertex and index
+ * data of one mesh share a single submit-and-wait cycle while they fit into
+ * the staging buffer). Returns false on a bad input or a failed upload. */
+Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count);
+
+/* Defer the destruction of a mesh (its buffers and its allocation) until
+ * every submission that was in flight at the call can no longer reference
+ * it; retires at the frame flush points instead of stalling the device. */
+void RendererMemory_DeferMesh(RendererMesh* Mesh);
+
+/* Retire the deferred deletions whose frames finished on the device. */
+void RendererMemory_FlushDeferred();
+
+/* Retire every deferred deletion unconditionally (the caller guarantees the
+ * device is idle: shutdown and output destruction paths). */
+void RendererMemory_FlushAllDeferred();
+
 // RendererSwapchain.c (also owns the render targets and the resize path)
 
-/* Create the surface on the window and everything that depends on the
- * surface format (swapchain, render targets). Returns false on failure. */
+/* Create the surface on the window. Returns false on failure. */
 Bool RendererSwapchain_CreateSurface(RendererOutput* Output);
 
-/* (Re)create the swapchain, render targets, cluster storage, descriptor
- * sets and pipelines for the current window size. Destroys the previous
- * objects first and stalls the device. Returns false on failure. */
-Bool RendererSwapchain_CreateTargets(RendererOutput* Output);
+/* Query the surface formats and pick the swapchain format into
+ * Output->SwapchainFormat. Returns false on failure. */
+Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output);
 
-/* Destroy swapchain and targets (keeps surface, layouts and pools alive). */
+/* (Re)create the swapchain, the render targets and the cluster storage for
+ * the current window size and rewrite the size-dependent descriptor
+ * bindings. OldSwapchain (the retired handle of the previous one, NULL at
+ * first creation) is passed to vkCreateSwapchainKHR so the driver can reuse
+ * its memory. The size-dependent fields of Output must be empty (the caller
+ * snapshots and retires the previous objects itself). Returns false on
+ * failure with the half-created objects destroyed. */
+Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldSwapchain);
+
+/* Destroy swapchain and targets (keeps surface, pipelines, layouts and
+ * pools alive; the caller guarantees the device is idle). */
 void RendererSwapchain_DestroyTargets(RendererOutput* Output);
 
 void RendererSwapchain_DestroySurface(RendererOutput* Output);
 
 // RendererPipeline.c
 
-/* Create samplers, descriptor set layouts, descriptor pool, the descriptor
- * sets, the pipeline layouts and the pipelines for the current target formats
- * (one G-buffer pipeline per compiled shader variant). Returns false on
- * failure; every half-created object is destroyed. */
-Bool RendererPipeline_CreateObjects(RendererOutput* Output);
+/* Create the size-independent objects (samplers, set layouts, descriptor
+ * pool and sets, pipeline layouts and the pipelines, one G-buffer pipeline
+ * per compiled shader variant) for Output->SwapchainFormat. Returns false
+ * on failure; every half-created object is destroyed. */
+Bool RendererPipeline_CreateStaticObjects(RendererOutput* Output);
 
-void RendererPipeline_DestroyObjects(RendererOutput* Output);
+void RendererPipeline_DestroyStaticObjects(RendererOutput* Output);
+
+/* Rewrite the descriptor bindings that reference the current render
+ * targets and cluster storage (the frame sets and layouts stay). */
+void RendererPipeline_UpdateDescriptors(RendererOutput* Output);
+
+/* Rebuild the composition pipeline for a new swapchain format (the old one
+ * is destroyed only after the new pipeline exists). Returns false on
+ * failure; the previous pipeline stays valid then. */
+Bool RendererPipeline_RecreateCompositionPipeline(RendererOutput* Output, VkFormat ColorFormat);
 
 // RendererCluster.c
 
-/* Allocate the cluster grid for the current output size and camera values
- * and fill the mapped aabb buffer (device local light list is created too).
+/* Allocate the cluster light list for the current output size (the cluster
+ * bounding boxes are derived in the binning shader, nothing to fill here).
  * Returns false on failure. */
-Bool RendererCluster_Create(RendererOutput* Output, F32 NearZ, F32 FarZ, F32 FovYRadians);
+Bool RendererCluster_Create(RendererOutput* Output);
 
 void RendererCluster_Destroy(RendererOutput* Output);
 
-/* Rebuild the aabb buffer for new camera values (stalls the device because
- * the in-flight frames may still read the old boxes). Returns false on
- * failure; the previous boxes stay valid then. */
-Bool RendererCluster_Rebuild(RendererOutput* Output, F32 NearZ, F32 FarZ, F32 FovYRadians);
-
 // RendererFrame.c
 
-/* Record every pass of the current frame into the frame's command buffer.
- * Returns false when recording fails (the frame is not submitted then). */
+/* Record the G-buffer pass, the light binning and the lighting into the
+ * frame's command buffer. Returns false when recording fails (the frame is
+ * not submitted then). */
 Bool RendererFrame_Record(RendererOutput* Output);
 
-/* Submit the recorded frame and present the swapchain image. */
+/* Record the swapchain transition and the composition into the frame's
+ * composition command buffer. Returns false when recording fails. */
+Bool RendererFrame_RecordComposition(RendererOutput* Output);
+
+/* Submit the recorded frame (two batches: the main pass runs without the
+ * acquire wait, the composition waits on it) and present the image. */
 Bool RendererFrame_Submit(RendererOutput* Output);

@@ -270,10 +270,13 @@ static void* RendererCore_LoadCacheBlob(USize* OutSize)
                 return NULL;
         }
         rewind(File);
-        Data = malloc((USize)Length);
+        Data = MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)Length, MemoryTagRenderer); // tracked by the module allocator, like every other blob
         if (Data == NULL || fread(Data, 1, (USize)Length, File) != (USize)Length)
         {
-                free(Data);
+                if (Data != NULL)
+                {
+                        MemoryGp_Free(GlobalRenderer.Gp, Data);
+                }
                 fclose(File);
                 return NULL;
         }
@@ -324,9 +327,11 @@ Bool Renderer_Initialize(const RendererParams* Params)
         VkDevice Device;
         VkInstance Instance;
         VkPipelineCacheCreateInfo CacheInfo;
+        VkPipelineCache PipelineCache = VK_NULL_HANDLE;
         VkResult Result;
         F32 QueuePriority = 1.0f;
         USize CacheBlobSize = 0;
+        void* CacheBlob = NULL;
         U32 Heap;
         U32 Version = 0;
         Bool DebugUtils = false;
@@ -493,37 +498,6 @@ Bool Renderer_Initialize(const RendererParams* Params)
         Vk.GetDeviceQueue(Device, GlobalRenderer.QueueFamily, 0, &Queue);
         GlobalRenderer.Queue = Queue;
 
-        // one cache for every pipeline the module ever creates (outputs share
-        // it, so swapchain recreations reuse the compiled pipeline data); the
-        // persisted blob of a previous run seeds it while the driver accepts it
-        {
-                void* CacheBlob = RendererCore_LoadCacheBlob(&CacheBlobSize);
-
-                memset(&CacheInfo, 0, sizeof(CacheInfo));
-                CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-                CacheInfo.initialDataSize = CacheBlobSize;
-                CacheInfo.pInitialData = CacheBlob;
-                Result = Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &GlobalRenderer.PipelineCache);
-                if (Result != VK_SUCCESS && CacheBlob != NULL)
-                {
-                        memset(&CacheInfo, 0, sizeof(CacheInfo)); // stale or foreign data: start empty
-                        CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-                        Result = Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &GlobalRenderer.PipelineCache);
-                }
-                free(CacheBlob);
-        }
-        if (Result != VK_SUCCESS)
-        {
-                RendererCore_SetError("vkCreatePipelineCache failed");
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
-                return false;
-        }
-
         GlobalRenderer.Adapter.DedicatedVideoBytes = 0;
         for (Heap = 0; Heap < GlobalRenderer.MemoryProperties.memoryHeapCount; ++Heap)
         {
@@ -533,6 +507,8 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 }
         }
 
+        // the module allocator exists before anything below can fail against it
+        // (the pipeline cache blob below is allocated through it as well)
         memset(&GpParams, 0, sizeof(GpParams));
         GpParams.Name = (Params && Params->Name) ? Params->Name : "renderer";
         GlobalRenderer.Gp = MemoryGp_Create(&GpParams);
@@ -547,6 +523,38 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 return false;
         }
 
+        // one cache for every pipeline the module ever creates (outputs share
+        // it, so swapchain recreations reuse the compiled pipeline data); the
+        // persisted blob of a previous run seeds it while the driver accepts it
+        CacheBlob = RendererCore_LoadCacheBlob(&CacheBlobSize); // NULL just starts the cache empty
+        memset(&CacheInfo, 0, sizeof(CacheInfo));
+        CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        CacheInfo.initialDataSize = CacheBlobSize;
+        CacheInfo.pInitialData = CacheBlob;
+        Result = Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &PipelineCache);
+        if (Result != VK_SUCCESS && CacheBlob != NULL)
+        {
+                memset(&CacheInfo, 0, sizeof(CacheInfo)); // stale or foreign data: start empty
+                CacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                Result = Vk.CreatePipelineCache(Device, &CacheInfo, NULL, &PipelineCache);
+        }
+        if (CacheBlob != NULL)
+        {
+                MemoryGp_Free(GlobalRenderer.Gp, CacheBlob);
+        }
+        if (Result != VK_SUCCESS)
+        {
+                RendererCore_SetError("vkCreatePipelineCache failed");
+                MemoryGp_Destroy(GlobalRenderer.Gp);
+                Vk.DestroyDevice(Device, NULL);
+                Vk.DestroyInstance(Instance, NULL);
+                FreeLibrary(GlobalRenderer.Library);
+                GlobalRenderer.Library = NULL;
+                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                return false;
+        }
+        GlobalRenderer.PipelineCache = PipelineCache;
+
         // Upload scratch: one staging buffer, one command buffer, one fence
         memset(&PoolInfo, 0, sizeof(PoolInfo));
         PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -556,6 +564,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetResultError("vkCreateCommandPool", Result);
+                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
                 MemoryGp_Destroy(GlobalRenderer.Gp);
                 Vk.DestroyDevice(Device, NULL);
                 Vk.DestroyInstance(Instance, NULL);
@@ -574,6 +583,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         {
                 RendererCore_SetResultError("vkAllocateCommandBuffers", Result);
                 Vk.DestroyCommandPool(Device, UploadPool, NULL);
+                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
                 MemoryGp_Destroy(GlobalRenderer.Gp);
                 Vk.DestroyDevice(Device, NULL);
                 Vk.DestroyInstance(Instance, NULL);
@@ -591,6 +601,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 RendererCore_SetResultError("vkCreateFence", Result);
                 Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
                 Vk.DestroyCommandPool(Device, UploadPool, NULL);
+                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
                 MemoryGp_Destroy(GlobalRenderer.Gp);
                 Vk.DestroyDevice(Device, NULL);
                 Vk.DestroyInstance(Instance, NULL);
@@ -608,6 +619,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 Vk.DestroyFence(Device, UploadFence, NULL);
                 Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
                 Vk.DestroyCommandPool(Device, UploadPool, NULL);
+                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
                 MemoryGp_Destroy(GlobalRenderer.Gp);
                 Vk.DestroyDevice(Device, NULL);
                 Vk.DestroyInstance(Instance, NULL);
@@ -647,6 +659,7 @@ void Renderer_Shutdown()
                 return;
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
+        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh deletion
         // persist the compiled pipelines for the next start (best effort)
         if (Vk.GetPipelineCacheData != NULL)
         {
@@ -655,7 +668,7 @@ void Renderer_Shutdown()
                 if (Vk.GetPipelineCacheData(GlobalRenderer.Device, GlobalRenderer.PipelineCache, &CacheSize, NULL) == VK_SUCCESS
                         && CacheSize > 0 && CacheSize <= (VkDeviceSize)RENDERER_CACHE_MAX_BYTES)
                 {
-                        void* CacheBlob = malloc((USize)CacheSize);
+                        void* CacheBlob = MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)CacheSize, MemoryTagRenderer);
 
                         if (CacheBlob != NULL)
                         {
@@ -663,7 +676,7 @@ void Renderer_Shutdown()
                                 {
                                         RendererCore_SaveCacheBlob(CacheBlob, (USize)CacheSize);
                                 }
-                                free(CacheBlob);
+                                MemoryGp_Free(GlobalRenderer.Gp, CacheBlob);
                         }
                 }
         }
@@ -748,6 +761,15 @@ void RendererCore_NameObject(VkObjectType Type, U64 Handle, const C8* Name)
         Info.objectHandle = Handle;
         Info.pObjectName = Name;
         Vk.SetDebugUtilsObjectNameEXT(GlobalRenderer.Device, &Info);
+}
+
+VkImageAspectFlags RendererCore_DepthBarrierAspect()
+{
+        if (GlobalRenderer.DepthFormat == VK_FORMAT_D24_UNORM_S8_UINT)
+        {
+                return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; // a stencil format must transition both aspects
+        }
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
 }
 
 // Column-major math

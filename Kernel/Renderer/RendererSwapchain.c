@@ -39,7 +39,7 @@ void RendererSwapchain_DestroySurface(RendererOutput* Output)
         }
 }
 
-// Swapchain and render targets
+// Swapchain format and render targets
 
 static VkFormat RendererSwapchain_PickFormat(const VkSurfaceFormatKHR* Formats, U32 Count)
 {
@@ -62,26 +62,11 @@ static VkFormat RendererSwapchain_PickFormat(const VkSurfaceFormatKHR* Formats, 
         return Count > 0 ? Formats[0].format : VK_FORMAT_B8G8R8A8_SRGB;
 }
 
-Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
+Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output)
 {
-        VkSurfaceCapabilitiesKHR Capabilities;
         VkSurfaceFormatKHR Formats[16];
-        VkPresentModeKHR PresentModes[8];
-        VkSwapchainCreateInfoKHR Info;
-        VkImageViewCreateInfo ViewInfo;
-        VkSemaphoreCreateInfo SemaphoreInfo;
-        VkImage Images[RENDERER_MAX_SWAPCHAIN_IMAGES];
         U32 FormatCount = RENDERER_ARRAY_COUNT(Formats);
-        U32 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
-        U32 ImageCount;
-        U32 I;
-        VkResult Result;
 
-        memset(&Capabilities, 0, sizeof(Capabilities));
-        if (Vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &Capabilities) != VK_SUCCESS)
-        {
-                return false;
-        }
         if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, NULL) != VK_SUCCESS
                 || FormatCount == 0)
         {
@@ -93,6 +78,27 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
         }
         Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, Formats);
         Output->SwapchainFormat = RendererSwapchain_PickFormat(Formats, FormatCount);
+        return true;
+}
+
+Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldSwapchain)
+{
+        VkSurfaceCapabilitiesKHR Capabilities;
+        VkPresentModeKHR PresentModes[8];
+        VkSwapchainCreateInfoKHR Info;
+        VkImageViewCreateInfo ViewInfo;
+        VkSemaphoreCreateInfo SemaphoreInfo;
+        VkImage Images[RENDERER_MAX_SWAPCHAIN_IMAGES];
+        U32 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
+        U32 ImageCount;
+        U32 I;
+        VkResult Result;
+
+        memset(&Capabilities, 0, sizeof(Capabilities));
+        if (Vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &Capabilities) != VK_SUCCESS)
+        {
+                return false;
+        }
 
         if (Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, NULL) != VK_SUCCESS)
         {
@@ -170,6 +176,7 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         Info.surface = Output->Surface;
+        Info.oldSwapchain = OldSwapchain; // retires the previous swapchain; the caller still destroys it
         Info.minImageCount = ImageCount;
         Info.imageFormat = Output->SwapchainFormat;
         Info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -185,14 +192,14 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
         Result = Vk.CreateSwapchainKHR(GlobalRenderer.Device, &Info, NULL, &Output->Swapchain);
         if (Result != VK_SUCCESS)
         {
+                Output->Swapchain = VK_NULL_HANDLE; // the handle is undefined on failure; the old one was not retired
                 return false;
         }
 
         if (Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, NULL) != VK_SUCCESS
                 || Output->ImageCount == 0 || Output->ImageCount > RENDERER_MAX_SWAPCHAIN_IMAGES)
         {
-                Vk.DestroySwapchainKHR(GlobalRenderer.Device, Output->Swapchain, NULL);
-                Output->Swapchain = VK_NULL_HANDLE;
+                RendererSwapchain_DestroyTargets(Output);
                 return false;
         }
         Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, Images);
@@ -253,7 +260,7 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
                 || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
-                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
                 || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
         {
@@ -265,16 +272,12 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output)
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
 
-        if (!RendererCluster_Create(Output, Output->Cluster.NearZ, Output->Cluster.FarZ, Output->Cluster.FovYRadians))
+        if (!RendererCluster_Create(Output))
         {
                 RendererSwapchain_DestroyTargets(Output);
                 return false;
         }
-        if (!RendererPipeline_CreateObjects(Output))
-        {
-                RendererSwapchain_DestroyTargets(Output);
-                return false;
-        }
+        RendererPipeline_UpdateDescriptors(Output);
         Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
         Output->Stats.Width = Output->Width;
         Output->Stats.Height = Output->Height;
@@ -285,8 +288,6 @@ void RendererSwapchain_DestroyTargets(RendererOutput* Output)
 {
         U32 I;
 
-        Vk.DeviceWaitIdle(GlobalRenderer.Device);
-        RendererPipeline_DestroyObjects(Output);
         RendererCluster_Destroy(Output);
         RendererMemory_DestroyImage(&Output->Hdr);
         RendererMemory_DestroyImage(&Output->Depth);
@@ -356,17 +357,16 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         Output->PresentModeHasVsync = Params->Vsync;
         Output->Width = (U32)WindowWidth;
         Output->Height = (U32)WindowHeight;
-        Output->Cluster.NearZ = 0.1f; // defaults until the first BeginFrame rebuilds them
-        Output->Cluster.FarZ = 200.0f;
-        Output->Cluster.FovYRadians = 1.04719755f; // 60 degrees
 
-        if (!RendererSwapchain_CreateSurface(Output))
+        if (!RendererSwapchain_CreateSurface(Output) || !RendererSwapchain_ChooseSurfaceFormat(Output))
         {
+                RendererSwapchain_DestroySurface(Output);
                 MemoryGp_Free(GlobalRenderer.Gp, Output);
                 return NULL;
         }
 
-        // Command pool, per-frame command buffers, sync objects and host buffers
+        // Command pool, per-frame command buffers (main and composition), sync
+        // objects and host buffers
         memset(&PoolInfo, 0, sizeof(PoolInfo));
         PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -381,9 +381,9 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         CommandInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         CommandInfo.commandPool = Output->CommandPool;
         CommandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        CommandInfo.commandBufferCount = Output->FrameSlotCount;
+        CommandInfo.commandBufferCount = Output->FrameSlotCount * 2;
         {
-                VkCommandBuffer Buffers[RENDERER_MAX_FRAMES];
+                VkCommandBuffer Buffers[RENDERER_MAX_FRAMES * 2];
 
                 if (Vk.AllocateCommandBuffers(GlobalRenderer.Device, &CommandInfo, Buffers) != VK_SUCCESS)
                 {
@@ -395,6 +395,7 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                 for (I = 0; I < Output->FrameSlotCount; ++I)
                 {
                         Output->Frames[I].Command = Buffers[I];
+                        Output->Frames[I].CompositionCommand = Buffers[Output->FrameSlotCount + I];
                 }
         }
 
@@ -452,16 +453,27 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                 return NULL;
         }
 
-        if (!RendererSwapchain_CreateTargets(Output))
+        // The size-independent pipeline objects exist before the first
+        // swapchain (the composition pipeline needs the surface format); the
+        // targets then only depend on the size and can be recreated alone.
+        if (!RendererPipeline_CreateStaticObjects(Output))
         {
                 RendererOutput_Destroy(Output);
                 return NULL;
         }
+        if (!RendererSwapchain_CreateTargets(Output, VK_NULL_HANDLE))
+        {
+                RendererOutput_Destroy(Output);
+                return NULL;
+        }
+        Output->Next = GlobalRenderer.Outputs;
+        GlobalRenderer.Outputs = Output;
         return Output;
 }
 
 void RendererOutput_Destroy(RendererOutput* Output)
 {
+        RendererOutput* Previous;
         U32 I;
 
         if (Output == NULL)
@@ -470,6 +482,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
         RendererSwapchain_DestroyTargets(Output);
+        RendererPipeline_DestroyStaticObjects(Output);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.DestroyQueryPool(GlobalRenderer.Device, Output->TimestampPool, NULL);
@@ -490,6 +503,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
                 RendererMemory_DestroyBuffer(&Frame->LightBuffer);
                 RendererMemory_DestroyBuffer(&Frame->FrameUniform);
                 Frame->Command = VK_NULL_HANDLE; // owned by the pool
+                Frame->CompositionCommand = VK_NULL_HANDLE;
         }
         if (Output->CommandPool != VK_NULL_HANDLE)
         {
@@ -500,5 +514,25 @@ void RendererOutput_Destroy(RendererOutput* Output)
         {
                 MemoryGp_Free(GlobalRenderer.Gp, Output->Draws);
         }
+        // the idle device has retired every deferred deletion, whatever
+        // output it was queued against
+        RendererMemory_FlushAllDeferred();
+        Previous = GlobalRenderer.Outputs;
+        if (Previous == Output)
+        {
+                GlobalRenderer.Outputs = Output->Next;
+        }
+        else
+        {
+                while (Previous != NULL && Previous->Next != Output)
+                {
+                        Previous = Previous->Next;
+                }
+                if (Previous != NULL)
+                {
+                        Previous->Next = Output->Next;
+                }
+        }
+        Output->Next = NULL;
         MemoryGp_Free(GlobalRenderer.Gp, Output);
 }

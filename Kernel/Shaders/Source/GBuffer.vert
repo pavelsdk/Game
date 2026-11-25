@@ -1,6 +1,10 @@
 #version 450
 
-// G-buffer vertex stage: world-space model, view-space normal.
+// G-buffer vertex stage: world-space model, view-space normal. The normal
+// goes through the inverse transpose of the model matrix, so non-uniform
+// scales keep it perpendicular to the surface; the position transform
+// applies the model first (two vector-matrix products, no matrix-matrix
+// product per vertex).
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -14,7 +18,7 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 Ambient; // rgb ambient color, w unused
         vec4 SunDirection; // xyz view space, w unused
         vec4 SunColor; // rgb, w unused
-        vec4 Params; // x: light count, y: exposure, z,w unused
+        vec4 Params; // x: light count, y: exposure, z: width, w: height
 } Frame;
 
 layout(push_constant) uniform PushData
@@ -33,8 +37,9 @@ layout(location = 1) out vec2 OutUv;
 
 void main()
 {
-        mat4 ModelView = Frame.View * Push.Model;
-        gl_Position = Frame.ViewProj * Push.Model * vec4(InPosition, 1.0);
-        OutNormal = (ModelView * vec4(InNormal, 0.0)).xyz;
+        mat3 NormalMatrix = transpose(inverse(mat3(Push.Model)));
+
+        gl_Position = Frame.ViewProj * (Push.Model * vec4(InPosition, 1.0));
+        OutNormal = mat3(Frame.View) * (NormalMatrix * InNormal);
         OutUv = InUv;
 }

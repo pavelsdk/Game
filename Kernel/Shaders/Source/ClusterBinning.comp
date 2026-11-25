@@ -1,30 +1,31 @@
 #version 450
 
-// Cluster light binning. One workgroup per 16x16 pixel tile; the local
-// invocations are the tile's Z slices.
+// Cluster light binning. One workgroup covers two 16x16 pixel tiles with 32
+// invocations (a full NVIDIA warp; the local invocation is tile * 16 + slice),
+// so the writes of a workgroup land in one contiguous range of the tile-major
+// cluster layout.
 //
-// The pass is split so the expensive work scales with the lights that can
-// actually touch a tile, not with lights x clusters:
+// The cluster bounding boxes are derived analytically from the projection and
+// the tile's pixel bounds, so no aabb buffer exists. The pass is split so the
+// expensive work scales with the lights that can actually touch a tile, not
+// with lights x clusters:
 //
-//   1. Every invocation contributes its slice's cluster AABB; the 16 boxes
-//      are reduced (in shared memory) to the tile's union box, which
-//      contains every cluster of the column.
-//   2. Each light is loaded once per COLUMN (not once per cluster), mapped
-//      to the log-depth slice range it can reach, and tested against the
+//   1. Every light is loaded once per WORKGROUP, mapped to the log-depth
+//      slice range it can reach, and tested against each tile's full-depth
 //      union box. A light that misses the union box cannot hit any cluster
-//      of this tile, so it is dropped for the whole workgroup.
-//   3. The surviving lights are compacted, in ascending light order, into a
-//      shared list (the compaction is done by one invocation to keep the
-//      order deterministic - the lighting pass must sum the same lights in
-//      the same order every frame).
-//   4. Phase 2 runs the unchanged sphere-vs-cluster-AABB test only for the
+//      of that tile, so it is dropped for that tile.
+//   2. The surviving lights are compacted, in ascending light order, into a
+//      shared list per tile (the compaction is done by one invocation per
+//      tile to keep the order deterministic - the lighting pass must sum the
+//      same lights in the same order every frame).
+//   3. Phase 2 runs the unchanged sphere-vs-cluster-AABB test only for the
 //      compacted lights whose slice range covers that cluster's slice.
 //
 // The produced lists are identical to a plain per-cluster scan over all
 // lights (same tests, same ascending order), so the lighting pass sees
 // exactly the same data.
 
-layout(local_size_x = 16) in; // one invocation per Z slice; keep in sync with RENDERER_CLUSTER_SLICES
+layout(local_size_x = 32) in; // TilesPerWorkgroup * RENDERER_CLUSTER_SLICES
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -38,7 +39,7 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 Ambient; // rgb ambient color, w unused
         vec4 SunDirection; // xyz view space, w unused
         vec4 SunColor; // rgb, w unused
-        vec4 Params; // x: light count, y: exposure, z,w unused
+        vec4 Params; // x: light count, y: exposure, z: width, w: height
 } Frame;
 
 struct Light
@@ -47,148 +48,183 @@ struct Light
         vec4 ColorIntensity; // rgb, intensity
 };
 
-struct ClusterAabb
-{
-        vec4 Min; // view-space aabb min, w unused
-        vec4 Max; // view-space aabb max, w unused
-};
-
 layout(std430, set = 1, binding = 3) readonly buffer LightsBuffer
 {
         Light LightsData[];
 };
 
-layout(std430, set = 1, binding = 4) readonly buffer ClusterGridBuffer
-{
-        ClusterAabb ClusterAabbs[];
-};
-
-layout(std430, set = 1, binding = 5) buffer ClusterLightsBuffer
+// Layout: the per-cluster counts are one contiguous array (ClusterIndex),
+// the per-cluster light indices another (ClusterCount + ClusterIndex * 32).
+layout(std430, set = 1, binding = 4) buffer ClusterLightsBuffer
 {
         uint ClusterLightData[];
 };
 
 // Keep in sync with RENDERER_MAX_CLUSTER_LIGHTS.
 const uint MaxLightsPerCluster = 32;
+const uint TileSize = 16; // == RENDERER_CLUSTER_TILE
 
 // Lights cached in shared memory per batch (RENDERER_MAX_LIGHTS is 512, so
 // a full frame is at most 8 batches; the common case is a single batch).
 const uint BatchSize = 64;
-const uint SliceCount = 16; // == local_size_x == RENDERER_CLUSTER_SLICES
+const uint SliceCount = 16; // == RENDERER_CLUSTER_SLICES
+const uint TilesPerWorkgroup = 2; // local_size_x / SliceCount
+const uint WorkgroupSize = 32; // == local_size_x
 const uint Inactive = 0xFFFFFFFFu;
 
 shared vec4 SharedLight[BatchSize]; // view-space xyz, radius
 shared uint SharedSliceMin[BatchSize];
 shared uint SharedSliceMax[BatchSize];
-shared uint SharedList[BatchSize]; // batch-local indices of the surviving lights, ascending
-shared uint SharedCount; // length of SharedList
-shared vec4 SharedSliceMinBox[SliceCount]; // per-slice cluster AABB halves
-shared vec4 SharedSliceMaxBox[SliceCount];
+shared uint SharedTileMask[BatchSize]; // bit per tile of the workgroup: survives that tile's union box
+shared uint SharedList[BatchSize * TilesPerWorkgroup]; // batch-local indices per tile, ascending
+shared uint SharedCount[TilesPerWorkgroup];
+
+// View-space aabb of a tile's pixel rect between the (positive) depths D0 and
+// D1: the rect's corner rays at both depth planes, through the projection's
+// x/y scale (the analytic form of the CPU box the old aabb buffer carried).
+
+void TileBox(uint Tile, float D0, float D1, out vec3 BoxMin, out vec3 BoxMax)
+{
+        uint GridX = uint(Frame.ClusterGrid.x);
+        uint Width = uint(Frame.Params.z);
+        uint Height = uint(Frame.Params.w);
+        uint Px0 = (Tile % GridX) * TileSize;
+        uint Px1 = min(Px0 + TileSize, Width);
+        uint Py0 = (Tile / GridX) * TileSize;
+        uint Py1 = min(Py0 + TileSize, Height);
+        vec2 NdcX = (vec2(Px0, Px1) / float(Width)) * 2.0 - 1.0;
+        vec2 NdcY = (vec2(Py0, Py1) / float(Height)) * 2.0 - 1.0;
+        float P00 = Frame.Proj[0][0];
+        float P11 = Frame.Proj[1][1];
+        vec4 Ex = vec4(NdcX.x * D0, NdcX.x * D1, NdcX.y * D0, NdcX.y * D1) / P00;
+        vec4 Ey = vec4(NdcY.x * D0, NdcY.x * D1, NdcY.y * D0, NdcY.y * D1) / P11;
+
+        BoxMin = vec3(min(min(Ex.x, Ex.y), min(Ex.z, Ex.w)), min(min(Ey.x, Ey.y), min(Ey.z, Ey.w)), -D1);
+        BoxMax = vec3(max(max(Ex.x, Ex.y), max(Ex.z, Ex.w)), max(max(Ey.x, Ey.y), max(Ey.z, Ey.w)), -D0);
+}
 
 void main()
 {
-        uint Tile = gl_WorkGroupID.x; // one workgroup per tile column
         uint GridX = uint(Frame.ClusterGrid.x);
-        uint GridY = uint(Frame.ClusterGrid.y);
-        uint Slices = uint(Frame.ClusterGrid.z); // == local_size_x (see above)
+        uint Slices = uint(Frame.ClusterGrid.z);
+        uint ClusterCount = uint(Frame.ClusterGrid.w);
+        uint TileCount = GridX * uint(Frame.ClusterGrid.y);
         uint LightCount = uint(Frame.Params.x);
-        if (Tile >= GridX * GridY)
-        {
-                return; // uniform per workgroup, before the first barrier
-        }
-
-        uint Slice = gl_LocalInvocationID.x;
         float Near = Frame.ClusterParams.x;
         float Far = Frame.ClusterParams.y;
         float SliceScale = Frame.ClusterParams.z;
-        uint ClusterIndex = Tile + Slice * GridX * GridY;
-        uint Slot = ClusterIndex * (MaxLightsPerCluster + 1u);
-        ClusterAabb Aabb = ClusterAabbs[ClusterIndex];
-        uint Count = 0;
+        uint LocalTile = gl_LocalInvocationID.x / SliceCount;
+        uint Slice = gl_LocalInvocationID.x % SliceCount;
+        uint Tile = gl_WorkGroupID.x * TilesPerWorkgroup + LocalTile;
+        bool Valid = Tile < TileCount; // the last workgroup of an odd tile count has a spare half
+        uint ClusterIndex = Tile * Slices + Slice; // tile major: contiguous per workgroup
+        float D0 = Near * exp(float(Slice) / SliceScale);
+        float D1 = Near * exp(float(Slice + 1u) / SliceScale);
+        vec3 AabbMin;
+        vec3 AabbMax;
+        uint Count = 0u;
 
-        // union box of the tile's slices; a light outside it cannot reach
-        // any cluster of this tile
-        SharedSliceMinBox[Slice] = Aabb.Min;
-        SharedSliceMaxBox[Slice] = Aabb.Max;
-        barrier();
-        vec4 BoxMin = SharedSliceMinBox[0];
-        vec4 BoxMax = SharedSliceMaxBox[0];
-        for (uint S = 1u; S < Slices; ++S)
+        if (Valid)
         {
-                BoxMin = min(BoxMin, SharedSliceMinBox[S]);
-                BoxMax = max(BoxMax, SharedSliceMaxBox[S]);
+                TileBox(Tile, D0, D1, AabbMin, AabbMax);
         }
 
         for (uint Base = 0u; Base < LightCount; Base += BatchSize)
         {
                 uint Batch = min(BatchSize, LightCount - Base);
 
-                // phase 1: one light load per column; compute the slice
-                // range and drop lights that miss the tile's union box
-                for (uint J = Slice; J < Batch; J += SliceCount)
+                // phase 1: one light load per workgroup; compute the slice
+                // range and the per-tile union box tests
+                for (uint J = gl_LocalInvocationID.x; J < Batch; J += WorkgroupSize)
                 {
                         uint Light = Base + J;
                         vec4 PositionRadius = LightsData[Light].PositionRadius;
                         float Depth = -PositionRadius.z;
                         float DLo = max(Depth - PositionRadius.w, Near);
                         float DHi = min(Depth + PositionRadius.w, Far);
+
                         SharedLight[J] = PositionRadius;
-                        vec3 Closest = clamp(PositionRadius.xyz, BoxMin.xyz, BoxMax.xyz);
-                        vec3 Delta = PositionRadius.xyz - Closest;
-                        if (DHi <= Near || DLo >= Far
-                                || dot(Delta, Delta) > PositionRadius.w * PositionRadius.w)
+                        if (DHi <= Near || DLo >= Far)
                         {
-                                SharedSliceMin[J] = Inactive; // behind the near or beyond the far plane, or outside this tile
+                                SharedSliceMin[J] = Inactive; // behind the near or beyond the far plane
                                 SharedSliceMax[J] = Inactive;
+                                SharedTileMask[J] = 0u;
                                 continue;
                         }
                         float SLo = floor(SliceScale * log(DLo / Near));
                         float SHi = floor(SliceScale * log(DHi / Near));
+
                         SharedSliceMin[J] = uint(clamp(SLo, 0.0, float(Slices - 1u)));
                         SharedSliceMax[J] = uint(clamp(SHi, 0.0, float(Slices - 1u)));
+                        uint Mask = 0u;
+                        for (uint T = 0u; T < TilesPerWorkgroup; ++T)
+                        {
+                                uint UnionTile = gl_WorkGroupID.x * TilesPerWorkgroup + T;
+                                vec3 UnionMin;
+                                vec3 UnionMax;
+
+                                if (UnionTile < TileCount)
+                                {
+                                        TileBox(UnionTile, Near, Far, UnionMin, UnionMax);
+                                        vec3 Closest = clamp(PositionRadius.xyz, UnionMin, UnionMax);
+                                        vec3 Delta = PositionRadius.xyz - Closest;
+                                        if (dot(Delta, Delta) <= PositionRadius.w * PositionRadius.w)
+                                        {
+                                                Mask |= 1u << T; // outside this tile's union box: cannot reach any of its clusters
+                                        }
+                                }
+                        }
+                        SharedTileMask[J] = Mask;
                 }
                 barrier();
 
-                // phase 1.5: compact the survivors, ascending (one
-                // invocation, so the order is deterministic)
+                // phase 1.5: compact the survivors per tile, ascending (one
+                // invocation per tile, so the order is deterministic)
                 if (Slice == 0u)
                 {
                         uint Active = 0u;
+
                         for (uint J = 0u; J < Batch; ++J)
                         {
-                                if (SharedSliceMin[J] != Inactive)
+                                if (SharedSliceMin[J] != Inactive && (SharedTileMask[J] & (1u << LocalTile)) != 0u)
                                 {
-                                        SharedList[Active] = J;
+                                        SharedList[LocalTile * BatchSize + Active] = J;
                                         Active += 1u;
                                 }
                         }
-                        SharedCount = Active;
+                        SharedCount[LocalTile] = Active;
                 }
                 barrier();
 
                 // phase 2: the sphere-vs-cluster-AABB test, only for the
                 // surviving lights covering this slice
-                for (uint K = 0u; K < SharedCount; ++K)
+                if (Valid)
                 {
-                        if (Count >= MaxLightsPerCluster)
+                        for (uint K = 0u; K < SharedCount[LocalTile]; ++K)
                         {
-                                break; // the overflow is dropped, like the plain scan
-                        }
-                        uint J = SharedList[K];
-                        if (Slice < SharedSliceMin[J] || Slice > SharedSliceMax[J])
-                        {
-                                continue;
-                        }
-                        vec4 PositionRadius = SharedLight[J];
-                        vec3 Closest = clamp(PositionRadius.xyz, Aabb.Min.xyz, Aabb.Max.xyz);
-                        vec3 Delta = PositionRadius.xyz - Closest;
-                        if (dot(Delta, Delta) <= PositionRadius.w * PositionRadius.w)
-                        {
-                                ClusterLightData[Slot + 1u + Count] = Base + J;
-                                Count += 1u;
+                                if (Count >= MaxLightsPerCluster)
+                                {
+                                        break; // the overflow is dropped, like the plain scan
+                                }
+                                uint J = SharedList[LocalTile * BatchSize + K];
+                                if (Slice < SharedSliceMin[J] || Slice > SharedSliceMax[J])
+                                {
+                                        continue;
+                                }
+                                vec4 PositionRadius = SharedLight[J];
+                                vec3 Closest = clamp(PositionRadius.xyz, AabbMin, AabbMax);
+                                vec3 Delta = PositionRadius.xyz - Closest;
+                                if (dot(Delta, Delta) <= PositionRadius.w * PositionRadius.w)
+                                {
+                                        ClusterLightData[ClusterCount + ClusterIndex * MaxLightsPerCluster + Count] = Base + J;
+                                        Count += 1u;
+                                }
                         }
                 }
                 barrier(); // shared memory is rewritten by the next batch
         }
-        ClusterLightData[Slot] = Count;
+        if (Valid)
+        {
+                ClusterLightData[ClusterIndex] = Count;
+        }
 }
