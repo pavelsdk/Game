@@ -35,6 +35,11 @@
 
 #define MEMORY_GP_LARGE_MAGIC 0x47504C47u // "GPLG"
 #define MEMORY_GP_LARGE_MIN_BLOCK 512u // small aligned requests do not burn a 4 KiB block
+/* Largest alignment the small classes serve: a class whose stride is a
+ * multiple of the alignment hands out naturally aligned objects (slab bases
+ * are page aligned), so 32 and 64 byte alignments stop falling back to the
+ * 512 byte minimum buddy blocks. */
+#define MEMORY_GP_SMALL_MAX_ALIGN 64u
 
 MEMORY_STATIC_ASSERT(GpClassCount, MEMORY_GP_CLASS_COUNT == 20);
 
@@ -57,6 +62,8 @@ MEMORY_STATIC_ASSERT(GpLargeHdrFits, sizeof(GpLargeHdr) == 24);
 typedef struct GpClass
 {
 	MemorySlab* Cache; // created lazily under g->lock
+	MemorySlab* CacheA[2]; // 32 and 64 byte aligned variants, lazily and
+					only for the classes a request actually aligns to
 	U32 Stride;
 } GpClass;
 
@@ -103,6 +110,7 @@ static MemorySlab* GpClassEnsure(MemoryGp* G, U32 Idx)
 		Sp.SlabBytes = MEMORY_GP_SLAB_BYTES; // uniform: O(1) header lookup on free
 		snprintf(Name, sizeof(Name), "gp.%u", (unsigned)C->Stride);
 		Sp.Name = Name;
+		Sp.User = G; // the free path resolves this cache back to its gp with one compare
 		Mine = MemorySlab_Create(&Sp);
 	}
 	if (Mine == NULL)
@@ -143,6 +151,70 @@ static MemorySlab* GpClassEnsure(MemoryGp* G, U32 Idx)
 		return Mine;
 	}
 	return (MemorySlab*)MEMORY_ACQ_LOAD64((U64*)&C->Cache);
+}
+
+
+/* Aligned variant of GpClassEnsure for the 32 and 64 byte classes: the
+ * cache alignment (not just the stride) is the requested alignment, so
+ * the first object of every slab - and every stride step after it, the
+ * stride being a multiple of the alignment - is aligned. Same lazy
+ * publication protocol as GpClassEnsure. */
+static MemorySlab* GpClassEnsureAligned(MemoryGp* G, U32 Idx, U32 Alignment)
+{
+		GpClass* C = &G->Classes[Idx];
+		MemorySlab** Slot = &C->CacheA[Alignment == 32u ? 0 : 1];
+		MemorySlab* Cache = (MemorySlab*)MEMORY_ACQ_LOAD64((U64*)Slot);
+		MemorySlab* Mine;
+		MemorySlab* Lost;
+
+		if (Cache != NULL)
+		{
+			return Cache;
+		}
+		{
+			MemorySlabParams Sp;
+			C8 Name[32];
+
+			memset(&Sp, 0, sizeof(Sp));
+			Sp.ObjectSize = C->Stride;
+			Sp.Alignment = Alignment;
+			Sp.SlabBytes = MEMORY_GP_SLAB_BYTES; // uniform: O(1) header lookup on free
+			snprintf(Name, sizeof(Name), "gp.%u.a%u", (unsigned)C->Stride, (unsigned)Alignment);
+			Sp.Name = Name;
+			Sp.User = G;
+			Mine = MemorySlab_Create(&Sp);
+		}
+		if (Mine == NULL)
+		{
+			return NULL;
+		}
+		if (MemorySlab_GetSlabSize(Mine) != MEMORY_GP_SLAB_BYTES)
+		{
+			MemorySlab_Destroy(Mine);
+			Memory_Report("[MEMORY][GP] class cache slab size mismatch");
+			return NULL;
+		}
+		Lost = NULL;
+		AcquireSRWLockExclusive(&G->Lock);
+		if (*Slot == NULL)
+		{
+			MEMORY_REL_STORE64((U64*)Slot, (U64)(UPointer)Mine);
+		}
+		else
+		{
+			Lost = Mine; // lost the race
+			Mine = NULL;
+		}
+		ReleaseSRWLockExclusive(&G->Lock);
+		if (Lost != NULL)
+		{
+			MemorySlab_Destroy(Lost); // never published, never used
+		}
+		if (Mine != NULL)
+		{
+			return Mine;
+		}
+		return (MemorySlab*)MEMORY_ACQ_LOAD64((U64*)Slot);
 }
 
 static MemoryBuddy* GpLargeEnsure(MemoryGp* G)
@@ -305,10 +377,32 @@ static void* GpAllocImpl(MemoryGp* G, ISize Size, ISize Alignment, U32 Tag, STR 
 		return NULL;
 	}
 
-	// aligned above 16: the large path (header + buddy alignment)
-	if (Size <= MEMORY_GP_MAX_SMALL && Alignment <= 16)
+	/* small path: an alignment a size class can carry rides along for
+	 * free - slab bases are page aligned, so every object of a class whose
+	 * stride is a multiple of the alignment is aligned. Walk up to the first
+	 * such class (always inside the table for 32 and 64); larger alignments
+	 * keep the large path (header + buddy). */
+	if (Size <= MEMORY_GP_MAX_SMALL)
 	{
-		MemorySlab* Cache = GpClassEnsure(G, G->ClassOf[Size]);
+		U32 Idx = G->ClassOf[Size];
+		MemorySlab* Cache;
+
+		if (Alignment > 16)
+		{
+			if (Alignment > MEMORY_GP_SMALL_MAX_ALIGN)
+			{
+				return GpLargeAlloc(G, Size, Alignment, Tag, File, Line);
+			}
+			while (GpClasses[Idx] % (U32)Alignment != 0)
+			{
+				++Idx;
+			}
+			Cache = GpClassEnsureAligned(G, Idx, (U32)Alignment); // the cache alignment, not just the stride
+		}
+		else
+		{
+			Cache = GpClassEnsure(G, Idx);
+		}
 		if (Cache == NULL)
 		{
 			return NULL;
@@ -369,17 +463,16 @@ static Bool GpFreeImpl(MemoryGp* G, void* P, STR File, int Line)
 		}
 		if (InSpan)
 		{
+			/* the header names the owning cache, its User backpointer names
+			 * this gp: one mask, one header read, one compare - no class
+			 * table scan */
 			MemorySlab* Owner = MemorySlab_OwnerAt(P, MEMORY_GP_SLAB_BYTES);
-			if (Owner != NULL)
+			if (Owner != NULL && MemorySlab_GetUser(Owner) == G)
 			{
-				for (K = 0; K < MEMORY_GP_CLASS_COUNT; ++K)
-				{
-					if ((MemorySlab*)MEMORY_ACQ_LOAD64((U64*)&G->Classes[K].Cache) == Owner)
-					{
-						return MemorySlab_FreeDbg(Owner, P, File, Line);
-					}
-				}
+				return MemorySlab_FreeDbg(Owner, P, File, Line);
 			}
+			/* a foreign cache or a stale header falls through to the
+			 * foreign pointer report below */
 		}
 	}
 
@@ -482,10 +575,20 @@ void MemoryGp_Destroy(MemoryGp* G)
 	 * entries (including any still-live allocations) */
 	for (K = 0; K < MEMORY_GP_CLASS_COUNT; ++K)
 	{
+		U32 A;
+
 		if (G->Classes[K].Cache != NULL)
 		{
 			MemorySlab_Destroy(G->Classes[K].Cache);
 			G->Classes[K].Cache = NULL;
+		}
+		for (A = 0; A < 2; ++A) // the aligned variants follow
+		{
+			if (G->Classes[K].CacheA[A] != NULL)
+			{
+				MemorySlab_Destroy(G->Classes[K].CacheA[A]);
+				G->Classes[K].CacheA[A] = NULL;
+			}
 		}
 	}
 	if (G->Large != NULL)

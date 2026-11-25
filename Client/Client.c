@@ -5,6 +5,8 @@
 #include "../Kernel/Renderer/Renderer.h"
 #include "../Kernel/Logging/Crash.h"
 
+#include <windows.h> // QueryPerformanceCounter / LARGE_INTEGER of ClientSeconds
+
 #include <stdio.h>
 #include <string.h>
 #include <math.h>

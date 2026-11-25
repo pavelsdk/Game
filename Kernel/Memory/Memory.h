@@ -79,7 +79,10 @@
 #endif
 
 /* Maximum number of live slab caches that use thread magazines. Each
- * MemoryGp_Create() consumes MEMORY_GP_CLASS_COUNT of them. */
+ * MemoryGp_Create() consumes MEMORY_GP_CLASS_COUNT (20) of them, plus up
+ * to two aligned variants per class - but only for the (class, alignment)
+ * pairs a gp actually allocates, so the 320 slots still hold five engine
+ * gps with every class in use. */
 #ifndef MEMORY_MAX_SLAB_CACHES
 #define MEMORY_MAX_SLAB_CACHES 320
 #endif
@@ -238,6 +241,7 @@ typedef struct MemorySlabParams
         ISize Alignment; // 0 -> MEMORY_DEFAULT_ALIGNMENT (16); power of two
         ISize SlabBytes; // 0 -> 64 KiB; rounded up to a power of two
         STR Name; // optional, copied, shown in reports
+        void* User; // optional, read back with MemorySlab_GetUser (never interpreted)
 } MemorySlabParams;
 
 MemorySlab* MemorySlab_Create(const MemorySlabParams* Params);
@@ -249,6 +253,10 @@ void MemorySlab_GetSpan(const MemorySlab* Slab, void** Lo, void** Hi);
 
 // Size (power of two) of this cache's slabs.
 ISize MemorySlab_GetSlabSize(const MemorySlab* Slab);
+
+/* The User field of the creation params (NULL when unset): owners resolve a
+ * cache back to themselves with one compare, no table scan. */
+void* MemorySlab_GetUser(const MemorySlab* Slab);
 
 /* Quiet ownership test: true when Ptr is a slot-aligned object of this
  * cache (no report on failure, no state change). */
@@ -357,7 +365,12 @@ typedef struct MemoryGp MemoryGp;
 #define MEMORY_GP_CLASS_COUNT 20 // slab-cache slots used per gp instance
 #define MEMORY_GP_MAX_SMALL 16384 // largest size served from a size class
 #define MEMORY_GP_MAX_ALIGN 4096 // largest alignment served by GpAllocAligned
-#define MEMORY_GP_SLAB_BYTES (64u * 1024u) // uniform slab size of every class
+/* Uniform slab size of every class: the free path masks a pointer down
+ * with this one size, so every class must use it. 128 KiB keeps the tail
+ * remainder of the big classes bounded (the 16 KiB class fits 7 objects
+ * instead of 3 - a 64 KiB slab wasted a quarter of itself on every slab
+ * of that class) while the small classes still pack thousands of objects. */
+#define MEMORY_GP_SLAB_BYTES (128u * 1024u) // uniform slab size of every class
 
 typedef struct MemoryGpParams
 {

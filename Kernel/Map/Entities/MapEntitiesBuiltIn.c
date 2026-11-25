@@ -23,15 +23,15 @@ static void MapBuiltInLightSpawn(void* UserData, Map* MapData, MapEntityInstance
         Light.Intensity = 8.0f;
         Light.Radius = 10.0f;
         memcpy(Light.Position, Instance->Position, sizeof(Light.Position));
-        if (MapEntity_FindProperty(Instance, "color", &Text))
+        if (MapEntity_FindProperty(Instance, MAP_KEY_COLOR, &Text))
         {
-                sscanf(Text, "%f %f %f", &Light.Color[0], &Light.Color[1], &Light.Color[2]);
+                MapInternal_ParseVector3(Text, Light.Color);
         }
-        if (MapEntity_FindProperty(Instance, "intensity", &Text))
+        if (MapEntity_FindProperty(Instance, MAP_KEY_INTENSITY, &Text))
         {
                 Light.Intensity = (F32)strtod(Text, NULL);
         }
-        if (MapEntity_FindProperty(Instance, "radius", &Text))
+        if (MapEntity_FindProperty(Instance, MAP_KEY_RADIUS, &Text))
         {
                 Light.Radius = (F32)strtod(Text, NULL);
         }
@@ -66,11 +66,11 @@ static void MapBuiltInVisibilitySpawn(void* UserData, Map* MapData, MapEntityIns
         STR StartHidden = NULL;
 
         MAP_UNUSED(UserData);
-        if (!MapEntity_FindProperty(Instance, "group", &Group) || Group == NULL || Group[0] == '\0')
+        if (!MapEntity_FindProperty(Instance, MAP_KEY_GROUP, &Group) || Group == NULL || Group[0] == '\0')
         {
                 return;
         }
-        MapEntity_FindProperty(Instance, "start_hidden", &StartHidden);
+        MapEntity_FindProperty(Instance, MAP_KEY_START_HIDDEN, &StartHidden);
         Map_SetGroupVisible(MapData, Group, !MapBuiltInTruthy(StartHidden));
 }
 
@@ -86,13 +86,13 @@ void MapEntities_RegisterBuiltIns()
 
         Template.Category = MapEntityCategoryLight;
         Template.Flags = MAP_ENTITY_CLASS_POINT;
-        Properties[0].Key = "color";
+        Properties[0].Key = MAP_KEY_COLOR;
         Properties[0].Value = "1 1 1";
         Properties[0].Description = "linear RGB";
-        Properties[1].Key = "intensity";
+        Properties[1].Key = MAP_KEY_INTENSITY;
         Properties[1].Value = "8";
         Properties[1].Description = "brightness multiplier";
-        Properties[2].Key = "radius";
+        Properties[2].Key = MAP_KEY_RADIUS;
         Properties[2].Value = "10";
         Properties[2].Description = "reach in world units";
         Template.Name = MAP_ENTITY_CLASS_LIGHT_POINT;
@@ -108,13 +108,13 @@ void MapEntities_RegisterBuiltIns()
         MapEntities_RegisterClass(&Template);
 
         Properties[0].Description = "linear RGB";
-        Properties[3].Key = "inner_angle";
+        Properties[3].Key = MAP_KEY_INNER_ANGLE;
         Properties[3].Value = "30";
         Properties[3].Description = "cone inner angle in degrees";
-        Properties[4].Key = "outer_angle";
+        Properties[4].Key = MAP_KEY_OUTER_ANGLE;
         Properties[4].Value = "45";
         Properties[4].Description = "cone outer angle in degrees";
-        Properties[5].Key = "angles";
+        Properties[5].Key = MAP_KEY_ANGLES;
         Properties[5].Value = "0 0 0";
         Properties[5].Description = "pitch yaw roll in degrees";
         Template.Name = MAP_ENTITY_CLASS_LIGHT_SPOT;
@@ -127,13 +127,13 @@ void MapEntities_RegisterBuiltIns()
         MapEntities_RegisterClass(&Template);
 
         memset(Properties, 0, sizeof(Properties));
-        Properties[0].Key = "angles";
+        Properties[0].Key = MAP_KEY_ANGLES;
         Properties[0].Value = "0 0 0";
         Properties[0].Description = "pitch yaw roll in degrees";
-        Properties[1].Key = "color";
+        Properties[1].Key = MAP_KEY_COLOR;
         Properties[1].Value = "1 0.95 0.85";
         Properties[1].Description = "linear RGB";
-        Properties[2].Key = "intensity";
+        Properties[2].Key = MAP_KEY_INTENSITY;
         Properties[2].Value = "3";
         Properties[2].Description = "brightness multiplier";
         Template.Name = MAP_ENTITY_CLASS_LIGHT_ENVIRONMENT;
@@ -149,7 +149,7 @@ void MapEntities_RegisterBuiltIns()
         MapEntities_RegisterClass(&Template);
 
         memset(Properties, 0, sizeof(Properties));
-        Properties[0].Key = "skyname";
+        Properties[0].Key = MAP_KEY_SKYNAME;
         Properties[0].Value = "sky_day01";
         Properties[0].Description = "skybox material name";
         Properties[1].Key = "angles";
@@ -166,7 +166,7 @@ void MapEntities_RegisterBuiltIns()
         MapEntities_RegisterClass(&Template);
 
         memset(Properties, 0, sizeof(Properties));
-        Properties[0].Key = "yaw";
+        Properties[0].Key = MAP_KEY_YAW;
         Properties[0].Value = "0";
         Properties[0].Description = "facing in radians";
         Properties[1].Key = "team";
@@ -183,10 +183,10 @@ void MapEntities_RegisterBuiltIns()
         MapEntities_RegisterClass(&Template);
 
         memset(Properties, 0, sizeof(Properties));
-        Properties[0].Key = "group";
+        Properties[0].Key = MAP_KEY_GROUP;
         Properties[0].Value = "default";
         Properties[0].Description = "render group this volume controls";
-        Properties[1].Key = "start_hidden";
+        Properties[1].Key = MAP_KEY_START_HIDDEN;
         Properties[1].Value = "0";
         Properties[1].Description = "1 hides the group when the map loads";
         Template.Category = MapEntityCategoryGeometry;
@@ -212,7 +212,7 @@ typedef struct MapBuiltInMaterialEntry
 
 static const MapBuiltInMaterialEntry MapBuiltInMaterials[] =
 {
-        { MAP_BUILTIN_MATERIAL_NODRAW, { MAP_BUILTIN_MATERIAL_NODRAW, { 0.02f, 0.02f, 0.02f }, 1.0f, 0.0f, 0.0f, 0, "", "", "" } },
+        { MAP_BUILTIN_MATERIAL_NODRAW, { MAP_BUILTIN_MATERIAL_NODRAW, { 0.02f, 0.02f, 0.02f }, 1.0f, 0.0f, 0.0f, MAP_MATERIAL_FLAG_NODRAW, "", "", "" } },
         { "engine/sky", { "engine/sky", { 0.04f, 0.07f, 0.12f }, 1.0f, 0.0f, 0.0f, 0, "", "", "" } },
         { "engine/dev/white", { "engine/dev/white", { 0.9f, 0.9f, 0.9f }, 0.6f, 0.0f, 0.0f, 0, "", "", "" } },
         { "engine/dev/grey", { "engine/dev/grey", { 0.5f, 0.5f, 0.5f }, 0.6f, 0.0f, 0.0f, 0, "", "", "" } },

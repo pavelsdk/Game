@@ -35,6 +35,18 @@ static Bool RendererPipeline_CreateSamplers(RendererOutput* Output)
                 Output->PointSampler = VK_NULL_HANDLE;
                 return false;
         }
+        // the shadow map sampler compares instead of filtering: hardware
+        // percentage-closer filtering through sampler2DShadow in the shader
+        Info.compareEnable = VK_TRUE;
+        Info.compareOp = VK_COMPARE_OP_LESS;
+        if (Vk.CreateSampler(GlobalRenderer.Device, &Info, NULL, &Output->ShadowSampler) != VK_SUCCESS)
+        {
+                Vk.DestroySampler(GlobalRenderer.Device, Output->LinearSampler, NULL);
+                Output->LinearSampler = VK_NULL_HANDLE;
+                Vk.DestroySampler(GlobalRenderer.Device, Output->PointSampler, NULL);
+                Output->PointSampler = VK_NULL_HANDLE;
+                return false;
+        }
         return true;
 }
 
@@ -43,7 +55,7 @@ static Bool RendererPipeline_CreateSamplers(RendererOutput* Output)
 static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
 {
         VkDescriptorSetLayoutBinding FrameBindings[1];
-        VkDescriptorSetLayoutBinding ComputeBindings[6];
+        VkDescriptorSetLayoutBinding ComputeBindings[7];
         VkDescriptorSetLayoutBinding CompositionBindings[1];
         VkDescriptorSetLayoutCreateInfo Info;
 
@@ -63,20 +75,22 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
 
         memset(ComputeBindings, 0, sizeof(ComputeBindings));
         ComputeBindings[0].binding = 0; // albedo
-        ComputeBindings[1].binding = 1; // normal + roughness
+        ComputeBindings[1].binding = 1; // normal + roughness + metallic
         ComputeBindings[2].binding = 2; // depth
         ComputeBindings[3].binding = 3; // lights (frame in flight)
         ComputeBindings[4].binding = 4; // cluster light lists
         ComputeBindings[5].binding = 5; // hdr storage image
+        ComputeBindings[6].binding = 6; // sun shadow map (comparison sampler)
         ComputeBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         ComputeBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         ComputeBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         ComputeBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         ComputeBindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         ComputeBindings[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        ComputeBindings[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         {
                 U32 I;
-                for (I = 0; I < 6; ++I)
+                for (I = 0; I < 7; ++I)
                 {
                         ComputeBindings[I].descriptorCount = 1;
                         ComputeBindings[I].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -84,7 +98,7 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         }
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        Info.bindingCount = 6;
+        Info.bindingCount = 7;
         Info.pBindings = ComputeBindings;
         if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->ComputeSetLayout) != VK_SUCCESS)
         {
@@ -130,7 +144,7 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
         Sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         Sizes[0].descriptorCount = Output->FrameSlotCount;
         Sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        Sizes[1].descriptorCount = Output->FrameSlotCount * 3 + 1;
+        Sizes[1].descriptorCount = Output->FrameSlotCount * 4 + 1; // g-buffer triplet plus the shadow map, per frame, plus composition
         Sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         Sizes[2].descriptorCount = Output->FrameSlotCount * 2;
         Sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -197,9 +211,9 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
 
 void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 {
-        VkWriteDescriptorSet Writes[6];
+        VkWriteDescriptorSet Writes[7];
         VkDescriptorBufferInfo BufferInfos[2];
-        VkDescriptorImageInfo ImageInfos[4];
+        VkDescriptorImageInfo ImageInfos[5];
         U32 I;
 
         memset(&ImageInfos, 0, sizeof(ImageInfos));
@@ -216,12 +230,15 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         ImageInfos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         ImageInfos[3].imageView = Output->Hdr.View;
         ImageInfos[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageInfos[4].sampler = Output->ShadowSampler;
+        ImageInfos[4].imageView = Output->Shadow.View;
+        ImageInfos[4].imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
         BufferInfos[0].offset = 0;
         BufferInfos[0].range = VK_WHOLE_SIZE;
         BufferInfos[1].buffer = Output->Cluster.Lights.Buffer;
         BufferInfos[1].offset = 0;
         BufferInfos[1].range = VK_WHOLE_SIZE;
-        for (I = 0; I < 6; ++I)
+        for (I = 0; I < 7; ++I)
         {
                 Writes[I].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 Writes[I].dstBinding = I;
@@ -233,10 +250,12 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         Writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         Writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         Writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        Writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         Writes[0].pImageInfo = &ImageInfos[0];
         Writes[1].pImageInfo = &ImageInfos[1];
         Writes[2].pImageInfo = &ImageInfos[2];
         Writes[5].pImageInfo = &ImageInfos[3];
+        Writes[6].pImageInfo = &ImageInfos[4];
         Writes[4].pBufferInfo = &BufferInfos[1];
 
         // Compute sets (one per frame in flight: the lights buffer differs)
@@ -246,11 +265,11 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 
                 BufferInfos[0].buffer = Output->Frames[I].LightBuffer.Buffer;
                 Writes[3].pBufferInfo = &BufferInfos[0];
-                for (W = 0; W < 6; ++W)
+                for (W = 0; W < 7; ++W)
                 {
                         Writes[W].dstSet = Output->ComputeSets[I];
                 }
-                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 6, Writes, 0, NULL);
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 7, Writes, 0, NULL);
         }
 
         // Composition set (HDR as a combined image sampler)
@@ -272,22 +291,27 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 
 static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 {
-        VkPushConstantRange PushRanges[1];
+        VkPushConstantRange PushRanges[2];
         VkDescriptorSetLayout LightingSets[2];
         VkPipelineLayoutCreateInfo Info;
 
-        // both stages declare the whole 96 byte block, so one range must cover it
-        // for both; vkCmdPushConstants must then update the full block with both
-        // stage flags (VUID-vkCmdPushConstants-offset-01796)
+        // the vertex block (model matrix plus the mat3 normal matrix, 112
+        // bytes) and the fragment block (base color plus material params,
+        // 32 bytes) are separate ranges per stage: both stay inside the 128
+        // byte minimum guaranteed push constant budget, and the depth-only
+        // shadow pass reuses the vertex range for its model matrix
         memset(PushRanges, 0, sizeof(PushRanges));
-        PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         PushRanges[0].offset = 0;
-        PushRanges[0].size = sizeof(F32) * 24; // model matrix, base color, material params
+        PushRanges[0].size = sizeof(F32) * 28; // model matrix (16) + normal matrix (3 columns of 4)
+        PushRanges[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        PushRanges[1].offset = 0;
+        PushRanges[1].size = sizeof(F32) * 8; // base color (4) + material params (4)
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         Info.setLayoutCount = 1;
         Info.pSetLayouts = &Output->FrameSetLayout;
-        Info.pushConstantRangeCount = 1;
+        Info.pushConstantRangeCount = 2;
         Info.pPushConstantRanges = PushRanges;
         if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->GBufferPipelineLayout) != VK_SUCCESS)
         {
@@ -511,6 +535,70 @@ static Bool RendererPipeline_CreateCompositionPipeline(RendererOutput* Output, V
         return Result == VK_SUCCESS;
 }
 
+/* Depth-only shadow pipeline of the sun cascade: the Shadow shader's vertex
+ * stage (empty fragment) over the G-buffer vertex format, no color
+ * attachments, reusing the G-buffer pipeline layout (its vertex push range
+ * covers the model matrix the shadow pass pushes). */
+static Bool RendererPipeline_CreateShadowPipeline(RendererOutput* Output, const VkPipelineVertexInputStateCreateInfo* VertexInput, const VkPipelineInputAssemblyStateCreateInfo* InputAssembly, const VkPipelineViewportStateCreateInfo* ViewportState, const VkPipelineRasterizationStateCreateInfo* Rasterization, const VkPipelineMultisampleStateCreateInfo* Multisample, const VkPipelineDepthStencilStateCreateInfo* DepthStencil, const VkPipelineDynamicStateCreateInfo* DynamicState)
+{
+        ShaderVariantInfo Variant;
+        VkPipelineShaderStageCreateInfo Stages[2];
+        VkPipelineRenderingCreateInfo RenderingInfo;
+        VkPipelineColorBlendStateCreateInfo ColorBlend;
+        VkGraphicsPipelineCreateInfo GraphicsInfo;
+        VkShaderModule Modules[2];
+        VkResult Result;
+
+        if (!Shaders_GetVariantByIndex(ShaderShadow, 0, &Variant))
+        {
+                return false;
+        }
+        Modules[0] = RendererCore_CreateShaderModule(Variant.Stages[ShaderStageVertex]);
+        Modules[1] = RendererCore_CreateShaderModule(Variant.Stages[ShaderStageFragment]);
+        if (Modules[0] == VK_NULL_HANDLE || Modules[1] == VK_NULL_HANDLE)
+        {
+                Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[0], NULL);
+                Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[1], NULL);
+                return false;
+        }
+        memset(Stages, 0, sizeof(Stages));
+        Stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        Stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        Stages[0].module = Modules[0];
+        Stages[0].pName = "main";
+        Stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        Stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        Stages[1].module = Modules[1];
+        Stages[1].pName = "main";
+        memset(&RenderingInfo, 0, sizeof(RenderingInfo));
+        RenderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        RenderingInfo.colorAttachmentCount = 0;
+        RenderingInfo.pColorAttachmentFormats = NULL;
+        RenderingInfo.depthAttachmentFormat = GlobalRenderer.DepthFormat;
+        memset(&ColorBlend, 0, sizeof(ColorBlend));
+        ColorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        ColorBlend.attachmentCount = 0; // depth only: some validators dislike a NULL blend state
+        memset(&GraphicsInfo, 0, sizeof(GraphicsInfo));
+        GraphicsInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        GraphicsInfo.pNext = &RenderingInfo;
+        GraphicsInfo.stageCount = 2;
+        GraphicsInfo.pStages = Stages;
+        GraphicsInfo.pVertexInputState = VertexInput;
+        GraphicsInfo.pInputAssemblyState = InputAssembly;
+        GraphicsInfo.pViewportState = ViewportState;
+        GraphicsInfo.pRasterizationState = Rasterization;
+        GraphicsInfo.pMultisampleState = Multisample;
+        GraphicsInfo.pDepthStencilState = DepthStencil;
+        GraphicsInfo.pColorBlendState = &ColorBlend;
+        GraphicsInfo.pDynamicState = DynamicState;
+        GraphicsInfo.layout = Output->GBufferPipelineLayout;
+        GraphicsInfo.renderPass = VK_NULL_HANDLE;
+        Result = Vk.CreateGraphicsPipelines(GlobalRenderer.Device, GlobalRenderer.PipelineCache, 1, &GraphicsInfo, NULL, &Output->ShadowPipeline);
+        Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[0], NULL);
+        Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[1], NULL);
+        return Result == VK_SUCCESS;
+}
+
 static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 {
         ShaderVariantInfo Variant;
@@ -631,6 +719,16 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
                 RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->LightingPipeline, "clustered deferred lighting");
         }
 
+        // Sun shadow pipeline (depth only, one cascade)
+        if (Success && !RendererPipeline_CreateShadowPipeline(Output, &VertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &DynamicState))
+        {
+                Success = false;
+        }
+        else if (Success)
+        {
+                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->ShadowPipeline, "sun shadow depth");
+        }
+
         // Composition pipeline for the current swapchain format
         if (Success && !RendererPipeline_CreateCompositionPipeline(Output, Output->SwapchainFormat, &Output->CompositionPipeline))
         {
@@ -651,6 +749,15 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 
 Bool RendererPipeline_CreateStaticObjects(RendererOutput* Output)
 {
+        // the shadow map is size independent: one cascade, fixed resolution.
+        // The view samples depth only (the D24S8 fallback's stencil stays out);
+        // the frame barriers carry both aspects.
+        if (!RendererMemory_CreateImage(&Output->Shadow, RENDERER_SHADOW_SIZE, RENDERER_SHADOW_SIZE, GlobalRenderer.DepthFormat,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
+        {
+                return false;
+        }
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Shadow.Image, "sun shadow cascade");
         if (!RendererPipeline_CreateSamplers(Output)
                 || !RendererPipeline_CreateSetLayouts(Output)
                 || !RendererPipeline_CreateDescriptorSets(Output)
@@ -675,9 +782,11 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->CompositionPipeline, NULL);
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->LightingPipeline, NULL);
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->BinningPipeline, NULL);
+        Vk.DestroyPipeline(GlobalRenderer.Device, Output->ShadowPipeline, NULL);
         Output->CompositionPipeline = VK_NULL_HANDLE;
         Output->LightingPipeline = VK_NULL_HANDLE;
         Output->BinningPipeline = VK_NULL_HANDLE;
+        Output->ShadowPipeline = VK_NULL_HANDLE;
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->CompositionPipelineLayout, NULL);
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->LightingPipelineLayout, NULL);
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->GBufferPipelineLayout, NULL);
@@ -694,8 +803,11 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
         Output->FrameSetLayout = VK_NULL_HANDLE;
         Vk.DestroySampler(GlobalRenderer.Device, Output->LinearSampler, NULL);
         Vk.DestroySampler(GlobalRenderer.Device, Output->PointSampler, NULL);
+        Vk.DestroySampler(GlobalRenderer.Device, Output->ShadowSampler, NULL);
         Output->LinearSampler = VK_NULL_HANDLE;
         Output->PointSampler = VK_NULL_HANDLE;
+        Output->ShadowSampler = VK_NULL_HANDLE;
+        RendererMemory_DestroyImage(&Output->Shadow);
         for (I = 0; I < Output->FrameSlotCount; ++I)
         {
                 Output->ComputeSets[I] = VK_NULL_HANDLE;

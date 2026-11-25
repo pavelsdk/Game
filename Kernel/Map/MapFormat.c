@@ -257,6 +257,7 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
         snprintf(MapData->Path, sizeof(MapData->Path), "%s", Path);
         MapData->FileData = (U8*)FileData;
         MapData->FileSize = FileSize;
+        MapData->InstanceFreeHead = MAP_INSTANCE_NO_SLOT; // 0 is a valid slot
 
         // Strings: one NUL-terminated copy plus an offset per string.
 
@@ -415,14 +416,16 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 Mesh->Indices = (const U32*)((const U8*)FileData + File.IndexOffset);
         }
 
-        // Nodraw meshes (the engine built-in material) render nothing but
+        // Nodraw meshes (a material flag, or the engine built-in material
+        // name for maps authored before the flag existed) render nothing but
         // stay solid for the queries and the ray cast.
 
         for (I = 0; I < Header.MeshCount; ++I)
         {
                 STR MaterialName = MapInternal_GetString(MapData, MapData->Materials[MapData->Meshes[I].Material].Name);
 
-                MapData->Meshes[I].NoDraw = MapFormatEqualsNoCase(MaterialName, MAP_BUILTIN_MATERIAL_NODRAW)
+                MapData->Meshes[I].NoDraw = (MapData->Materials[MapData->Meshes[I].Material].Flags & MAP_MATERIAL_FLAG_NODRAW) != 0
+                        || MapFormatEqualsNoCase(MaterialName, MAP_BUILTIN_MATERIAL_NODRAW)
                         || MapFormatEqualsNoCase(MaterialName, "nodraw");
         }
 

@@ -261,14 +261,15 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
-                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.HdrFormat,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
         {
                 RendererSwapchain_DestroyTargets(Output);
                 return false;
         }
+        Output->TargetsUsed = false; // the first frame's barriers start from UNDEFINED
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Albedo.Image, "g-buffer albedo + metallic");
-        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer normal + roughness");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer octahedral normal + roughness + metallic");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
 

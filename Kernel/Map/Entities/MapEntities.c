@@ -42,9 +42,66 @@ typedef struct MapEntitiesState
         MapEntityClassData* Classes;
         U32 ClassCount;
         U32 ClassCapacity;
+        U32* HashSlots; // open addressing: class index + 1, 0 = empty
+        U32 HashMask; // bucket count - 1, a power of two
 } MapEntitiesState;
 
 static MapEntitiesState GlobalEntities;
+
+// Class name hash (FNV-1a 32): the registry lookup is on the load hot path
+// (once per entity with a classname), so it must not scan the classes.
+
+static U32 MapEntitiesHashName(STR Name)
+{
+        U32 Hash = 2166136261u;
+
+        while (*Name != '\0')
+        {
+                Hash ^= (U32)(unsigned char)*Name;
+                Hash *= 16777619u;
+                ++Name;
+        }
+        return Hash;
+}
+
+/* Rebuild the lookup table after an insert (re-registering keeps the class
+* index, but rebuilding is simpler than patching and still O(C)). */
+
+static Bool MapEntitiesRebuildHash()
+{
+        U32 Buckets = 64;
+        U32 I;
+
+        while (Buckets < GlobalEntities.ClassCount * 2)
+        {
+                Buckets *= 2;
+        }
+        if (Buckets != (GlobalEntities.HashMask + 1))
+        {
+                U32* Slots = (U32*)MemoryGp_Alloc(MapInternal_Gp(),
+                        (ISize)Buckets * (ISize)sizeof(U32), MemoryTagAssets);
+
+                if (Slots == NULL)
+                {
+                        return false;
+                }
+                MemoryGp_Free(MapInternal_Gp(), GlobalEntities.HashSlots);
+                GlobalEntities.HashSlots = Slots;
+                GlobalEntities.HashMask = Buckets - 1;
+        }
+        memset(GlobalEntities.HashSlots, 0, (USize)Buckets * sizeof(U32));
+        for (I = 0; I < GlobalEntities.ClassCount; ++I)
+        {
+                U32 Slot = MapEntitiesHashName(GlobalEntities.Classes[I].Name) & GlobalEntities.HashMask;
+
+                while (GlobalEntities.HashSlots[Slot] != 0)
+                {
+                        Slot = (Slot + 1) & GlobalEntities.HashMask;
+                }
+                GlobalEntities.HashSlots[Slot] = I + 1;
+        }
+        return true;
+}
 
 // Shared helpers
 
@@ -117,18 +174,22 @@ static Bool MapEntitiesPushProperty(MapEntityPropertyData** Properties, U32* Cou
 
 static MapEntityClassData* MapEntitiesFindClassData(STR Name)
 {
-        U32 I;
+        U32 Slot;
 
-        if (Name == NULL)
+        if (Name == NULL || GlobalEntities.HashSlots == NULL)
         {
                 return NULL;
         }
-        for (I = 0; I < GlobalEntities.ClassCount; ++I)
+        Slot = MapEntitiesHashName(Name) & GlobalEntities.HashMask;
+        while (GlobalEntities.HashSlots[Slot] != 0)
         {
-                if (strcmp(GlobalEntities.Classes[I].Name, Name) == 0)
+                MapEntityClassData* Class = &GlobalEntities.Classes[GlobalEntities.HashSlots[Slot] - 1];
+
+                if (strcmp(Class->Name, Name) == 0)
                 {
-                        return &GlobalEntities.Classes[I];
+                        return Class;
                 }
+                Slot = (Slot + 1) & GlobalEntities.HashMask;
         }
         return NULL;
 }
@@ -261,6 +322,20 @@ Bool MapEntities_RegisterClass(const MapEntityClassTemplate* Template)
         Slot->Spawn = Template->Spawn ? Template->Spawn : (Base ? Base->Spawn : NULL);
         Slot->Destroy = Template->Destroy ? Template->Destroy : (Base ? Base->Destroy : NULL);
         Slot->UserData = Template->UserData ? Template->UserData : (Base ? Base->UserData : NULL);
+        if (!MapEntitiesRebuildHash())
+        {
+                // the class itself is registered; only its fast lookup is gone.
+                // Lookups fall back nowhere, so keep the registry consistent
+                // by undoing the insert.
+                if (Slot == &GlobalEntities.Classes[GlobalEntities.ClassCount - 1])
+                {
+                        --GlobalEntities.ClassCount; // a fresh insert, drop it again
+                }
+                MemoryGp_Free(MapInternal_Gp(), Slot->Properties);
+                Slot->Properties = NULL;
+                MapInternal_SetError("entity class lookup allocation failed");
+                return false;
+        }
         return true;
 }
 
@@ -273,6 +348,7 @@ void MapEntities_ReleaseRegistry()
                 MemoryGp_Free(MapInternal_Gp(), GlobalEntities.Classes[I].Properties);
         }
         MemoryGp_Free(MapInternal_Gp(), GlobalEntities.Classes);
+        MemoryGp_Free(MapInternal_Gp(), GlobalEntities.HashSlots);
         memset(&GlobalEntities, 0, sizeof(GlobalEntities));
 }
 
@@ -806,40 +882,114 @@ Bool MapEntities_LoadTemplates(STR Path, U32* CountOut)
 
 // Instances
 
-static MapEntityInstance* MapEntitiesCreateInstance(Map* MapData, U32 ClassIndex, U32 EntityIndex, STR Name, const F32 Position[3], const MapPropertyDefinition* Overrides, U32 OverrideCount)
-{
-        MapEntityClassData* Class = &GlobalEntities.Classes[ClassIndex];
-        MapEntityInstance* Instance;
-        U32 I;
+/* Slot of a live instance pointer (the pointer was validated against the
+* chunk bounds before), MAP_INSTANCE_NO_SLOT when it belongs to no chunk. */
 
-        if (MapData->InstanceCount == MapData->InstanceCapacity)
+static U32 MapEntitiesSlotOf(const Map* MapData, const MapEntityInstance* Instance)
+{
+        U32 C;
+
+        for (C = 0; C < MapData->InstanceChunkCount; ++C)
         {
-                MapData->Instances = (MapEntityInstance*)MapInternal_GrowArray(MapData->Instances,
-                        &MapData->InstanceCapacity, (ISize)sizeof(MapEntityInstance));
-                if (MapData->Instances == NULL)
+                const MapEntityInstance* Base = MapData->InstanceChunks[C].Slots;
+
+                if (Instance >= Base && Instance < Base + MAP_INSTANCE_CHUNK)
+                {
+                        return (C << MAP_INSTANCE_CHUNK_SHIFT) + (U32)(Instance - Base);
+                }
+        }
+        return MAP_INSTANCE_NO_SLOT;
+}
+
+MapEntityInstance* MapInternal_InstanceAt(const Map* MapData, U32 Slot)
+{
+        MapEntityInstance* Instance;
+
+        if (MapData == NULL || MapData->InstanceChunks == NULL || Slot >= MapData->InstanceSlotCount)
+        {
+                return NULL;
+        }
+        Instance = &MapData->InstanceChunks[Slot >> MAP_INSTANCE_CHUNK_SHIFT].Slots[Slot & (MAP_INSTANCE_CHUNK - 1)];
+        return Instance->Alive ? Instance : NULL;
+}
+
+/* Allocate one instance slot from the free list or a fresh chunk. */
+
+static MapEntityInstance* MapEntitiesAcquireSlot(Map* MapData)
+{
+        MapEntityInstance* Instance;
+
+        if (MapData->InstanceFreeHead != MAP_INSTANCE_NO_SLOT
+                && MapData->InstanceChunks != NULL) // a zeroed map has no free slots yet
+        {
+                Instance = &MapData->InstanceChunks[MapData->InstanceFreeHead >> MAP_INSTANCE_CHUNK_SHIFT]
+                        .Slots[MapData->InstanceFreeHead & (MAP_INSTANCE_CHUNK - 1)];
+                MapData->InstanceFreeHead = Instance->NextFree;
+                return Instance;
+        }
+        if ((MapData->InstanceSlotCount & (MAP_INSTANCE_CHUNK - 1)) == 0)
+        {
+                // a new chunk is needed (slot 0 of the very first one included)
+                MapInstanceChunk Chunk;
+
+                Chunk.Slots = (MapEntityInstance*)MemoryGp_Alloc(MapInternal_Gp(),
+                        (ISize)MAP_INSTANCE_CHUNK * (ISize)sizeof(MapEntityInstance), MemoryTagAssets);
+                if (Chunk.Slots == NULL)
                 {
                         MapInternal_SetError("instance allocation failed");
                         return NULL;
                 }
+                memset(Chunk.Slots, 0, (ISize)MAP_INSTANCE_CHUNK * (ISize)sizeof(MapEntityInstance));
+                if (MapData->InstanceChunkCount == MapData->InstanceChunkCapacity)
+                {
+                        MapData->InstanceChunks = (MapInstanceChunk*)MapInternal_GrowArray(MapData->InstanceChunks,
+                                &MapData->InstanceChunkCapacity, (ISize)sizeof(MapInstanceChunk));
+                        if (MapData->InstanceChunks == NULL)
+                        {
+                                MemoryGp_Free(MapInternal_Gp(), Chunk.Slots);
+                                MapInternal_SetError("instance allocation failed");
+                                return NULL;
+                        }
+                }
+                MapData->InstanceChunks[MapData->InstanceChunkCount] = Chunk;
+                ++MapData->InstanceChunkCount;
         }
-        Instance = &MapData->Instances[MapData->InstanceCount];
+        Instance = &MapData->InstanceChunks[MapData->InstanceSlotCount >> MAP_INSTANCE_CHUNK_SHIFT]
+                .Slots[MapData->InstanceSlotCount & (MAP_INSTANCE_CHUNK - 1)];
+        ++MapData->InstanceSlotCount;
+        return Instance;
+}
+
+/* The class default of a key, NULL when the class does not set it. */
+
+static STR MapEntitiesClassDefault(const MapEntityClassData* Class, STR Key)
+{
+        ISize Index = MapEntitiesFindProperty(Class->Properties, Class->PropertyCount, Key);
+
+        return Index >= 0 ? Class->Properties[Index].Value : NULL;
+}
+
+static MapEntityInstance* MapEntitiesCreateInstance(Map* MapData, U32 ClassIndex, U32 EntityIndex, STR Name, const F32 Position[3], const MapPropertyDefinition* Overrides, U32 OverrideCount)
+{
+        MapEntityInstance* Instance = MapEntitiesAcquireSlot(MapData);
+        U32 I;
+
+        if (Instance == NULL)
+        {
+                return NULL;
+        }
         memset(Instance, 0, sizeof(*Instance));
         Instance->Class = ClassIndex;
         Instance->Entity = EntityIndex;
         Instance->Light = MAP_ENTITY_NO_LIGHT;
+        Instance->NextFree = MAP_INSTANCE_NO_SLOT;
+        Instance->Alive = true; // the property setters only work on live slots
         MapEntitiesCopyString(Instance->Name, sizeof(Instance->Name), Name ? Name : "");
         Instance->Position[0] = Position ? Position[0] : 0.0f;
         Instance->Position[1] = Position ? Position[1] : 0.0f;
         Instance->Position[2] = Position ? Position[2] : 0.0f;
-        for (I = 0; I < Class->PropertyCount; ++I)
-        {
-                if (!MapEntity_SetProperty(Instance, Class->Properties[I].Key, Class->Properties[I].Value))
-                {
-                        MemoryGp_Free(MapInternal_Gp(), Instance->Properties);
-                        MapInternal_SetError("instance property allocation failed");
-                        return NULL;
-                }
-        }
+        // only the overrides are stored; everything else falls back to the
+        // class defaults at lookup time (millions of instances, few classes)
         for (I = 0; I < OverrideCount; ++I)
         {
                 if (Overrides[I].Key == NULL)
@@ -849,11 +999,16 @@ static MapEntityInstance* MapEntitiesCreateInstance(Map* MapData, U32 ClassIndex
                 if (!MapEntity_SetProperty(Instance, Overrides[I].Key, Overrides[I].Value))
                 {
                         MemoryGp_Free(MapInternal_Gp(), Instance->Properties);
+                        Instance->Properties = NULL;
+                        Instance->PropertyCount = 0;
+                        Instance->Alive = false; // back on the free list
+                        Instance->NextFree = MapData->InstanceFreeHead;
+                        MapData->InstanceFreeHead = MapEntitiesSlotOf(MapData, Instance);
                         MapInternal_SetError("instance property allocation failed");
                         return NULL;
                 }
         }
-        ++MapData->InstanceCount;
+        ++MapData->InstanceLiveCount;
         return Instance;
 }
 
@@ -893,16 +1048,16 @@ MapEntityInstance* Map_CreateEntity(Map* MapData, STR ClassName, STR Name, const
 void Map_DestroyEntity(Map* MapData, MapEntityInstance* Instance)
 {
         MapEntityClassData* Class;
-        U32 Index;
-        U32 I;
+        U32 Slot;
 
-        if (MapData == NULL || Instance == NULL)
+        if (MapData == NULL || Instance == NULL || !Instance->Alive)
         {
                 return;
         }
-        if (Instance < MapData->Instances || Instance >= MapData->Instances + MapData->InstanceCount)
+        Slot = MapEntitiesSlotOf(MapData, Instance);
+        if (Slot == MAP_INSTANCE_NO_SLOT || Slot >= MapData->InstanceSlotCount)
         {
-                return;
+                return; // a foreign pointer, not one of this map
         }
         Class = &GlobalEntities.Classes[Instance->Class];
         if (Class->Destroy)
@@ -914,45 +1069,54 @@ void Map_DestroyEntity(Map* MapData, MapEntityInstance* Instance)
                 Map_RemoveLight(MapData, Instance->Light);
         }
         MemoryGp_Free(MapInternal_Gp(), Instance->Properties);
-        Index = (U32)(Instance - MapData->Instances);
-        for (I = Index + 1; I < MapData->InstanceCount; ++I)
-        {
-                MapData->Instances[I - 1] = MapData->Instances[I];
-        }
-        --MapData->InstanceCount;
+        Instance->Properties = NULL;
+        Instance->PropertyCount = 0;
+        Instance->PropertyCapacity = 0;
+        Instance->Alive = false;
+        Instance->NextFree = MapData->InstanceFreeHead; // the slot waits for reuse
+        MapData->InstanceFreeHead = Slot;
+        --MapData->InstanceLiveCount;
 }
 
 void Map_DestroyEntities(Map* MapData)
 {
+        U32 Slot;
+
         if (MapData == NULL)
         {
                 return;
         }
-        while (MapData->InstanceCount > 0)
+        for (Slot = 0; Slot < MapData->InstanceSlotCount; ++Slot)
         {
-                Map_DestroyEntity(MapData, &MapData->Instances[MapData->InstanceCount - 1]);
+                MapEntityInstance* Instance = MapInternal_InstanceAt(MapData, Slot);
+
+                if (Instance != NULL)
+                {
+                        Map_DestroyEntity(MapData, Instance);
+                }
         }
 }
 
 U32 Map_GetInstanceCount(const Map* MapData)
 {
-        return MapData ? MapData->InstanceCount : 0;
+        return MapData ? MapData->InstanceLiveCount : 0;
 }
 
-MapEntityInstance* Map_GetInstance(const Map* MapData, U32 Index)
+U32 Map_GetInstanceSlotCount(const Map* MapData)
 {
-        if (MapData == NULL || Index >= MapData->InstanceCount)
-        {
-                return NULL;
-        }
-        return &MapData->Instances[Index];
+        return MapData ? MapData->InstanceSlotCount : 0;
+}
+
+MapEntityInstance* Map_GetInstance(const Map* MapData, U32 Slot)
+{
+        return MapInternal_InstanceAt(MapData, Slot);
 }
 
 Bool MapEntity_GetInfo(const MapEntityInstance* Instance, MapEntityInstanceInfo* Out)
 {
         MapEntityClassData* Class;
 
-        if (Instance == NULL || Out == NULL || Instance->Class >= GlobalEntities.ClassCount)
+        if (Instance == NULL || !Instance->Alive || Out == NULL || Instance->Class >= GlobalEntities.ClassCount)
         {
                 return false;
         }
@@ -962,41 +1126,112 @@ Bool MapEntity_GetInfo(const MapEntityInstance* Instance, MapEntityInstanceInfo*
         Out->Category = Class->Category;
         Out->Flags = Class->Flags;
         memcpy(Out->Position, Instance->Position, sizeof(Out->Position));
-        Out->PropertyCount = Instance->PropertyCount;
+        Out->PropertyCount = Class->PropertyCount + Instance->PropertyCount;
         Out->Entity = Instance->Entity;
         return true;
 }
 
+/* The instance that owns one dynamic light (swap-remove fixup). */
+static MapEntityInstance* MapEntitiesInstanceByLight(Map* MapData, U32 DynamicIndex)
+{
+        U32 Slot;
+
+        for (Slot = 0; Slot < MapData->InstanceSlotCount; ++Slot)
+        {
+                MapEntityInstance* Instance = MapInternal_InstanceAt(MapData, Slot);
+
+                if (Instance != NULL && Instance->Light == DynamicIndex)
+                {
+                        return Instance;
+                }
+        }
+        return NULL;
+}
+
 U32 MapEntity_GetPropertyCount(const MapEntityInstance* Instance)
 {
-        return Instance ? Instance->PropertyCount : 0;
+        if (Instance == NULL || !Instance->Alive || Instance->Class >= GlobalEntities.ClassCount)
+        {
+                return 0;
+        }
+        // class defaults plus the overrides the class does not know
+        {
+                const MapEntityClassData* Class = &GlobalEntities.Classes[Instance->Class];
+                U32 Extra = 0;
+                U32 I;
+
+                for (I = 0; I < Instance->PropertyCount; ++I)
+                {
+                        if (MapEntitiesFindProperty(Class->Properties, Class->PropertyCount, Instance->Properties[I].Key) < 0)
+                        {
+                                ++Extra;
+                        }
+                }
+                return Class->PropertyCount + Extra;
+        }
 }
 
 Bool MapEntity_GetProperty(const MapEntityInstance* Instance, U32 Index, STR* Key, STR* Value)
 {
-        if (Instance == NULL || Index >= Instance->PropertyCount)
+        const MapEntityClassData* Class;
+        U32 I;
+
+        if (Instance == NULL || !Instance->Alive || Instance->Class >= GlobalEntities.ClassCount)
         {
                 return false;
         }
-        if (Key)
+        Class = &GlobalEntities.Classes[Instance->Class];
+        if (Index < Class->PropertyCount)
         {
-                *Key = Instance->Properties[Index].Key;
+                // a class default, with the instance override applied when set
+                STR ClassKey = Class->Properties[Index].Key;
+                STR Override = NULL;
+
+                MapEntity_FindProperty(Instance, ClassKey, &Override);
+                if (Key)
+                {
+                        *Key = ClassKey;
+                }
+                if (Value)
+                {
+                        *Value = Override ? Override : Class->Properties[Index].Value;
+                }
+                return true;
         }
-        if (Value)
+        // then the overrides the class does not know, in override order
+        Index -= Class->PropertyCount;
+        for (I = 0; I < Instance->PropertyCount; ++I)
         {
-                *Value = Instance->Properties[Index].Value;
+                if (MapEntitiesFindProperty(Class->Properties, Class->PropertyCount, Instance->Properties[I].Key) >= 0)
+                {
+                        continue;
+                }
+                if (Index == 0)
+                {
+                        if (Key)
+                        {
+                                *Key = Instance->Properties[I].Key;
+                        }
+                        if (Value)
+                        {
+                                *Value = Instance->Properties[I].Value;
+                        }
+                        return true;
+                }
+                --Index;
         }
-        return true;
+        return false;
 }
 
 Bool MapEntity_FindProperty(const MapEntityInstance* Instance, STR Key, STR* Value)
 {
         U32 I;
 
-        if (Instance == NULL || Key == NULL)
+        if (Instance == NULL || Key == NULL || !Instance->Alive)
         {
                 return false;
         }
+        // the instance override wins, the class default answers the rest
         for (I = 0; I < Instance->PropertyCount; ++I)
         {
                 if (strcmp(Instance->Properties[I].Key, Key) == 0)
@@ -1008,24 +1243,56 @@ Bool MapEntity_FindProperty(const MapEntityInstance* Instance, STR Key, STR* Val
                         return true;
                 }
         }
+        if (Instance->Class < GlobalEntities.ClassCount)
+        {
+                const MapEntityClassData* Class = &GlobalEntities.Classes[Instance->Class];
+                STR Default = MapEntitiesClassDefault(Class, Key);
+
+                if (Default != NULL)
+                {
+                        if (Value)
+                        {
+                                *Value = Default;
+                        }
+                        return true;
+                }
+        }
         return false;
 }
 
 Bool MapEntity_SetProperty(MapEntityInstance* Instance, STR Key, STR Value)
 {
+        const MapEntityClassData* Class;
+        STR Default;
         U32 I;
 
-        if (Instance == NULL || Key == NULL || Key[0] == '\0')
+        if (Instance == NULL || !Instance->Alive || Key == NULL || Key[0] == '\0')
         {
                 return false;
         }
+        Class = (Instance->Class < GlobalEntities.ClassCount) ? &GlobalEntities.Classes[Instance->Class] : NULL;
+        Default = Class ? MapEntitiesClassDefault(Class, Key) : NULL;
         for (I = 0; I < Instance->PropertyCount; ++I)
         {
                 if (strcmp(Instance->Properties[I].Key, Key) == 0)
                 {
+                        if (Default != NULL && strcmp(Value ? Value : "", Default) == 0)
+                        {
+                                // back at the class default: drop the override
+                                for (; I + 1 < Instance->PropertyCount; ++I)
+                                {
+                                        Instance->Properties[I] = Instance->Properties[I + 1];
+                                }
+                                --Instance->PropertyCount;
+                                return true;
+                        }
                         MapEntitiesCopyString(Instance->Properties[I].Value, sizeof(Instance->Properties[0].Value), Value ? Value : "");
                         return true;
                 }
+        }
+        if (Default != NULL && strcmp(Value ? Value : "", Default) == 0)
+        {
+                return true; // the class default already answers this key
         }
         if (Instance->PropertyCount == Instance->PropertyCapacity)
         {
@@ -1040,21 +1307,6 @@ Bool MapEntity_SetProperty(MapEntityInstance* Instance, STR Key, STR Value)
         MapEntitiesCopyString(Instance->Properties[Instance->PropertyCount].Value, sizeof(Instance->Properties[0].Value), Value ? Value : "");
         ++Instance->PropertyCount;
         return true;
-}
-
-/* The instance that owns one dynamic light (swap-remove fixup). */
-static MapEntityInstance* MapEntitiesInstanceByLight(Map* MapData, U32 DynamicIndex)
-{
-        U32 I;
-
-        for (I = 0; I < MapData->InstanceCount; ++I)
-        {
-                if (MapData->Instances[I].Light == DynamicIndex)
-                {
-                        return &MapData->Instances[I];
-                }
-        }
-        return NULL;
 }
 
 // Dynamic lights
@@ -1166,7 +1418,7 @@ void MapEntities_Attach(Map* MapData)
         {
                 STR Group = NULL;
 
-                if (Map_FindEntityProperty(MapData, I, "group", &Group) && Group != NULL && Group[0] != '\0')
+                if (Map_FindEntityProperty(MapData, I, MAP_KEY_GROUP, &Group) && Group != NULL && Group[0] != '\0')
                 {
                         MapData->Entities[I].GroupId = MapInternal_InternGroup(MapData, Group);
                 }
@@ -1183,7 +1435,7 @@ void MapEntities_Attach(Map* MapData)
                 const MapEntityData* Entity = &MapData->Entities[I];
                 U32 P;
 
-                if (!Map_FindEntityProperty(MapData, I, "classname", &ClassName) || ClassName == NULL || ClassName[0] == '\0')
+                if (!Map_FindEntityProperty(MapData, I, MAP_KEY_CLASSNAME, &ClassName) || ClassName == NULL || ClassName[0] == '\0')
                 {
                         continue;
                 }
@@ -1224,15 +1476,24 @@ void MapEntities_Attach(Map* MapData)
 
 void MapEntities_Detach(Map* MapData)
 {
+        U32 C;
+
         if (MapData == NULL)
         {
                 return;
         }
         Map_DestroyEntities(MapData);
-        MemoryGp_Free(MapInternal_Gp(), MapData->Instances);
-        MapData->Instances = NULL;
-        MapData->InstanceCount = 0;
-        MapData->InstanceCapacity = 0;
+        for (C = 0; C < MapData->InstanceChunkCount; ++C)
+        {
+                MemoryGp_Free(MapInternal_Gp(), MapData->InstanceChunks[C].Slots);
+        }
+        MemoryGp_Free(MapInternal_Gp(), MapData->InstanceChunks);
+        MapData->InstanceChunks = NULL;
+        MapData->InstanceChunkCount = 0;
+        MapData->InstanceChunkCapacity = 0;
+        MapData->InstanceSlotCount = 0;
+        MapData->InstanceFreeHead = MAP_INSTANCE_NO_SLOT;
+        MapData->InstanceLiveCount = 0;
         MemoryGp_Free(MapInternal_Gp(), MapData->Groups);
         MapData->Groups = NULL;
         MapData->GroupCount = 0;
@@ -1287,15 +1548,15 @@ Bool MapEntities_CompileLight(STR ClassName, const MapPropertyDefinition* Overri
         }
         for (I = 0; I < MergedCount; ++I)
         {
-                if (strcmp(Merged[I].Key, "color") == 0 && Merged[I].Value != NULL)
+                if (strcmp(Merged[I].Key, MAP_KEY_COLOR) == 0 && Merged[I].Value != NULL)
                 {
-                        sscanf(Merged[I].Value, "%f %f %f", &Out->Color[0], &Out->Color[1], &Out->Color[2]);
+                        MapInternal_ParseVector3(Merged[I].Value, Out->Color);
                 }
-                else if (strcmp(Merged[I].Key, "intensity") == 0 && Merged[I].Value != NULL)
+                else if (strcmp(Merged[I].Key, MAP_KEY_INTENSITY) == 0 && Merged[I].Value != NULL)
                 {
                         Out->Intensity = (F32)strtod(Merged[I].Value, NULL);
                 }
-                else if (strcmp(Merged[I].Key, "radius") == 0 && Merged[I].Value != NULL)
+                else if (strcmp(Merged[I].Key, MAP_KEY_RADIUS) == 0 && Merged[I].Value != NULL)
                 {
                         Out->Radius = (F32)strtod(Merged[I].Value, NULL);
                 }

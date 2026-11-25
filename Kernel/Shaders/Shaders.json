@@ -33,6 +33,14 @@
             "Variants": [
                 ""
             ]
+        },
+        {
+            "Name": "Shadow",
+            "Vertex": "Shadow.vert",
+            "Fragment": "Shadow.frag",
+            "Variants": [
+                ""
+            ]
         }
     ]
 }

@@ -109,6 +109,18 @@
 // Longest path (or string) the module copies into its own storage.
 #define MAP_MAX_STRING 264
 
+/* Engine material flags, stored beside the ShaderFlag* bits in the Flags
+* field of a material (the renderer masks Flags down to the shader bits it
+* supports, so the high bits never reach a pipeline). Meshes of a nodraw
+* material render nothing but stay solid for the queries and the ray cast. */
+#define MAP_MATERIAL_FLAG_NODRAW (1u << 31)
+
+/* Well-known property keys the engine itself reads (Source convention:
+* lowercase keys, compared case-sensitively). Game properties may use any
+* other key freely. */
+#define MAP_KEY_CLASSNAME "classname" // entity class of the load pass
+#define MAP_KEY_GROUP "group" // render group of Map_SetGroupVisible
+
 // Sentinels of the entity class system (see Entities/MapEntities.h).
 #define MAP_ENTITY_NO_ENTITY 0xFFFFFFFFu // runtime-created instance
 #define MAP_ENTITY_NO_LIGHT 0xFFFFFFFFu // returned by a failed Map_AddLight
@@ -153,7 +165,7 @@ typedef struct MapMaterialDefinition
         F32 Roughness; // 0..1, clamped by the renderer
         F32 Metallic; // 0..1, clamped by the renderer
         F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
-        ShaderFlags Flags; // ShaderFlag* bits, masked by the renderer
+        ShaderFlags Flags; // ShaderFlag* bits plus MAP_MATERIAL_FLAG_* bits
         STR Diffuse; // optional texture path, copied, "" when NULL
         STR Normal; // optional normal map path, copied, "" when NULL
         STR RoughnessMetallic; // optional packed roughness/metallic path, copied
@@ -217,7 +229,8 @@ typedef struct MapMaterialInfo
         F32 Roughness; // 0..1
         F32 Metallic; // 0..1
         F32 Alpha; // 0..1
-        ShaderFlags Flags; // ShaderFlag* bits
+        ShaderFlags Flags; // ShaderFlag* plus MAP_MATERIAL_FLAG_* bits
+        Bool NoDraw; // MAP_MATERIAL_FLAG_NODRAW: never rendered, still solid
         STR Diffuse; // texture path, "" when absent
         STR Normal; // texture path, "" when absent
         STR RoughnessMetallic; // texture path, "" when absent
@@ -417,6 +430,12 @@ Bool MapTriggerTracker_Update(MapTriggerTracker* Tracker, Map* MapData, const F3
 
 MapBuilder* MapBuilder_Create();
 void MapBuilder_Destroy(MapBuilder* Builder);
+
+/* Preallocate the growing builder tables for the given counts (any may be
+* 0 to leave that table alone): authoring a large map then appends without
+* the copy of a growth reallocation. Returns false on an allocation
+* failure (the builder stays usable). */
+Bool MapBuilder_Reserve(MapBuilder* Builder, U32 Materials, U32 Meshes, U32 Entities, U32 Properties);
 
 /* Append one material (meshes reference it by index). IndexOut (optional)
 * receives the material index. */

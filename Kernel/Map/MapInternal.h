@@ -42,6 +42,11 @@ void* MapInternal_GrowArray(void* Data, U32* Capacity, ISize ElementSize);
 /* Interned string of one loaded map by index ("" for bad input). */
 STR MapInternal_GetString(const Map* MapData, U32 Index);
 
+/* Parse one to three whitespace separated floats ("r g b"). Parsed entries
+* overwrite Out, missing trailing entries keep their value. Returns false for
+* a NULL input or when no number could be read. */
+Bool MapInternal_ParseVector3(STR Text, F32 Out[3]);
+
 /* World bounds of a transformed mesh: transforms every vertex of Vertices
 * with the column-major matrix and accumulates the min/max. */
 void MapInternal_TransformBounds(const F32 Transform[16], const RendererVertex* Vertices, U32 VertexCount, F32 Min[3], F32 Max[3]);
@@ -99,17 +104,31 @@ typedef struct MapInstanceProperty
         C8 Value[MAP_MAX_STRING];
 } MapInstanceProperty;
 
+/* Instance storage granularity: chunks are allocated once and never move,
+* so instance pointers stay valid while the table grows. */
+#define MAP_INSTANCE_CHUNK 256
+#define MAP_INSTANCE_CHUNK_SHIFT 8
+#define MAP_INSTANCE_NO_SLOT 0xFFFFFFFFu
+
+typedef struct MapInstanceChunk
+{
+        MapEntityInstance* Slots; // MAP_INSTANCE_CHUNK entries
+} MapInstanceChunk;
+
 // One entity class instance living on a map (Entities/MapEntities.c).
+// Properties holds only the overrides of the class defaults.
 struct MapEntityInstance
 {
         U32 Class; // registry index, stable while the module is alive
         U32 Entity; // owning map entity index, MAP_ENTITY_NO_ENTITY when runtime-created
         C8 Name[MAP_ENTITY_NAME];
         F32 Position[3];
-        MapInstanceProperty* Properties;
+        MapInstanceProperty* Properties; // instance overrides only
         U32 PropertyCount;
         U32 PropertyCapacity;
         U32 Light; // dynamic light index, MAP_ENTITY_NO_LIGHT when none
+        Bool Alive; // false once destroyed; the slot waits on the free list
+        U32 NextFree; // free list link, valid only while dead
 };
 
 typedef struct MapTriggerData
@@ -177,9 +196,12 @@ struct Map
         MapSpawnData* Spawns;
         U32 PropertyCount;
         MapPropertyData* Properties; // shared by entities and triggers
-        U32 InstanceCount; // entity class instances (Entities/MapEntities.c)
-        MapEntityInstance* Instances;
-        U32 InstanceCapacity;
+        U32 InstanceLiveCount; // live entity class instances (Entities/MapEntities.c)
+        MapInstanceChunk* InstanceChunks; // chunked instance slots, never move
+        U32 InstanceChunkCount;
+        U32 InstanceChunkCapacity;
+        U32 InstanceSlotCount; // used slots (live plus free), the handle space
+        U32 InstanceFreeHead; // MAP_INSTANCE_NO_SLOT terminated free list
         U32 GroupCount;
         MapGroupData* Groups; // GroupId is the index plus one
         U32 GroupCapacity;
@@ -361,3 +383,7 @@ void MapEntities_Detach(Map* MapData);
 /* Intern one group name into the map's group table and return its id
 * (index plus one, 0 only for a NULL or empty name). */
 U32 MapInternal_InternGroup(Map* MapData, STR Group);
+
+/* Raw slot access of the chunked instance table (dead or out of range slots
+* read as NULL). Valid in MapEntities.c only. */
+MapEntityInstance* MapInternal_InstanceAt(const Map* MapData, U32 Slot);

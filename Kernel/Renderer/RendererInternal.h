@@ -23,6 +23,13 @@
 #define RENDERER_UNUSED(X) ((void)(X))
 #define RENDERER_ARRAY_COUNT(A) (sizeof(A) / sizeof((A)[0]))
 
+// Resolution of the single sun shadow cascade (square, depth only).
+#define RENDERER_SHADOW_SIZE 2048
+// Half extent of the shadow box around the camera target, and how far up the
+// sun direction the shadow eye sits (world units).
+#define RENDERER_SHADOW_EXTENT 40.0f
+#define RENDERER_SHADOW_DISTANCE 80.0f
+
 // Timestamps written per frame slot: frame start, after the G-buffer pass,
 // after light binning, after lighting, composition start (written at the
 // color attachment stage, so it fires after the acquire semaphore wait) and
@@ -166,7 +173,8 @@ typedef struct RendererState
         RendererOutput* Outputs; // every live output, for deferred delete progress tracking
         RendererDeferredDelete* DeferredDeletes; // mesh buffers waiting for their last frame to retire
         VkFormat AlbedoFormat; // R8G8B8A8_UNORM
-        VkFormat NormalFormat; // R16G16B16A16_SFLOAT
+        VkFormat NormalFormat; // R8G8B8A8_UNORM (octahedral normal, roughness, metallic)
+        VkFormat HdrFormat; // R16G16B16A16_SFLOAT (the lighting storage image)
         VkFormat DepthFormat; // D32_SFLOAT or D24_UNORM_S8_UINT
         VkCommandPool UploadCommandPool;
         VkCommandBuffer UploadCommand;
@@ -188,6 +196,7 @@ typedef struct RendererGpuFrame
         F32 Proj[16];
         F32 ViewProj[16];
         F32 InvProj[16];
+        F32 InvView[16]; // view to world, the lighting pass reconstructs world positions
         F32 ClusterGrid[4]; // x,y,z: grid dims, w: cluster count
         F32 ClusterParams[4]; // x: near, y: far, z: slice scale, w: unused
         F32 ViewPosition[4]; // xyz in world space
@@ -195,6 +204,7 @@ typedef struct RendererGpuFrame
         F32 SunDirection[4]; // xyz view space, w unused
         F32 SunColor[4]; // rgb, w unused
         F32 Params[4]; // x: light count, y: exposure, z: output width, w: output height
+        F32 SunViewProj[16]; // world to the sun shadow clip volume
 } RendererGpuFrame;
 
 typedef struct RendererGpuLight
@@ -203,14 +213,20 @@ typedef struct RendererGpuLight
         F32 ColorIntensity[4]; // rgb, intensity
 } RendererGpuLight;
 
-// Per-allocation Vulkan resource wrappers (one dedicated VkDeviceMemory each)
+// Per-allocation Vulkan resource wrappers. Pool != NULL marks a buffer
+// suballocated from a shared device memory block (RendererMemory.c): its
+// Memory is owned by the pool and DestroyBuffer returns the range instead
+// of freeing it.
 
 typedef struct RendererBuffer
 {
         VkBuffer Buffer;
-        VkDeviceMemory Memory;
+        VkDeviceMemory Memory; // dedicated allocations only, NULL when pooled
         void* Mapped; // non-NULL while host visible memory stays mapped
         VkDeviceSize Size;
+        struct RendererMemoryPoolBlock* Pool; // the owning block, NULL = dedicated
+        VkDeviceSize PoolOffset; // offset inside the pool memory
+        VkDeviceSize PoolSize; // reserved size inside the pool (the buffer's memory requirement)
 } RendererBuffer;
 
 typedef struct RendererImage
@@ -268,6 +284,8 @@ struct RendererMesh
         F32 Alpha; // opacity pushed to alpha tested G-buffer variants
         ShaderFlags Flags; // ShaderFlag* bits of the mesh material
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
+        F32 Min[3]; // object space bounds of the vertices (the frustum cull
+        F32 Max[3]; // transforms them with the draw's model matrix)
 };
 
 struct RendererOutput
@@ -293,6 +311,10 @@ struct RendererOutput
         RendererImage Normal;
         RendererImage Depth;
         RendererImage Hdr;
+        Bool TargetsUsed; // false until the first recorded frame: the barriers of the first pass use UNDEFINED, the later ones the true previous layouts
+        RendererImage Shadow; // single cascade sun shadow depth map
+        VkSampler ShadowSampler; // comparison sampler of the shadow map
+        VkPipeline ShadowPipeline; // depth-only pass of the draw list
         VkSampler PointSampler;
         VkSampler LinearSampler;
         VkDescriptorSetLayout FrameSetLayout; // set 0: frame uniform
@@ -358,14 +380,24 @@ void RendererMathIdentity(F32 Out[16]);
 void RendererMathMultiply(F32 Out[16], const F32 A[16], const F32 B[16]);
 void RendererMathLookAt(F32 Out[16], const F32 Eye[3], const F32 Target[3], const F32 Up[3]);
 void RendererMathPerspective(F32 Out[16], F32 FovYRadians, F32 Aspect, F32 NearZ, F32 FarZ);
+/* Vulkan orthographic projection (y down, depth 0..1, right handed view)
+* for the sun shadow volume. */
+void RendererMathOrtho(F32 Out[16], F32 Left, F32 Right, F32 Bottom, F32 Top, F32 NearZ, F32 FarZ);
 Bool RendererMathInverse(F32 Out[16], const F32 M[16]);
 void RendererMathTransformPoint(const F32 M[16], const F32 Point[3], F32 Out[3]);
+/* Inverse transpose of the 3x3 part of Model as three column vectors
+* (Out[0..2], Out[3..5], Out[6..8]): the normal matrix pushed per draw. A
+* singular matrix (zero scale) yields the identity, the old shader fallback. */
+void RendererMathNormalMatrix(F32 Out[9], const F32 Model[16]);
 
 // RendererMemory.c
 
-/* Create a buffer with one dedicated allocation. Mapped stays NULL unless the
- * memory is host visible (then it is mapped for the object's lifetime).
- * Returns false on a Vulkan failure. */
+/* Create a buffer. Device-local buffers up to RENDERER_POOL_LARGE_BYTES
+ * are suballocated from the shared device memory pools (one
+ * vkAllocateMemory per block instead of per buffer, dodging the 4096
+ * allocation driver limit); everything else keeps a dedicated allocation.
+ * Mapped stays NULL unless the memory is host visible. Returns false on a
+ * Vulkan failure. */
 Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBufferUsageFlags Usage, VkMemoryPropertyFlags Properties);
 
 void RendererMemory_DestroyBuffer(RendererBuffer* Buffer);
@@ -407,6 +439,14 @@ void RendererMemory_FlushDeferred();
 /* Retire every deferred deletion unconditionally (the caller guarantees the
  * device is idle: shutdown and output destruction paths). */
 void RendererMemory_FlushAllDeferred();
+
+/* Wait for an upload batch that was submitted without a wait (see
+ * RendererMemory_UploadRegions). Returns false when the fence wait fails. */
+Bool RendererMemory_WaitPendingUpload();
+
+/* Free every device memory pool block (the caller guarantees the device is
+ * idle and every pooled buffer destroyed: shutdown paths). */
+void RendererMemory_DestroyPools();
 
 // RendererSwapchain.c (also owns the render targets and the resize path)
 

@@ -93,6 +93,45 @@ void* MapInternal_GrowArray(void* Data, U32* Capacity, ISize ElementSize)
         return NewData;
 }
 
+/* Parse one to three whitespace separated floats ("r g b", the Source
+* property convention). Parsed entries overwrite Out, missing trailing
+* entries keep their value (sscanf semantics without the unsafe CRT call).
+* Returns false for a NULL input or when no number could be read. */
+Bool MapInternal_ParseVector3(STR Text, F32 Out[3])
+{
+        const C8* Cursor;
+        U32 Parsed;
+
+        if (Text == NULL || Out == NULL)
+        {
+                return false;
+        }
+        Cursor = Text;
+        Parsed = 0;
+        while (Parsed < 3)
+        {
+                F64 Number;
+                C8* End;
+
+                while (*Cursor == ' ' || *Cursor == '\t' || *Cursor == ',')
+                {
+                        ++Cursor;
+                }
+                if (*Cursor == '\0')
+                {
+                        break;
+                }
+                Number = strtod(Cursor, &End);
+                if (End == Cursor)
+                {
+                        break; // not a number: keep what was parsed so far
+                }
+                Out[Parsed++] = (F32)Number;
+                Cursor = End;
+        }
+        return Parsed > 0;
+}
+
 void MapInternal_TransformBounds(const F32 Transform[16], const RendererVertex* Vertices, U32 VertexCount, F32 Min[3], F32 Max[3])
 {
         U32 I;
@@ -193,7 +232,7 @@ Bool Map_GetGroupVisible(const Map* MapData, STR Group)
 
 Bool Map_GetEntityGroup(const Map* MapData, U32 Entity, STR* Group)
 {
-        return MapData != NULL && Map_FindEntityProperty(MapData, Entity, "group", Group) && Group != NULL && *Group != NULL && (*Group)[0] != '\0';
+        return MapData != NULL && Map_FindEntityProperty(MapData, Entity, MAP_KEY_GROUP, Group) && Group != NULL && *Group != NULL && (*Group)[0] != '\0';
 }
 
 // Map instance
@@ -243,6 +282,7 @@ Bool Map_GetMaterial(const Map* MapData, U32 Index, MapMaterialInfo* Out)
         Out->Metallic = MapData->Materials[Index].Metallic;
         Out->Alpha = MapData->Materials[Index].Alpha;
         Out->Flags = MapData->Materials[Index].Flags;
+        Out->NoDraw = (MapData->Materials[Index].Flags & MAP_MATERIAL_FLAG_NODRAW) != 0;
         Out->Diffuse = MapGetString(MapData, MapData->Materials[Index].Diffuse);
         Out->Normal = MapGetString(MapData, MapData->Materials[Index].Normal);
         Out->RoughnessMetallic = MapGetString(MapData, MapData->Materials[Index].RoughnessMetallic);
@@ -1005,6 +1045,63 @@ void MapBuilder_Destroy(MapBuilder* Builder)
         MemoryGp_Free(MapInternal_Gp(), Builder);
 }
 
+/* Grow one builder table to hold at least Capacity entries (doubling arrays
+* grow again from there, so a reserve is a hint, not a limit). */
+
+static Bool MapBuilderReserveTable(void** Data, U32* Capacity, ISize ElementSize, U32 CapacityWanted)
+{
+        void* NewData;
+
+        if (*Capacity >= CapacityWanted)
+        {
+                return true;
+        }
+        NewData = MemoryGp_Alloc(MapInternal_Gp(), (ISize)CapacityWanted * ElementSize, MemoryTagAssets);
+        if (NewData == NULL)
+        {
+                return false;
+        }
+        if (*Data)
+        {
+                memcpy(NewData, *Data, (ISize)*Capacity * ElementSize);
+                MemoryGp_Free(MapInternal_Gp(), *Data);
+        }
+        *Data = NewData;
+        *Capacity = CapacityWanted;
+        return true;
+}
+
+Bool MapBuilder_Reserve(MapBuilder* Builder, U32 Materials, U32 Meshes, U32 Entities, U32 Properties)
+{
+        Bool Ok = true;
+
+        if (Builder == NULL)
+        {
+                return false;
+        }
+        if (Materials > Builder->MaterialCapacity)
+        {
+                Ok = MapBuilderReserveTable((void**)&Builder->Materials, &Builder->MaterialCapacity,
+                        (ISize)sizeof(MapBuilderMaterial), Materials) && Ok;
+        }
+        if (Meshes > Builder->MeshCapacity)
+        {
+                Ok = MapBuilderReserveTable((void**)&Builder->Meshes, &Builder->MeshCapacity,
+                        (ISize)sizeof(MapBuilderMesh), Meshes) && Ok;
+        }
+        if (Entities > Builder->EntityCapacity)
+        {
+                Ok = MapBuilderReserveTable((void**)&Builder->Entities, &Builder->EntityCapacity,
+                        (ISize)sizeof(MapBuilderEntity), Entities) && Ok;
+        }
+        if (Properties > Builder->PropertyCapacity)
+        {
+                Ok = MapBuilderReserveTable((void**)&Builder->PropertyPairs, &Builder->PropertyCapacity,
+                        (ISize)sizeof(MapBuilderProperty), Properties) && Ok;
+        }
+        return Ok;
+}
+
 Bool MapBuilder_AddMaterial(MapBuilder* Builder, const MapMaterialDefinition* Params, U32* IndexOut)
 {
         MapBuilderMaterial* Entry;
@@ -1362,7 +1459,7 @@ Bool MapBuilder_AddClassEntity(MapBuilder* Builder, STR ClassName, STR Name, con
                 Spawn.Position[1] = Transform[13];
                 Spawn.Position[2] = Transform[14];
                 Spawn.Yaw = 0.0f;
-                if (MapEntities_FindClassProperty(ClassName, "yaw", &Value))
+                if (MapEntities_FindClassProperty(ClassName, MAP_KEY_YAW, &Value))
                 {
                         Spawn.Yaw = (F32)strtod(Value, NULL);
                 }
@@ -1386,11 +1483,11 @@ Bool MapBuilder_AddClassEntity(MapBuilder* Builder, STR ClassName, STR Name, con
         {
                 goto Cleanup;
         }
-        Merged[0].Key = "classname";
+        Merged[0].Key = MAP_KEY_CLASSNAME;
         Merged[0].Value = Info.Name;
         for (I = 0; I < MergedCount; ++I) // drop a duplicated classname override
         {
-                if (strcmp(Merged[1 + I].Key, "classname") == 0)
+                if (strcmp(Merged[1 + I].Key, MAP_KEY_CLASSNAME) == 0)
                 {
                         memcpy(&Merged[1 + I], &Merged[1 + MergedCount - 1], sizeof(Merged[0]));
                         --MergedCount;

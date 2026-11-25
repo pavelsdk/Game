@@ -114,8 +114,22 @@ typedef enum MapEntityCategory
 #define MAP_ENTITY_CLASS_PLAYER_START "player_start"
 
 // The engine built-in nodraw material: meshes using it never render but stay
-// solid for the box queries and the ray cast (the Source NODRAW).
+// solid for the box queries and the ray cast (the Source NODRAW). Meshes of
+// a material carrying MAP_MATERIAL_FLAG_NODRAW (Map.h) behave the same
+// without depending on the material name.
 #define MAP_BUILTIN_MATERIAL_NODRAW "engine/nodraw"
+
+/* Property keys the built-in classes read (any other key is game data).
+* They follow the Source convention: lowercase, compared case-sensitively. */
+#define MAP_KEY_COLOR "color" // "r g b", linear
+#define MAP_KEY_INTENSITY "intensity" // brightness multiplier
+#define MAP_KEY_RADIUS "radius" // light reach in world units
+#define MAP_KEY_INNER_ANGLE "inner_angle" // spot cone inner angle, degrees
+#define MAP_KEY_OUTER_ANGLE "outer_angle" // spot cone outer angle, degrees
+#define MAP_KEY_ANGLES "angles" // "pitch yaw roll", degrees
+#define MAP_KEY_YAW "yaw" // radians around the world up axis
+#define MAP_KEY_SKYNAME "skyname" // skybox material name
+#define MAP_KEY_START_HIDDEN "start_hidden" // 1 hides the group at load
 
 typedef struct MapEntityInstance MapEntityInstance;
 
@@ -212,10 +226,10 @@ Bool MapEntities_CompileLight(STR ClassName, const MapPropertyDefinition* Overri
 
 // Instances (entities of a class living on one map)
 
-/* Create one instance of ClassName on the map: the class defaults merged
-* with Properties, then the class Spawn behavior (a light class adds its
-* light). Name is optional. Returns NULL when the class is unknown or an
-* allocation fails. */
+/* Instances store only the properties that differ from their class defaults
+* (the Source override model): lookups fall back to the class default when
+* the instance carries no value of its own, and setting a property back to
+* the class default removes the override again. */
 MapEntityInstance* Map_CreateEntity(Map* MapData, STR ClassName, STR Name, const F32 Position[3], const MapPropertyDefinition* Properties, U32 PropertyCount);
 
 /* Remove one instance (its Destroy behavior fires, its light goes away).
@@ -225,11 +239,18 @@ void Map_DestroyEntity(Map* MapData, MapEntityInstance* Instance);
 /* Remove every instance of the map (load-created and runtime ones). */
 void Map_DestroyEntities(Map* MapData);
 
-U32 Map_GetInstanceCount(const Map* MapData);
+U32 Map_GetInstanceCount(const Map* MapData); // live instances
 
-/* Instance by index, NULL when out of range. The pointer stays valid until
-* the instance (or an earlier one) is destroyed. */
-MapEntityInstance* Map_GetInstance(const Map* MapData, U32 Index);
+/* Slots (live plus destroyed-not-reused). The slot index is the stable
+* instance handle: Map_GetInstance(Slot) returns NULL once that instance
+* was destroyed, a pointer to it otherwise. */
+U32 Map_GetInstanceSlotCount(const Map* MapData);
+
+/* Instance by slot. Destroying one instance never moves or invalidates the
+* others (the storage is chunked, slots are reused from a free list); the
+* pointer dies with its own instance or the map. NULL for a dead or out of
+* range slot. */
+MapEntityInstance* Map_GetInstance(const Map* MapData, U32 Slot);
 
 // Instance as the engine sees it. Strings are engine strings, valid until
 // the instance is destroyed.
@@ -248,12 +269,14 @@ Bool MapEntity_GetInfo(const MapEntityInstance* Instance, MapEntityInstanceInfo*
 
 U32 MapEntity_GetPropertyCount(const MapEntityInstance* Instance);
 
-/* Key/value pair by index; Key and Value receive engine strings. */
+/* Key/value pair by index (class defaults with the instance overrides
+* applied, then the overrides the class does not know). */
 Bool MapEntity_GetProperty(const MapEntityInstance* Instance, U32 Index, STR* Key, STR* Value);
 
-/* First key match of the instance (class defaults merged in). */
+/* First key match of the instance (its own value, else the class default). */
 Bool MapEntity_FindProperty(const MapEntityInstance* Instance, STR Key, STR* Value);
 
-/* Set or add one pair at runtime (copied). Engine behavior is not re-run;
+/* Set or add one override at runtime (copied; setting a class property back
+* to its default removes the override again). Engine behavior is not re-run;
 * destroy and re-create the instance to apply it. */
 Bool MapEntity_SetProperty(MapEntityInstance* Instance, STR Key, STR Value);

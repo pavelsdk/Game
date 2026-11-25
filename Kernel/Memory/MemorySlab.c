@@ -127,6 +127,7 @@ struct MemorySlab
 	U64 BaseSpan; // page-rounded chunk size
 	U8* volatile LoGuard; // lowest slab base ever (grow-only)
 	U8* volatile HiGuard; // highest slab end ever (grow-only)
+	void* User; // the creation params' User, never interpreted
 	U32 TlsSlot;
 	MemoryStatsCore Stats;
 };
@@ -1119,6 +1120,7 @@ MemorySlab* MemorySlab_Create(const MemorySlabParams* Params)
 	S->BitmapWords = Words;
 	S->FreeNextBytes = FreeNextBytes;
 	S->Alignment = Params->Alignment;
+	S->User = Params->User;
 	InitializeSRWLock(&S->Lock);
 
 	// acquire a TLS slot + generation id
@@ -1362,6 +1364,11 @@ void MemorySlab_GetStats(MemorySlab* S, MemoryStats* Out)
 		return;
 	}
 	MemoryStat_Read(&S->Stats, Out);
+}
+
+void* MemorySlab_GetUser(const MemorySlab* Slab)
+{
+	return Slab ? Slab->User : NULL;
 }
 
 void MemorySlab_GetSpan(const MemorySlab* S, void** Lo, void** Hi)

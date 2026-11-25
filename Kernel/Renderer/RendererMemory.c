@@ -1,10 +1,199 @@
 /*
-        RendererMemory.c - dedicated device allocations (buffers, images), the
-        synchronous staging upload, the deferred mesh deletion queue and the
+        RendererMemory.c - device memory pools (buffers), dedicated images,
+        the staging upload (submitted without a wait; the frame's transfer
+        barrier orders the copies), the deferred mesh deletion queue and the
         mesh objects.
 */
 
 #include "RendererInternal.h"
+
+// Device memory pools
+
+/* Buffers of a map share few materials - and a thousand meshes used to
+* mean a thousand vkAllocateMemory calls, against the 4096 allocation
+* limit most drivers enforce. Device-local buffers up to
+* RENDERER_POOL_LARGE_BYTES are suballocated from shared blocks instead
+* (first fit over a coalescing free list); bigger buffers and everything
+* host visible keep their dedicated allocation. */
+
+#define RENDERER_POOL_BLOCK_BYTES ((VkDeviceSize)64 * 1024 * 1024)
+#define RENDERER_POOL_LARGE_BYTES ((VkDeviceSize)16 * 1024 * 1024)
+#define RENDERER_POOL_MAX_BLOCKS 64
+
+typedef struct RendererPoolRange
+{
+        VkDeviceSize Offset;
+        VkDeviceSize Size;
+} RendererPoolRange;
+
+struct RendererMemoryPoolBlock
+{
+        VkDeviceMemory Memory;
+        U32 MemoryType;
+        RendererPoolRange* Frees; // sorted by offset, coalesced
+        U32 FreeCount;
+        U32 FreeCapacity;
+};
+
+static RendererMemoryPoolBlock RendererPools[RENDERER_POOL_MAX_BLOCKS];
+static U32 RendererPoolCount;
+
+/* Insert one free range, coalescing with the neighbors. Returns false when
+* the range table cannot grow (the range is then lost - the pool leaks, the
+* caller fails its allocation). */
+
+static Bool RendererPoolInsertFree(RendererMemoryPoolBlock* Block, VkDeviceSize Offset, VkDeviceSize Size)
+{
+        U32 I = 0;
+
+        if (Size == 0)
+        {
+                return true;
+        }
+        while (I < Block->FreeCount && Block->Frees[I].Offset < Offset)
+        {
+                ++I;
+        }
+        if (I > 0 && Block->Frees[I - 1].Offset + Block->Frees[I - 1].Size == Offset)
+        {
+                Block->Frees[I - 1].Size += Size; // grows into the new range
+                if (I < Block->FreeCount && Block->Frees[I - 1].Offset + Block->Frees[I - 1].Size == Block->Frees[I].Offset)
+                {
+                        Block->Frees[I - 1].Size += Block->Frees[I].Size; // and into the next one
+                        memmove(&Block->Frees[I], &Block->Frees[I + 1], (USize)(Block->FreeCount - I - 1) * sizeof(RendererPoolRange));
+                        --Block->FreeCount;
+                }
+                return true;
+        }
+        if (I < Block->FreeCount && Offset + Size == Block->Frees[I].Offset)
+        {
+                Block->Frees[I].Offset = Offset; // the new range grows into the next one
+                Block->Frees[I].Size += Size;
+                return true;
+        }
+        if (Block->FreeCount == Block->FreeCapacity)
+        {
+                U32 NewCapacity = Block->FreeCapacity ? Block->FreeCapacity * 2 : 32;
+                RendererPoolRange* NewFrees = (RendererPoolRange*)MemoryGp_Alloc(GlobalRenderer.Gp,
+                        (ISize)NewCapacity * (ISize)sizeof(RendererPoolRange), MemoryTagRenderer);
+
+                if (NewFrees == NULL)
+                {
+                        return false;
+                }
+                if (Block->Frees)
+                {
+                        memcpy(NewFrees, Block->Frees, (USize)Block->FreeCount * sizeof(RendererPoolRange));
+                        MemoryGp_Free(GlobalRenderer.Gp, Block->Frees);
+                }
+                Block->Frees = NewFrees;
+                Block->FreeCapacity = NewCapacity;
+        }
+        memmove(&Block->Frees[I + 1], &Block->Frees[I], (USize)(Block->FreeCount - I) * sizeof(RendererPoolRange));
+        Block->Frees[I].Offset = Offset;
+        Block->Frees[I].Size = Size;
+        ++Block->FreeCount;
+        return true;
+}
+
+/* First fit over the sorted free list; the reserved range is Size bytes
+* aligned up, the front and back remainders go back to the list. */
+
+static Bool RendererPoolAllocRange(RendererMemoryPoolBlock* Block, VkDeviceSize Size, VkDeviceSize Align, VkDeviceSize* OutOffset)
+{
+        U32 I;
+
+        for (I = 0; I < Block->FreeCount; ++I)
+        {
+                VkDeviceSize Start = (Block->Frees[I].Offset + Align - 1) & ~(Align - 1);
+                VkDeviceSize End = Block->Frees[I].Offset + Block->Frees[I].Size;
+
+                if (Start >= End || Start + Size > End)
+                {
+                        continue;
+                }
+                {
+                        VkDeviceSize Front = Start - Block->Frees[I].Offset;
+                        VkDeviceSize Back = End - (Start + Size);
+                        RendererPoolRange Removed = Block->Frees[I];
+
+                        memmove(&Block->Frees[I], &Block->Frees[I + 1], (USize)(Block->FreeCount - I - 1) * sizeof(RendererPoolRange));
+                        --Block->FreeCount;
+                        if (!RendererPoolInsertFree(Block, Start + Size, Back) // the back remainder first:
+                                || !RendererPoolInsertFree(Block, Removed.Offset, Front)) // insert order keeps the list sorted
+                        {
+                                return false; // the remainders leaked; the block stays consistent
+                        }
+                }
+                *OutOffset = Start;
+                return true;
+        }
+        return false;
+}
+
+/* A pooled placement for a device local buffer: an existing block first, a
+* fresh block (one vkAllocateMemory) when none fits. NULL when the pools
+* are exhausted or the device is out of memory. */
+
+static RendererMemoryPoolBlock* RendererPoolAcquire(U32 MemoryType, VkDeviceSize Size, VkDeviceSize Align, VkDeviceSize* OutOffset)
+{
+        U32 I;
+
+        for (I = 0; I < RendererPoolCount; ++I)
+        {
+                if (RendererPools[I].MemoryType == MemoryType
+                        && RendererPoolAllocRange(&RendererPools[I], Size, Align, OutOffset))
+                {
+                        return &RendererPools[I];
+                }
+        }
+        if (RendererPoolCount >= RENDERER_POOL_MAX_BLOCKS)
+        {
+                return NULL;
+        }
+        {
+                RendererMemoryPoolBlock* Block = &RendererPools[RendererPoolCount];
+                VkMemoryAllocateInfo AllocInfo;
+
+                memset(Block, 0, sizeof(*Block));
+                memset(&AllocInfo, 0, sizeof(AllocInfo));
+                AllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                AllocInfo.allocationSize = RENDERER_POOL_BLOCK_BYTES;
+                AllocInfo.memoryTypeIndex = MemoryType;
+                if (Vk.AllocateMemory(GlobalRenderer.Device, &AllocInfo, NULL, &Block->Memory) != VK_SUCCESS)
+                {
+                        Block->Memory = VK_NULL_HANDLE;
+                        return NULL;
+                }
+                Block->MemoryType = MemoryType;
+                if (!RendererPoolInsertFree(Block, 0, RENDERER_POOL_BLOCK_BYTES))
+                {
+                        Vk.FreeMemory(GlobalRenderer.Device, Block->Memory, NULL);
+                        Block->Memory = VK_NULL_HANDLE;
+                        return NULL;
+                }
+                ++RendererPoolCount;
+                RendererCore_NameObject(VK_OBJECT_TYPE_DEVICE_MEMORY, (U64)Block->Memory, "renderer buffer pool");
+                if (RendererPoolAllocRange(Block, Size, Align, OutOffset))
+                {
+                        return Block;
+                }
+                return NULL; // unreachable: the fresh block is empty and Size fits the block
+        }
+}
+
+void RendererMemory_DestroyPools()
+{
+        U32 I;
+
+        for (I = 0; I < RendererPoolCount; ++I)
+        {
+                Vk.FreeMemory(GlobalRenderer.Device, RendererPools[I].Memory, NULL);
+                MemoryGp_Free(GlobalRenderer.Gp, RendererPools[I].Frees);
+        }
+        memset(RendererPools, 0, sizeof(RendererPools));
+        RendererPoolCount = 0;
+}
 
 // Buffers and images
 
@@ -14,6 +203,7 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
         VkMemoryRequirements Requirements;
         VkMemoryAllocateInfo AllocInfo;
         VkResult Result;
+        U32 MemoryType;
 
         if (!GlobalRenderer.Initialized || Out == NULL || Size <= 0)
         {
@@ -33,17 +223,38 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
                 return false;
         }
         Vk.GetBufferMemoryRequirements(GlobalRenderer.Device, Out->Buffer, &Requirements);
-        if (RendererCore_FindMemoryType(Requirements.memoryTypeBits, Properties) == (U32)-1)
+        MemoryType = RendererCore_FindMemoryType(Requirements.memoryTypeBits, Properties);
+        if (MemoryType == (U32)-1)
         {
                 Vk.DestroyBuffer(GlobalRenderer.Device, Out->Buffer, NULL);
                 memset(Out, 0, sizeof(*Out));
                 return false;
         }
 
+        // the pool path: plain device local buffers inside the large-buffer
+        // threshold (mesh vertex and index buffers, cluster storage)
+        if (Properties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && Requirements.size <= RENDERER_POOL_LARGE_BYTES)
+        {
+                RendererMemoryPoolBlock* Block = RendererPoolAcquire(MemoryType, Requirements.size, Requirements.alignment, &Out->PoolOffset);
+
+                if (Block != NULL && Vk.BindBufferMemory(GlobalRenderer.Device, Out->Buffer, Block->Memory, Out->PoolOffset) == VK_SUCCESS)
+                {
+                        Out->Pool = Block;
+                        Out->PoolSize = Requirements.size;
+                        Out->Size = Size;
+                        return true;
+                }
+                if (Block != NULL)
+                {
+                        RendererPoolInsertFree(Block, Out->PoolOffset, Requirements.size); // the bind failed: return the range
+                }
+                // fall through to a dedicated allocation
+        }
+
         memset(&AllocInfo, 0, sizeof(AllocInfo));
         AllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         AllocInfo.allocationSize = Requirements.size;
-        AllocInfo.memoryTypeIndex = RendererCore_FindMemoryType(Requirements.memoryTypeBits, Properties);
+        AllocInfo.memoryTypeIndex = MemoryType;
         Result = Vk.AllocateMemory(GlobalRenderer.Device, &AllocInfo, NULL, &Out->Memory);
         if (Result != VK_SUCCESS)
         {
@@ -86,7 +297,13 @@ void RendererMemory_DestroyBuffer(RendererBuffer* Buffer)
         {
                 Vk.DestroyBuffer(GlobalRenderer.Device, Buffer->Buffer, NULL);
         }
-        if (Buffer->Memory != VK_NULL_HANDLE)
+        if (Buffer->Pool != NULL)
+        {
+                // pooled: the buffer is gone, the range returns to its block
+                // (the deferred delete queue waited out every reader already)
+                RendererPoolInsertFree(Buffer->Pool, Buffer->PoolOffset, Buffer->PoolSize);
+        }
+        else if (Buffer->Memory != VK_NULL_HANDLE)
         {
                 Vk.FreeMemory(GlobalRenderer.Device, Buffer->Memory, NULL); // freed only after the buffer is gone
         }
@@ -194,7 +411,16 @@ void RendererMemory_DestroyImage(RendererImage* Image)
         memset(Image, 0, sizeof(*Image));
 }
 
-// Synchronous staging upload
+// Staging upload (submitted without a wait)
+
+/* The last upload batch may still be executing when the call returns: the
+* staging buffer is only reused after the fence wait below, and the frame
+* command buffer opens with a transfer barrier that makes the copies
+* available to every vertex, index and shader read of the frame, whatever
+* the submission boundaries. RendererFrame_SignalFence waits the pending
+* batch before it reuses the upload command buffer as its scratch. */
+
+static Bool RendererUploadPending;
 
 // A lost device can leave a fence unsignaled forever, so the wait is
 // bounded: on a timeout the device idle call surfaces VK_ERROR_DEVICE_LOST
@@ -226,9 +452,25 @@ static Bool RendererMemory_WaitUploadFence()
         return false;
 }
 
+Bool RendererMemory_WaitPendingUpload()
+{
+        if (!RendererUploadPending)
+        {
+                return true;
+        }
+        if (!RendererMemory_WaitUploadFence())
+        {
+                return false;
+        }
+        RendererUploadPending = false;
+        return true;
+}
+
 // Keep the upload fence invariant after a failed submit: an empty command
 // buffer signals the fence (the frame path has RendererFrame_SignalFence for
-// exactly this), so the next upload does not wait 5 s and fail.
+// exactly this), so the next upload does not wait 5 s and fail. The pending
+// batch, if any, must finish first: the scratch command buffer below is the
+// upload command buffer.
 
 static Bool RendererMemory_SignalUploadFence()
 {
@@ -236,6 +478,10 @@ static Bool RendererMemory_SignalUploadFence()
         VkSubmitInfo SubmitInfo;
         VkResult Result;
 
+        if (!RendererMemory_WaitPendingUpload())
+        {
+                return false;
+        }
         memset(&BeginInfo, 0, sizeof(BeginInfo));
         BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -252,7 +498,9 @@ static Bool RendererMemory_SignalUploadFence()
         SubmitInfo.commandBufferCount = 1;
         SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
         Result = Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence);
+        RendererUploadPending = true; // the empty batch holds the fence until the next wait
         Vk.DeviceWaitIdle(GlobalRenderer.Device); // the scratch command buffer must not stay pending
+        RendererUploadPending = false; // the idle device retired it
         return Result == VK_SUCCESS;
 }
 
@@ -284,7 +532,10 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
         }
 
         // One pass per staging buffer fill: everything that fits is copied in
-        // a single submit-and-wait cycle (the fence starts signaled).
+        // a single submit. The wait happens BEFORE the staging buffer is
+        // reused (the previous batch must be done reading it); the submitted
+        // batch itself is not waited on - the frame's transfer barrier and
+        // the queue order carry it, and the next call's wait retires it.
         while (Total > 0)
         {
                 VkBufferCopy Copies[RENDERER_UPLOAD_MAX_REGIONS * 4]; // four chunks per region per pass at most
@@ -293,7 +544,7 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
                 U32 CopyCount = 0;
                 Bool More = false;
 
-                if (!RendererMemory_WaitUploadFence())
+                if (!RendererMemory_WaitPendingUpload())
                 {
                         return false;
                 }
@@ -357,10 +608,7 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
                         RendererMemory_SignalUploadFence();
                         return false;
                 }
-                if (!RendererMemory_WaitUploadFence())
-                {
-                        return false;
-                }
+                RendererUploadPending = true; // retired by the next wait, the frame barrier covers the reads
                 if (!More && Total > 0)
                 {
                         return false; // unreachable: guards a stuck accounting bug from looping forever
@@ -472,6 +720,9 @@ void RendererMemory_FlushDeferred()
         RendererDeferredDelete* Previous = NULL;
         RendererDeferredDelete* Entry = GlobalRenderer.DeferredDeletes;
 
+        // an upload batch may still be writing a retiring mesh's buffers:
+        // its fence wait is cheap when the batch already finished
+        RendererMemory_WaitPendingUpload();
         while (Entry != NULL)
         {
                 RendererDeferredDelete* Next = Entry->Next;
@@ -500,6 +751,7 @@ void RendererMemory_FlushAllDeferred()
 {
         RendererDeferredDelete* Entry = GlobalRenderer.DeferredDeletes;
 
+        RendererMemory_WaitPendingUpload(); // a pending batch may still write a retiring mesh
         while (Entry != NULL)
         {
                 RendererDeferredDelete* Next = Entry->Next;
@@ -567,6 +819,26 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
                 return NULL;
         }
         Mesh->IndexCount = Params->IndexCount;
+        // object space bounds of the vertices: the frame frustum cull
+        // transforms them with each draw's model matrix
+        Mesh->Min[0] = Mesh->Max[0] = Params->Vertices[0].Position[0];
+        Mesh->Min[1] = Mesh->Max[1] = Params->Vertices[0].Position[1];
+        Mesh->Min[2] = Mesh->Max[2] = Params->Vertices[0].Position[2];
+        {
+                U32 V;
+
+                for (V = 1; V < Params->VertexCount; ++V)
+                {
+                        const F32* P = Params->Vertices[V].Position;
+
+                        if (P[0] < Mesh->Min[0]) Mesh->Min[0] = P[0];
+                        if (P[0] > Mesh->Max[0]) Mesh->Max[0] = P[0];
+                        if (P[1] < Mesh->Min[1]) Mesh->Min[1] = P[1];
+                        if (P[1] > Mesh->Max[1]) Mesh->Max[1] = P[1];
+                        if (P[2] < Mesh->Min[2]) Mesh->Min[2] = P[2];
+                        if (P[2] > Mesh->Max[2]) Mesh->Max[2] = P[2];
+                }
+        }
         if (Params->BaseColor[0] == 0.0f && Params->BaseColor[1] == 0.0f && Params->BaseColor[2] == 0.0f)
         {
                 Mesh->BaseColor[0] = 1.0f;

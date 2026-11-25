@@ -227,7 +227,8 @@ static Bool RendererCore_PickPhysicalDevice()
                         continue;
                 }
                 GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_UNORM;
-                GlobalRenderer.NormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+                GlobalRenderer.NormalFormat = VK_FORMAT_R8G8B8A8_UNORM; // octahedral normal + roughness + metallic: half the old RGBA16F
+                GlobalRenderer.HdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // the lighting pass stores unbounded HDR colors
                 GlobalRenderer.DepthFormat = RendererCore_FormatSupported(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D24_UNORM_S8_UINT;
                 if (!RendererCore_FormatSupported(GlobalRenderer.DepthFormat, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
@@ -695,6 +696,7 @@ void Renderer_Shutdown()
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
         RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh deletion
+        RendererMemory_DestroyPools(); // the pooled device memory blocks follow
         // persist the compiled pipelines for the next start (best effort)
         if (Vk.GetPipelineCacheData != NULL)
         {
@@ -907,6 +909,50 @@ void RendererMathPerspective(F32 Out[16], F32 FovYRadians, F32 Aspect, F32 NearZ
         Out[10] = FarZ / (NearZ - FarZ);
         Out[11] = -1.0f;
         Out[14] = NearZ * FarZ / (NearZ - FarZ);
+}
+
+void RendererMathOrtho(F32 Out[16], F32 Left, F32 Right, F32 Bottom, F32 Top, F32 NearZ, F32 FarZ)
+{
+        memset(Out, 0, 16 * sizeof(F32));
+        Out[0] = 2.0f / (Right - Left);
+        Out[5] = -2.0f / (Top - Bottom); // Vulkan NDC: y points down, like the perspective
+        Out[10] = 1.0f / (NearZ - FarZ); // view space z is negative in front (right handed)
+        Out[12] = -(Right + Left) / (Right - Left);
+        Out[13] = (Top + Bottom) / (Top - Bottom);
+        Out[14] = NearZ / (NearZ - FarZ);
+        Out[15] = 1.0f; // no w divide: the ortho clip volume is a box
+}
+
+void RendererMathNormalMatrix(F32 Out[9], const F32 Model[16])
+{
+        // cofactor matrix of the 3x3 part divided by its determinant: the
+        // cofactors of A are the transpose of the inverse, so this is exactly
+        // inverse(Model3) transposed, without inverting first
+        F32 A00 = Model[0], A01 = Model[1], A02 = Model[2];
+        F32 A10 = Model[4], A11 = Model[5], A12 = Model[6];
+        F32 A20 = Model[8], A21 = Model[9], A22 = Model[10];
+        F32 C00 = A11 * A22 - A12 * A21;
+        F32 C01 = A12 * A20 - A10 * A22;
+        F32 C02 = A10 * A21 - A11 * A20;
+        F32 Determinant = A00 * C00 + A01 * C01 + A02 * C02;
+
+        if (fabsf(Determinant) < 1e-12f)
+        {
+                Out[0] = 1.0f; Out[1] = 0.0f; Out[2] = 0.0f; // degenerate (zero scale): the
+                Out[3] = 0.0f; Out[4] = 1.0f; Out[5] = 0.0f; // identity fallback of the old
+                Out[6] = 0.0f; Out[7] = 0.0f; Out[8] = 1.0f; // per-vertex shader inverse
+                return;
+        }
+        Determinant = 1.0f / Determinant;
+        Out[0] = C00 * Determinant;
+        Out[1] = C01 * Determinant;
+        Out[2] = C02 * Determinant;
+        Out[3] = (A02 * A21 - A01 * A22) * Determinant;
+        Out[4] = (A00 * A22 - A02 * A20) * Determinant;
+        Out[5] = (A01 * A20 - A00 * A21) * Determinant;
+        Out[6] = (A01 * A12 - A02 * A11) * Determinant;
+        Out[7] = (A02 * A10 - A00 * A12) * Determinant;
+        Out[8] = (A00 * A11 - A01 * A10) * Determinant;
 }
 
 Bool RendererMathInverse(F32 Out[16], const F32 M[16])
