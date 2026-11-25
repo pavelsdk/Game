@@ -297,15 +297,17 @@ static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 
         // the vertex block (model matrix plus the mat3 normal matrix, 112
         // bytes) and the fragment block (base color plus material params,
-        // 32 bytes) are separate ranges per stage: both stay inside the 128
-        // byte minimum guaranteed push constant budget, and the depth-only
-        // shadow pass reuses the vertex range for its model matrix
+        // 32 bytes after it, at offset 112) are non-overlapping per-stage
+        // ranges: bytes shared by two ranges would need every push to name
+        // both stages, and the depth-only shadow pass reuses the vertex
+        // range for its model matrix. 144 bytes total, inside the 256
+        // byte budget every physical device reports
         memset(PushRanges, 0, sizeof(PushRanges));
         PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         PushRanges[0].offset = 0;
         PushRanges[0].size = sizeof(F32) * 28; // model matrix (16) + normal matrix (3 columns of 4)
         PushRanges[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-        PushRanges[1].offset = 0;
+        PushRanges[1].offset = sizeof(F32) * 28; // after the vertex block
         PushRanges[1].size = sizeof(F32) * 8; // base color (4) + material params (4)
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -536,9 +538,10 @@ static Bool RendererPipeline_CreateCompositionPipeline(RendererOutput* Output, V
 }
 
 /* Depth-only shadow pipeline of the sun cascade: the Shadow shader's vertex
- * stage (empty fragment) over the G-buffer vertex format, no color
- * attachments, reusing the G-buffer pipeline layout (its vertex push range
- * covers the model matrix the shadow pass pushes). */
+ * stage (empty fragment) over the mesh vertex binding, position only (the
+ * depth pass consumes no other attribute), no color attachments, reusing
+ * the G-buffer pipeline layout (its vertex push range covers the model
+ * matrix the shadow pass pushes). */
 static Bool RendererPipeline_CreateShadowPipeline(RendererOutput* Output, const VkPipelineVertexInputStateCreateInfo* VertexInput, const VkPipelineInputAssemblyStateCreateInfo* InputAssembly, const VkPipelineViewportStateCreateInfo* ViewportState, const VkPipelineRasterizationStateCreateInfo* Rasterization, const VkPipelineMultisampleStateCreateInfo* Multisample, const VkPipelineDepthStencilStateCreateInfo* DepthStencil, const VkPipelineDynamicStateCreateInfo* DynamicState)
 {
         ShaderVariantInfo Variant;
@@ -603,8 +606,10 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 {
         ShaderVariantInfo Variant;
         VkPipelineVertexInputStateCreateInfo VertexInput;
+        VkPipelineVertexInputStateCreateInfo ShadowVertexInput;
         VkVertexInputBindingDescription VertexBinding;
         VkVertexInputAttributeDescription VertexAttributes[3];
+        VkVertexInputAttributeDescription ShadowVertexAttributes[1];
         VkPipelineInputAssemblyStateCreateInfo InputAssembly;
         VkPipelineViewportStateCreateInfo ViewportState;
         VkPipelineRasterizationStateCreateInfo Rasterization;
@@ -642,6 +647,19 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         VertexInput.pVertexBindingDescriptions = &VertexBinding;
         VertexInput.vertexAttributeDescriptionCount = 3;
         VertexInput.pVertexAttributeDescriptions = VertexAttributes;
+        // the depth-only shadow stage consumes just the position: its own
+        // attribute table keeps the unused normal and uv out of the pipeline
+        memset(ShadowVertexAttributes, 0, sizeof(ShadowVertexAttributes));
+        ShadowVertexAttributes[0].location = 0;
+        ShadowVertexAttributes[0].binding = 0;
+        ShadowVertexAttributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        ShadowVertexAttributes[0].offset = 0;
+        memset(&ShadowVertexInput, 0, sizeof(ShadowVertexInput));
+        ShadowVertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        ShadowVertexInput.vertexBindingDescriptionCount = 1;
+        ShadowVertexInput.pVertexBindingDescriptions = &VertexBinding;
+        ShadowVertexInput.vertexAttributeDescriptionCount = 1;
+        ShadowVertexInput.pVertexAttributeDescriptions = ShadowVertexAttributes;
         memset(&InputAssembly, 0, sizeof(InputAssembly));
         InputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
         InputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -720,7 +738,7 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         }
 
         // Sun shadow pipeline (depth only, one cascade)
-        if (Success && !RendererPipeline_CreateShadowPipeline(Output, &VertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &DynamicState))
+        if (Success && !RendererPipeline_CreateShadowPipeline(Output, &ShadowVertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &DynamicState))
         {
                 Success = false;
         }

@@ -8,8 +8,13 @@
 // SHADER_ALPHA_TEST (ShaderFlagAlphaTest): cutout transparency from the push
 // constant alpha below 0.5.
 
+// The block mirrors the vertex stage's (model plus normal matrix, 112
+// bytes) so the fragment members start at offset 112 - the pipeline
+// layout's fragment push constant range.
 layout(push_constant) uniform PushData
 {
+        mat4 Model; // vertex stage
+        mat3 NormalMatrix; // vertex stage
         vec4 BaseColor; // rgb albedo, a opacity
         vec4 MaterialParams; // x: roughness, y: metallic
 } Push;
