@@ -461,7 +461,14 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         Rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
         Rasterization.polygonMode = VK_POLYGON_MODE_FILL;
         Rasterization.cullMode = VK_CULL_MODE_BACK_BIT;
-        Rasterization.frontFace = VK_FRONT_FACE_CLOCKWISE; // y-flipped projection
+        // The spec computes a triangle's area in y-down framebuffer
+        // coordinates with a leading minus sign (a = -1/2 * shoelace), so a
+        // triangle that is counter-clockwise in the authored, y-up geometry
+        // (the GL convention the client's meshes use) stays positive-area
+        // after the projection's Y flip and is front-facing for
+        // COUNTER_CLOCKWISE. CLOCKWISE here classified every outward face as
+        // back and showed the mesh interiors instead.
+        Rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         Rasterization.lineWidth = 1.0f;
         memset(&Multisample, 0, sizeof(Multisample));
         Multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;

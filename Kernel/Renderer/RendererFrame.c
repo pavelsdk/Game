@@ -100,6 +100,16 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         {
                 return;
         }
+        // The frame fences start out signaled, so the first use of a slot
+        // passes the fence wait before any of its command buffers has
+        // executed and its queries are still uninitialized (a host-side
+        // vkResetQueryPool would need the hostQueryReset feature). Instead
+        // the slot is only read after its command buffer - which resets and
+        // writes its queries - has completed a submission.
+        if (!Output->Frames[Output->FrameIndex].TimestampsWritten)
+        {
+                return; // keep the previous stats
+        }
         if (Vk.GetQueryPoolResults(GlobalRenderer.Device, Output->TimestampPool, First, RENDERER_TIMESTAMP_QUERIES,
                 sizeof(Ticks), Ticks, sizeof(U64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
         {
@@ -284,7 +294,7 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         {
                 return false;
         }
-        RendererFrame_ReadTimestamps(Output); // the fence wait above guarantees the slot's queries are complete
+        RendererFrame_ReadTimestamps(Output); // the fence wait above guarantees the slot's submitted command buffer has completed
         Vk.ResetFences(GlobalRenderer.Device, 1, &Frame->Fence);
         RendererFrame_WriteUniforms(Output, Camera, Environment, Lights, LightCount);
         Output->LastFrameStart = RendererFrame_Clock();
@@ -793,6 +803,7 @@ Bool RendererFrame_Submit(RendererOutput* Output)
                 RendererFrame_SignalFence(Frame, true); // keep the fence invariant
                 return false;
         }
+        Frame->TimestampsWritten = true; // this submission resets and writes the slot's queries
 
         memset(&PresentInfo, 0, sizeof(PresentInfo));
         PresentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;

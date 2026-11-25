@@ -128,7 +128,6 @@ typedef struct RendererDispatch
         PFN_vkCmdCopyBuffer CmdCopyBuffer;
         PFN_vkCreateQueryPool CreateQueryPool;
         PFN_vkDestroyQueryPool DestroyQueryPool;
-        PFN_vkResetQueryPool ResetQueryPool;
         PFN_vkCmdResetQueryPool CmdResetQueryPool;
         PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2;
         PFN_vkGetQueryPoolResults GetQueryPoolResults;
@@ -233,6 +232,7 @@ typedef struct RendererFrame
         VkDescriptorSet FrameSet; // set 0 of the frame uniform
         RendererBuffer FrameUniform; // mapped
         RendererBuffer LightBuffer; // mapped
+        Bool TimestampsWritten; // false until the slot's command buffer (which resets and writes its queries) has been submitted at least once
 } RendererFrame;
 
 typedef struct RendererClusterGrid

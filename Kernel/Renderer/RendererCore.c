@@ -103,7 +103,7 @@ static void RendererCore_RejectAdapter(const C8* Name, const C8* Reason)
 {
         ISize Length = strlen(RendererErrorText);
 
-        if (Length + 1 < sizeof(RendererErrorText))
+        if (Length + 1 < (ISize)sizeof(RendererErrorText))
         {
                 snprintf(RendererErrorText + Length, sizeof(RendererErrorText) - Length, "%s%s: %s", Length > 0 ? "; " : "", Name, Reason);
         }

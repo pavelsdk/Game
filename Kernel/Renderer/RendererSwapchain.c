@@ -434,19 +434,12 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                         RendererOutput_Destroy(Output);
                         return NULL;
                 }
-                // The frame fences start out signaled, so the first use of each
-                // slot reads its queries before any command buffer has run
-                // (VUID-vkGetQueryPoolResults-None-09401: freshly created
-                // queries are uninitialized until reset). One host-side reset
-                // puts the whole pool into the reset state; reads of a slot
-                // that has not written timestamps yet simply return
-                // VK_NOT_READY and the previous stats are kept.
-                if (Vk.ResetQueryPool(GlobalRenderer.Device, Output->TimestampPool, 0,
-                        Output->FrameSlotCount * RENDERER_TIMESTAMP_QUERIES) != VK_SUCCESS)
-                {
-                        RendererOutput_Destroy(Output);
-                        return NULL;
-                }
+                // The queries never need a host-side reset: each frame's
+                // command buffer resets its own slice of the pool before
+                // writing it (see RendererFrame_Record), and the host only
+                // reads a slot's queries after that slot has completed a
+                // real submission (RendererFrame.TimestampsWritten), so the
+                // reads never touch an uninitialized query.
                 RendererCore_NameObject(VK_OBJECT_TYPE_QUERY_POOL, (U64)Output->TimestampPool, "frame timestamps");
         }
 
