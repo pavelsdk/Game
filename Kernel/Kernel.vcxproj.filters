@@ -817,10 +817,16 @@
     <ClCompile Include="Renderer\RendererFrame.c">
       <Filter>Renderer</Filter>
     </ClCompile>
+    <ClCompile Include="Renderer\RendererStreaming.c">
+      <Filter>Renderer</Filter>
+    </ClCompile>
     <ClCompile Include="Renderer\RendererTexture.c">
       <Filter>Renderer</Filter>
     </ClCompile>
     <ClCompile Include="ThirdParty\Stb\StbImages.c">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClCompile>
+    <ClCompile Include="ThirdParty\Stb\StbResize.c">
       <Filter>ThirdParty\Stb</Filter>
     </ClCompile>
     <ClCompile Include="Shaders\Shaders.c">

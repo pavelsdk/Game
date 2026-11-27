@@ -7,7 +7,6 @@
 #include "MapInternal.h"
 
 #include "../ThirdParty/Stb/stb_image.h"
-#include "../ThirdParty/Stb/stb_image_resize2.h"
 
 static void MapLoad_DestroyTextures(Map* MapData)
 {
@@ -51,7 +50,9 @@ static void MapLoad_DestroyTextures(Map* MapData)
                         }
                         if (!Shared)
                         {
-                                RendererTexture_Destroy(Texture);
+                                // streamed textures release through the streaming
+                                // module; plain ones retire the same way through it
+                                RendererStreaming_ReleaseTexture(Texture);
                         }
                 }
         }
@@ -119,14 +120,18 @@ void MapLoad_DestroyMap(Map* MapData)
 }
 
 /* One deduplicated texture of a load: materials share paths, and every path
- * loads and uploads exactly once. */
+ * loads and uploads exactly once. The key includes the format role: the
+ * same file used as base color (sRGB) and as data (linear) streams as two
+ * textures with the right formats. */
 typedef struct MapLoadTexture
 {
         STR Path; // the map string (the path the materials carry)
+        Bool Srgb; // the format role of this use
+        Bool NormalMap; // the normal map role (renormalize after the streaming downscale)
         RendererTexture* Texture;
 } MapLoadTexture;
 
-static RendererTexture* MapLoad_LoadTexture(MapLoadTexture* Cache, U32* Count, STR Path, Bool Srgb)
+static RendererTexture* MapLoad_LoadTexture(MapLoadTexture* Cache, U32* Count, STR Path, Bool Srgb, Bool NormalMap)
 {
         RendererTextureParams Params;
         RendererTexture* Texture;
@@ -138,70 +143,58 @@ static RendererTexture* MapLoad_LoadTexture(MapLoadTexture* Cache, U32* Count, S
 
         for (I = 0; I < *Count; ++I)
         {
-                if (strcmp(Cache[I].Path, Path) == 0)
+                if (strcmp(Cache[I].Path, Path) == 0 && Cache[I].Srgb == Srgb && Cache[I].NormalMap == NormalMap)
                 {
                         return Cache[I].Texture;
                 }
         }
-        Pixels = stbi_load(Path, &Width, &Height, &Components, 4); // decode to RGBA8
-        if (Pixels == NULL)
+        if (RendererStreaming_IsActive())
         {
-                MapInternal_SetError("texture '%s' could not be decoded (missing or unsupported image)", Path);
-                return NULL;
-        }
-        if (Width > MAP_TEXTURE_MAX_DIMENSION || Height > MAP_TEXTURE_MAX_DIMENSION)
-        {
-                // a 4K set uploads as ~85 MiB per image with its mip chain,
-                // so oversized edges are downscaled before the upload (sRGB
-                // color is filtered in linear, data textures as stored)
-                int LongEdge = Width > Height ? Width : Height;
-                int OutWidth = (int)((F32)Width * (F32)MAP_TEXTURE_MAX_DIMENSION / (F32)LongEdge);
-                int OutHeight = (int)((F32)Height * (F32)MAP_TEXTURE_MAX_DIMENSION / (F32)LongEdge);
-                U8* Resized;
-
-                if (OutWidth < 1)
+                // the streaming path: an instant placeholder, the decode runs
+                // on a background worker and the frame pump refines the texture
+                Texture = RendererStreaming_RequestTexture(Path, Srgb, NormalMap);
+                if (Texture == NULL)
                 {
-                        OutWidth = 1;
-                }
-                if (OutHeight < 1)
-                {
-                        OutHeight = 1;
-                }
-                Resized = Srgb
-                        ? stbir_resize_uint8_srgb(Pixels, Width, Height, 0, NULL, OutWidth, OutHeight, 0, STBIR_RGBA)
-                        : stbir_resize_uint8_linear(Pixels, Width, Height, 0, NULL, OutWidth, OutHeight, 0, STBIR_4CHANNEL);
-                stbi_image_free(Pixels);
-                if (Resized == NULL)
-                {
-                        MapInternal_SetError("texture '%s' could not be downscaled for the load", Path);
+                        MapInternal_SetError("texture '%s' could not be streamed (missing or unsupported image)", Path);
                         return NULL;
                 }
-                Pixels = Resized;
-                Width = OutWidth;
-                Height = OutHeight;
         }
-        memset(&Params, 0, sizeof(Params));
-        Params.Pixels = Pixels;
-        Params.Width = (U32)Width;
-        Params.Height = (U32)Height;
-        Params.Srgb = Srgb;
-        Params.Mipmaps = true; // distant surfaces filter cleanly
-        Texture = RendererTexture_Create(&Params);
-        stbi_image_free(Pixels);
-        if (Texture == NULL)
+        else
         {
-                MapInternal_SetError("texture '%s' could not be uploaded to the renderer", Path);
-                return NULL;
+                Pixels = stbi_load(Path, &Width, &Height, &Components, 4); // decode to RGBA8
+                if (Pixels == NULL)
+                {
+                        MapInternal_SetError("texture '%s' could not be decoded (missing or unsupported image)", Path);
+                        return NULL;
+                }
+                memset(&Params, 0, sizeof(Params));
+                Params.Pixels = Pixels;
+                Params.Width = (U32)Width;
+                Params.Height = (U32)Height;
+                Params.Srgb = Srgb;
+                Params.Mipmaps = true; // distant surfaces filter cleanly
+                Texture = RendererTexture_Create(&Params);
+                stbi_image_free(Pixels);
+                if (Texture == NULL)
+                {
+                        MapInternal_SetError("texture '%s' could not be uploaded to the renderer", Path);
+                        return NULL;
+                }
         }
         Cache[*Count].Path = Path;
+        Cache[*Count].Srgb = Srgb;
+        Cache[*Count].NormalMap = NormalMap;
         Cache[*Count].Texture = Texture;
         ++*Count;
         return Texture;
 }
 
 /* Upload every texture path the mesh-used materials carry (main thread, the
- * same step as the mesh upload). Paths dedupe by string, so materials
- * sharing an image share one device texture. Returns false when a file is
+ * same step as the mesh upload). Paths dedupe by string and format role, so
+ * materials sharing an image share one device texture; the same file in
+ * different roles (color and data) streams separately with the right
+ * format. With the streaming system started the call only creates the
+ * placeholders (the decodes run on the workers). Returns false when a file is
  * missing or its upload fails (the map load fails with the path in the
  * error); materials without any path stay untextured. */
 static Bool MapLoad_UploadTextures(Map* MapData)
@@ -243,17 +236,21 @@ static Bool MapLoad_UploadTextures(Map* MapData)
                 RendererTexture** Handles[3];
                 U32 Indices[3];
                 Bool Srgb[3];
+                Bool NormalMap[3];
                 U32 S;
 
                 Handles[0] = &Material->DiffuseTexture;
                 Indices[0] = Material->Diffuse;
                 Srgb[0] = true; // base color: sRGB, the sampler decodes to linear
+                NormalMap[0] = false;
                 Handles[1] = &Material->NormalTexture;
                 Indices[1] = Material->Normal;
                 Srgb[1] = false;
+                NormalMap[1] = true; // renormalize after the streaming downscale
                 Handles[2] = &Material->RoughnessMetallicTexture;
                 Indices[2] = Material->RoughnessMetallic;
                 Srgb[2] = false;
+                NormalMap[2] = false;
                 if (!Used[M])
                 {
                         continue;
@@ -266,7 +263,7 @@ static Bool MapLoad_UploadTextures(Map* MapData)
                         {
                                 continue;
                         }
-                        *Handles[S] = MapLoad_LoadTexture(Cache, &CacheCount, Path, Srgb[S]);
+                        *Handles[S] = MapLoad_LoadTexture(Cache, &CacheCount, Path, Srgb[S], NormalMap[S]);
                         if (*Handles[S] == NULL)
                         {
                                 MemoryGp_Free(Gp, Used);

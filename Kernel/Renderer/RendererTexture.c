@@ -257,6 +257,201 @@ RendererTexture* RendererTexture_Create(const RendererTextureParams* Params)
         return Texture;
 }
 
+// The streaming placeholder path: the image and its full mip chain exist (the
+// meshes bind the view), every level just holds the neutral clear color until
+// the decoded pixels arrive through RendererTexture_RecordReplace.
+
+RendererTexture* RendererTexture_CreatePlaceholder(U32 Width, U32 Height, Bool Srgb, const F32 ClearColor[4])
+{
+        VkCommandBufferBeginInfo BeginInfo;
+        VkSubmitInfo SubmitInfo;
+        VkClearColorValue Color;
+        VkImageSubresourceRange Range;
+        RendererTexture* Texture;
+
+        if (!GlobalRenderer.Initialized || Width == 0 || Height == 0 || ClearColor == NULL)
+        {
+                return NULL;
+        }
+        Texture = (RendererTexture*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)sizeof(RendererTexture), MemoryTagRenderer);
+        if (Texture == NULL)
+        {
+                return NULL;
+        }
+        memset(Texture, 0, sizeof(*Texture));
+        Texture->Levels = RendererTextureLevelCount(Width, Height);
+        Texture->Width = Width;
+        Texture->Height = Height;
+        if (!RendererMemory_CreateImage(&Texture->Image, Width, Height, Texture->Levels,
+                Srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT))
+        {
+                MemoryGp_Free(GlobalRenderer.Gp, Texture);
+                return NULL;
+        }
+        if (!RendererMemory_WaitPendingUpload())
+        {
+                RendererMemory_DestroyImage(&Texture->Image);
+                MemoryGp_Free(GlobalRenderer.Gp, Texture);
+                return NULL;
+        }
+        memset(&BeginInfo, 0, sizeof(BeginInfo));
+        BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo) != VK_SUCCESS)
+        {
+                RendererMemory_DestroyImage(&Texture->Image);
+                MemoryGp_Free(GlobalRenderer.Gp, Texture);
+                return NULL;
+        }
+        RendererTextureBarrier(GlobalRenderer.UploadCommand, Texture->Image.Image, 0, Texture->Levels,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        Color.float32[0] = ClearColor[0];
+        Color.float32[1] = ClearColor[1];
+        Color.float32[2] = ClearColor[2];
+        Color.float32[3] = ClearColor[3];
+        memset(&Range, 0, sizeof(Range));
+        Range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        Range.levelCount = Texture->Levels; // every level: the whole chain is neutral
+        Range.layerCount = 1;
+        Vk.CmdClearColorImage(GlobalRenderer.UploadCommand, Texture->Image.Image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &Color, 1, &Range);
+        RendererTextureBarrier(GlobalRenderer.UploadCommand, Texture->Image.Image, 0, Texture->Levels,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
+        {
+                RendererMemory_DestroyImage(&Texture->Image);
+                MemoryGp_Free(GlobalRenderer.Gp, Texture);
+                return NULL;
+        }
+        memset(&SubmitInfo, 0, sizeof(SubmitInfo));
+        SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        SubmitInfo.commandBufferCount = 1;
+        SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
+        Vk.ResetFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence);
+        if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence) != VK_SUCCESS)
+        {
+                RendererMemory_SignalUploadFence();
+                RendererMemory_DestroyImage(&Texture->Image);
+                MemoryGp_Free(GlobalRenderer.Gp, Texture);
+                return NULL;
+        }
+        GlobalRenderer.UploadPending = true;
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Texture->Image.Image, "streaming texture");
+        return Texture;
+}
+
+/* Replace level 0 with Pixels and regenerate the mip chain, recorded into a
+* frame command buffer: the first barrier orders against the frames still in
+* flight that sample the image, the copy and the blit chain run inside the
+* frame's submission, and the last barrier hands the image back to the shader
+* reads of the passes recorded after this one. The pixels are staged through
+* a host visible buffer that retires with the frame (RendererMemory_DeferBuffer),
+* so the caller's pixels are consumed before the call returns. */
+
+Bool RendererTexture_RecordReplace(RendererTexture* Texture, const void* Pixels, VkCommandBuffer Command, RendererOutput* Output)
+{
+        RendererBuffer Staging;
+        VkBufferImageCopy Copy;
+        U32 Level;
+
+        if (!GlobalRenderer.Initialized || Texture == NULL || Pixels == NULL || Command == VK_NULL_HANDLE || Output == NULL)
+        {
+                return false;
+        }
+        memset(&Staging, 0, sizeof(Staging));
+        if (!RendererMemory_CreateBuffer(&Staging, (VkDeviceSize)Texture->Width * Texture->Height * 4,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        {
+                return false;
+        }
+        memcpy(Staging.Mapped, Pixels, (USize)Texture->Width * Texture->Height * 4);
+        // the src scopes cover the frames still in flight that sample the
+        // image and any pending upload batch (the placeholder clear of this
+        // texture) submitted earlier on the same queue, exactly like the
+        // frame's own upload barrier below the shadow pass
+        RendererTextureBarrier(Command, Texture->Image.Image, 0, Texture->Levels,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        memset(&Copy, 0, sizeof(Copy));
+        Copy.bufferOffset = 0;
+        Copy.bufferRowLength = 0; // tightly packed: the image width
+        Copy.bufferImageHeight = 0;
+        Copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        Copy.imageSubresource.mipLevel = 0;
+        Copy.imageSubresource.baseArrayLayer = 0;
+        Copy.imageSubresource.layerCount = 1;
+        Copy.imageExtent.width = Texture->Width;
+        Copy.imageExtent.height = Texture->Height;
+        Copy.imageExtent.depth = 1;
+        Vk.CmdCopyBufferToImage(Command, Staging.Buffer, Texture->Image.Image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Copy);
+        // the same level by level blit chain as the initial upload: level 0
+        // becomes blit readable, the empty levels blittable, then every level
+        // halves the one below it
+        if (Texture->Levels > 1)
+        {
+                RendererTextureBarrier(Command, Texture->Image.Image, 0, 1,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                RendererTextureBarrier(Command, Texture->Image.Image, 1, Texture->Levels - 1,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                for (Level = 1; Level < Texture->Levels; ++Level)
+                {
+                        VkImageBlit Blit;
+
+                        memset(&Blit, 0, sizeof(Blit));
+                        Blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                        Blit.srcSubresource.mipLevel = Level - 1;
+                        Blit.srcSubresource.baseArrayLayer = 0;
+                        Blit.srcSubresource.layerCount = 1;
+                        Blit.srcOffsets[1].x = (I32)RendererTextureLevelSize(Texture->Width, Level - 1);
+                        Blit.srcOffsets[1].y = (I32)RendererTextureLevelSize(Texture->Height, Level - 1);
+                        Blit.srcOffsets[1].z = 1;
+                        Blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                        Blit.dstSubresource.mipLevel = Level;
+                        Blit.dstSubresource.baseArrayLayer = 0;
+                        Blit.dstSubresource.layerCount = 1;
+                        Blit.dstOffsets[1].x = (I32)RendererTextureLevelSize(Texture->Width, Level);
+                        Blit.dstOffsets[1].y = (I32)RendererTextureLevelSize(Texture->Height, Level);
+                        Blit.dstOffsets[1].z = 1;
+                        Vk.CmdBlitImage(Command, Texture->Image.Image, VK_IMAGE_LAYOUT_GENERAL,
+                                Texture->Image.Image, VK_IMAGE_LAYOUT_GENERAL, 1, &Blit, VK_FILTER_LINEAR);
+                        if (Level + 1 < Texture->Levels)
+                        {
+                                RendererTextureBarrier(Command, Texture->Image.Image, Level, 1,
+                                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                        }
+                }
+                RendererTextureBarrier(Command, Texture->Image.Image, 0, Texture->Levels,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        else
+        {
+                RendererTextureBarrier(Command, Texture->Image.Image, 0, Texture->Levels,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        // the staging buffer retires with the submission this command buffer records
+        RendererMemory_DeferBuffer(&Staging, Output, Output->SubmissionSerial + 1);
+        return true;
+}
+
 void RendererTexture_Destroy(RendererTexture* Texture)
 {
         if (Texture == NULL)

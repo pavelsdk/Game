@@ -34,6 +34,16 @@ typedef struct RendererDescriptorPool RendererDescriptorPool;
 #define RENDERER_SHADOW_EXTENT 40.0f
 #define RENDERER_SHADOW_DISTANCE 80.0f
 
+/* Push constant layout shared by the G-buffer and shadow pipelines (keep in
+ * sync with GBuffer.vert / GBuffer.frag / Shadow.frag): the vertex block is
+ * the model matrix (16 floats) plus the packed 3x3 normal matrix (9 floats,
+ * std430 float array, no padding), the fragment block at offset 100 holds
+ * the material params (rgb base color, roughness, metallic, alpha cutoff).
+ * 124 bytes total, inside the 128 byte minimum of maxPushConstantsSize that
+ * Renderer_Initialize checks. */
+#define RENDERER_PUSH_VERTEX_FLOATS 25
+#define RENDERER_PUSH_FRAGMENT_FLOATS 6
+
 // Timestamps written per frame slot: frame start, after the G-buffer pass,
 // after light binning, after lighting, composition start (written at the
 // color attachment stage, so it fires after the acquire semaphore wait) and
@@ -143,6 +153,7 @@ typedef struct RendererDispatch
         PFN_vkCmdCopyBuffer CmdCopyBuffer;
         PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
         PFN_vkCmdBlitImage CmdBlitImage;
+        PFN_vkCmdClearColorImage CmdClearColorImage;
         PFN_vkCreateQueryPool CreateQueryPool;
         PFN_vkDestroyQueryPool DestroyQueryPool;
         PFN_vkCmdResetQueryPool CmdResetQueryPool;
@@ -178,7 +189,7 @@ typedef struct RendererState
         VkPipelineCache PipelineCache; // shared by every pipeline creation
         RendererOutput* Outputs; // every live output, for deferred delete progress tracking
         RendererDeferredDelete* DeferredDeletes; // mesh buffers waiting for their last frame to retire
-        VkFormat AlbedoFormat; // R8G8B8A8_UNORM
+        VkFormat AlbedoFormat; // R8G8B8A8_SRGB (the sampler decodes to linear, metallic stays linear in a)
         VkFormat NormalFormat; // R8G8B8A8_UNORM (octahedral normal, roughness, metallic)
         VkFormat HdrFormat; // R16G16B16A16_SFLOAT (the lighting storage image)
         VkFormat DepthFormat; // D32_SFLOAT or D24_UNORM_S8_UINT
@@ -306,7 +317,7 @@ struct RendererMesh
         F32 BaseColor[3];
         F32 Roughness;
         F32 Metallic;
-        F32 Alpha; // opacity pushed to alpha tested G-buffer variants
+        F32 Alpha; // alpha cutoff pushed to the alpha tested G-buffer variants
         ShaderFlags Flags; // ShaderFlag* bits of the mesh material
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
         U32 ShadowVariant; // resolved shadow variant of the same flags
@@ -467,6 +478,11 @@ void RendererMemory_DeferMesh(RendererMesh* Mesh);
  * textures must outlive the meshes that sample them. */
 void RendererMemory_DeferTexture(RendererTexture* Texture);
 
+/* Same deferred retirement for an arbitrary buffer whose last use is the
+ * submission Serial of Output (a streaming upload staging buffer recorded
+ * into Output's frame); retires at the frame flush points like the others. */
+void RendererMemory_DeferBuffer(const RendererBuffer* Buffer, RendererOutput* Output, U32 Serial);
+
 /* Retire the deferred deletions whose frames finished on the device. */
 void RendererMemory_FlushDeferred();
 
@@ -507,6 +523,22 @@ Bool RendererTexture_CreateMaterialSet(const RendererTexture* BaseColor, const R
 /* Free one material set back into its pool (the caller guarantees no frame
  * still references it, same contract as the deferred mesh retirement). */
 void RendererTexture_FreeMaterialSet(RendererDescriptorPool* Pool, VkDescriptorSet Set);
+
+/* Create a full mip chain image of the given size whose every level holds
+ * the neutral clear color (the streaming placeholder: sampled like any
+ * texture until the real pixels arrive). Returns NULL before initialization
+ * or on a Vulkan failure. */
+RendererTexture* RendererTexture_CreatePlaceholder(U32 Width, U32 Height, Bool Srgb, const F32 ClearColor[4]);
+
+/* Record the level 0 replace and the mip chain regeneration of a streaming
+ * texture into Command (a frame command buffer, not the module scratch):
+ * the pixels are staged through a host visible buffer that retires with the
+ * frame's submission (RendererMemory_DeferBuffer), and the barriers order
+ * against the frames still in flight that sample the image. Pixels is
+ * Width * Height * 4 bytes and stays valid until the call returns. Returns
+ * false when the staging buffer cannot be created (the texture then keeps
+ * its previous contents). */
+Bool RendererTexture_RecordReplace(RendererTexture* Texture, const void* Pixels, VkCommandBuffer Command, RendererOutput* Output);
 
 // RendererSwapchain.c (also owns the render targets and the resize path)
 
@@ -574,3 +606,12 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output);
 /* Submit the recorded frame (two batches: the main pass runs without the
  * acquire wait, the composition waits on it) and present the image. */
 Bool RendererFrame_Submit(RendererOutput* Output);
+
+// RendererStreaming.c
+
+/* The frame pump of the streaming system: replace the contents of every
+ * texture whose background decode finished, recorded into the frame's own
+ * command buffer (the barriers order against the in-flight frames) and
+ * paced by the per-frame upload budget; also evicts the decoded cache tier
+ * over its budget. Called by RendererFrame_Record, main thread only. */
+void RendererStreaming_Record(RendererOutput* Output, VkCommandBuffer Command);

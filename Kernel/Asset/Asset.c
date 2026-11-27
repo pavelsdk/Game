@@ -126,7 +126,7 @@ U32 Asset_GetFormat(STR Path)
         {
                 return AssetFormatMap;
         }
-        if (strcmp(Extension, "gltf") == 0)
+        if (strcmp(Extension, "gltf") == 0 || strcmp(Extension, "glb") == 0)
         {
                 return AssetFormatGltf;
         }

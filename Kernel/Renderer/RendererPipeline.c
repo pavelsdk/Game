@@ -296,20 +296,21 @@ static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
         VkDescriptorSetLayout LightingSets[2];
         VkPipelineLayoutCreateInfo Info;
 
-        // the vertex block (model matrix plus the mat3 normal matrix, 112
-        // bytes) and the fragment block (base color plus material params,
-        // 32 bytes after it, at offset 112) are non-overlapping per-stage
-        // ranges: bytes shared by two ranges would need every push to name
-        // both stages, and the depth-only shadow pass reuses the vertex
-        // range for its model matrix. 144 bytes total, inside the 256
-        // byte budget every physical device reports
+        // the vertex block (model matrix plus the packed 3x3 normal matrix,
+        // 100 bytes) and the fragment block (material params, 24 bytes after
+        // it, at offset 100) are non-overlapping per-stage ranges: bytes
+        // shared by two ranges would need every push to name both stages,
+        // and the depth-only shadow pass reuses the vertex range for its
+        // model matrix. 124 bytes total, inside the 128 byte minimum of
+        // maxPushConstantsSize every Vulkan device guarantees (checked at
+        // initialization; see RendererInternal.h for the layout)
         memset(PushRanges, 0, sizeof(PushRanges));
         PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         PushRanges[0].offset = 0;
-        PushRanges[0].size = sizeof(F32) * 28; // model matrix (16) + normal matrix (3 columns of 4)
+        PushRanges[0].size = sizeof(F32) * RENDERER_PUSH_VERTEX_FLOATS; // model matrix (16) + packed normal matrix (9)
         PushRanges[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-        PushRanges[1].offset = sizeof(F32) * 28; // after the vertex block
-        PushRanges[1].size = sizeof(F32) * 8; // base color (4) + material params (4)
+        PushRanges[1].offset = sizeof(F32) * RENDERER_PUSH_VERTEX_FLOATS; // after the vertex block
+        PushRanges[1].size = sizeof(F32) * RENDERER_PUSH_FRAGMENT_FLOATS; // base color rgb, roughness, metallic, alpha cutoff
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         Info.setLayoutCount = 2; // set 0 frame uniform, set 1 the material textures of textured meshes

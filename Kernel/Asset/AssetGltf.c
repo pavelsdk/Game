@@ -33,8 +33,11 @@ enum
 typedef struct AssetGltfContext
 {
         C8 Directory[ASSET_MAX_STRING]; // source directory with the trailing separator, "" when none
-        C8* Json; // the .gltf file image
+        C8* Json; // the .gltf / .glb file image
         ISize JsonSize;
+        C8* GlbJson; // the NUL-terminated JSON chunk copy of a .glb, NULL for .gltf
+        U8* GlbBin; // the BIN chunk of a .glb, points into Json (not owned), NULL when none
+        ISize GlbBinSize;
         struct json_value_s* Root; // the parsed DOM, one module gp allocation
         C8* Error; // the caller's error buffer
         ISize ErrorCap;
@@ -45,9 +48,13 @@ typedef struct AssetGltfContext
         struct json_value_s* Materials;
         struct json_value_s* Textures;
         struct json_value_s* Images;
+        Bool* ImageExtracted; // per image: the embedded image was already written to a cache file
+        U32 ImageExtractedCount;
+        C8 ImageCacheRoot[ASSET_MAX_STRING]; // the "<cache>.img<n>.<ext>" root of extracted embedded images
         struct json_value_s* Nodes;
         struct json_value_s* Lights; // KHR_lights_punctual lights array
         U8** Buffers; // loaded buffer file images
+        Bool* BufferEmbedded; // per buffer: points into GlbBin, not owned by the import
         ISize* BufferSizes; // the glTF byteLength of each buffer
         U32 BufferCount;
         U32* MaterialMap; // glTF material index to builder material index
@@ -60,6 +67,139 @@ typedef struct AssetGltfContext
         U32* MeshPrimitives; // primitive count per glTF mesh
         U32 MeshTotal;
 } AssetGltfContext;
+
+// URI helpers
+
+/* One hex nibble of an ascii character, -1 when it is not one. */
+static I32 AssetGltfHexNibble(C8 C)
+{
+        if (C >= '0' && C <= '9')
+        {
+                return C - '0';
+        }
+        if (C >= 'a' && C <= 'f')
+        {
+                return C - 'a' + 10;
+        }
+        if (C >= 'A' && C <= 'F')
+        {
+                return C - 'A' + 10;
+        }
+        return -1;
+}
+
+/* Percent-decode a glTF uri in place ("My%20Tex.png" becomes "My Tex.png",
+* '+' stays '+': only %XX escapes are defined by the glTF spec). Returns the
+* decoded length. */
+static ISize AssetGltfDecodePercent(C8* Text)
+{
+        ISize Read = 0;
+        ISize Write = 0;
+
+        while (Text[Read] != '\0')
+        {
+                if (Text[Read] == '%')
+                {
+                        I32 High = AssetGltfHexNibble(Text[Read + 1]);
+                        I32 Low = High >= 0 ? AssetGltfHexNibble(Text[Read + 2]) : -1;
+
+                        if (High >= 0 && Low >= 0)
+                        {
+                                Text[Write] = (C8)(High * 16 + Low);
+                                Read += 3;
+                                ++Write;
+                                continue;
+                        }
+                }
+                Text[Write] = Text[Read];
+                ++Read;
+                ++Write;
+        }
+        Text[Write] = '\0';
+        return Write;
+}
+
+/* One base64 digit, -1 when the character is not one. */
+static I32 AssetGltfBase64Nibble(C8 C)
+{
+        if (C >= 'A' && C <= 'Z')
+        {
+                return C - 'A';
+        }
+        if (C >= 'a' && C <= 'z')
+        {
+                return C - 'a' + 26;
+        }
+        if (C >= '0' && C <= '9')
+        {
+                return C - '0' + 52;
+        }
+        if (C == '+')
+        {
+                return 62;
+        }
+        if (C == '/')
+        {
+                return 63;
+        }
+        return -1;
+}
+
+/* Decode a base64 payload into one module gp allocation. Returns NULL on a
+* bad character or when the allocation fails; the trailing '=' padding is
+* optional. */
+static U8* AssetGltfDecodeBase64(const C8* Text, ISize* OutSize)
+{
+        ISize Length = 0;
+        ISize Size;
+        U8* Out;
+        ISize Read = 0;
+        ISize Write = 0;
+        U32 Accumulated = 0;
+        U32 Bits = 0;
+
+        while (Text[Length] != '\0')
+        {
+                ++Length;
+        }
+        while (Length > 0 && Text[Length - 1] == '=')
+        {
+                --Length; // the padding is not part of the payload
+        }
+        Size = Length / 4 * 3 + (Length % 4 == 2 ? 1 : (Length % 4 == 3 ? 2 : 0));
+        if (Size == 0)
+        {
+                *OutSize = 0;
+                return NULL;
+        }
+        Out = (U8*)MemoryGp_Alloc(AssetInternal_Gp(), Size, MemoryTagAssets);
+        if (Out == NULL)
+        {
+                return NULL;
+        }
+        while (Read < Length)
+        {
+                I32 Nibble = AssetGltfBase64Nibble(Text[Read]);
+
+                if (Nibble < 0)
+                {
+                        MemoryGp_Free(AssetInternal_Gp(), Out);
+                        return NULL;
+                }
+                Accumulated = (Accumulated << 6) | (U32)Nibble;
+                Bits += 6;
+                ++Read;
+                while (Bits >= 8)
+                {
+                        Out[Write] = (U8)(Accumulated >> (Bits - 8));
+                        Bits -= 8;
+                        Accumulated &= (1u << Bits) - 1;
+                        ++Write;
+                }
+        }
+        *OutSize = Write;
+        return Out;
+}
 
 // Error and JSON helpers
 
@@ -297,7 +437,8 @@ static void AssetGltfQuaternion(F32 Out[16], F32 X, F32 Y, F32 Z, F32 W)
 
 // Buffers and accessors
 
-/* Load every buffer of the glTF (external files only). */
+/* Load every buffer of the glTF: external files, data: uris (base64) and the
+* BIN chunk of a .glb (buffer 0 without a uri). */
 
 static Bool AssetGltfLoadBuffers(AssetGltfContext* Import, struct json_value_s* Buffers)
 {
@@ -310,11 +451,13 @@ static Bool AssetGltfLoadBuffers(AssetGltfContext* Import, struct json_value_s* 
         }
         Import->Buffers = (U8**)MemoryGp_Alloc(AssetInternal_Gp(), (ISize)Count * sizeof(U8*), MemoryTagAssets);
         Import->BufferSizes = (ISize*)MemoryGp_Alloc(AssetInternal_Gp(), (ISize)Count * sizeof(ISize), MemoryTagAssets);
-        if (Import->Buffers == NULL || Import->BufferSizes == NULL)
+        Import->BufferEmbedded = (Bool*)MemoryGp_Alloc(AssetInternal_Gp(), (ISize)Count * sizeof(Bool), MemoryTagAssets);
+        if (Import->Buffers == NULL || Import->BufferSizes == NULL || Import->BufferEmbedded == NULL)
         {
                 return false;
         }
         memset(Import->Buffers, 0, (USize)Count * sizeof(U8*));
+        memset(Import->BufferEmbedded, 0, (USize)Count * sizeof(Bool));
         Import->BufferCount = Count;
         for (I = 0; I < Count; ++I)
         {
@@ -325,34 +468,69 @@ static Bool AssetGltfLoadBuffers(AssetGltfContext* Import, struct json_value_s* 
                 ISize Size = 0;
                 void* Data = NULL;
 
-                if (Uri == NULL || Uri[0] == '\0')
-                {
-                        AssetGltfError(Import, "buffer %u has no uri (embedded .glb buffers are not supported)", I);
-                        return false;
-                }
-                if (Uri[0] == 'd' && Uri[1] == 'a' && Uri[2] == 't' && Uri[3] == 'a' && Uri[4] == ':')
-                {
-                        AssetGltfError(Import, "buffer %u uses a data: uri (embedded buffers are not supported)", I);
-                        return false;
-                }
                 if (ByteLength < 0)
                 {
                         AssetGltfError(Import, "buffer %u has a negative byteLength", I);
                         return false;
                 }
-                if (FileSystem_PathJoin(Path, sizeof(Path), Import->Directory, Uri) < 0)
+                if (Uri == NULL || Uri[0] == '\0')
                 {
-                        AssetGltfError(Import, "buffer %u path is too long", I);
+                        if (I == 0 && Import->GlbBin != NULL)
+                        {
+                                // the BIN chunk of the .glb container is buffer 0
+                                Import->Buffers[0] = Import->GlbBin;
+                                Import->BufferSizes[0] = Import->GlbBinSize < (ISize)ByteLength ? Import->GlbBinSize : (ISize)ByteLength;
+                                Import->BufferEmbedded[0] = true;
+                                continue;
+                        }
+                        AssetGltfError(Import, "buffer %u has no uri (only the embedded .glb buffer is supported)", I);
                         return false;
                 }
-                if (!FileSystem_ReadFile(AssetInternal_Gp(), Path, &Size, &Data, MemoryTagAssets) || Data == NULL)
+                if (Uri[0] == 'd' && Uri[1] == 'a' && Uri[2] == 't' && Uri[3] == 'a' && Uri[4] == ':')
                 {
-                        AssetGltfError(Import, "buffer file '%s' is missing or unreadable", Path);
-                        return false;
+                        const C8* Comma = Uri;
+
+                        while (*Comma != '\0' && *Comma != ',')
+                        {
+                                ++Comma;
+                        }
+                        if (*Comma != ',')
+                        {
+                                AssetGltfError(Import, "buffer %u has a malformed data: uri", I);
+                                return false;
+                        }
+                        Data = AssetGltfDecodeBase64(Comma + 1, &Size);
+                        if (Data == NULL)
+                        {
+                                AssetGltfError(Import, "buffer %u has a malformed base64 data: uri", I);
+                                return false;
+                        }
+                }
+                else
+                {
+                        C8 Decoded[ASSET_MAX_STRING];
+
+                        snprintf(Decoded, sizeof(Decoded), "%s", Uri);
+                        AssetGltfDecodePercent(Decoded);
+                        if (Decoded[0] == '\0')
+                        {
+                                AssetGltfError(Import, "buffer %u has an empty uri", I);
+                                return false;
+                        }
+                        if (FileSystem_PathJoin(Path, sizeof(Path), Import->Directory, Decoded) < 0)
+                        {
+                                AssetGltfError(Import, "buffer %u path is too long", I);
+                                return false;
+                        }
+                        if (!FileSystem_ReadFile(AssetInternal_Gp(), Path, &Size, &Data, MemoryTagAssets) || Data == NULL)
+                        {
+                                AssetGltfError(Import, "buffer file '%s' is missing or unreadable", Path);
+                                return false;
+                        }
                 }
                 if (Size < (ISize)ByteLength)
                 {
-                        AssetGltfError(Import, "buffer file '%s' is %lld bytes, the glTF needs %lld", Path, (long long)Size, (long long)ByteLength);
+                        AssetGltfError(Import, "buffer %u is %lld bytes, the glTF needs %lld", I, (long long)Size, (long long)ByteLength);
                         MemoryGp_Free(AssetInternal_Gp(), Data);
                         return false;
                 }
@@ -586,10 +764,61 @@ static F64 AssetGltfClamp01(F64 Value)
         return Value;
 }
 
+/* File extension of a glTF image mimeType ("png" / "jpg"), "" when unknown. */
+static const C8* AssetGltfImageExtension(const C8* MimeType)
+{
+        if (MimeType == NULL)
+        {
+                return "";
+        }
+        if (strcmp(MimeType, "image/png") == 0)
+        {
+                return "png";
+        }
+        if (strcmp(MimeType, "image/jpeg") == 0)
+        {
+                return "jpg";
+        }
+        return "";
+}
+
+/* Build the "<cache>.img<n>.<ext>" path of one extracted image. Returns
+ * false when it does not fit. */
+static Bool AssetGltfImagePath(AssetGltfContext* Import, U32 ImageIndex, const C8* Extension, C8* Out, U32 Cap)
+{
+        if (snprintf(Out, Cap, "%s.img%u%s%s", Import->ImageCacheRoot, ImageIndex,
+                        Extension[0] != '\0' ? "." : "", Extension) < 0 || (ISize)strlen(Out) >= (ISize)Cap)
+        {
+                AssetGltfError(Import, "image %u cache path is too long", ImageIndex);
+                return false;
+        }
+        return true;
+}
+
+/* Write one embedded image (a data: uri payload or a buffer view slice) to
+ * the "<cache>.img<n>.<ext>" file beside the engine map, so the material
+ * texture paths of the .pmap point at real files and the streaming system
+ * can decode them like any other. Returns false on a bad slice or an I/O
+ * error. */
+static Bool AssetGltfExtractImage(AssetGltfContext* Import, U32 ImageIndex, const U8* Data, ISize Size, const C8* Extension, C8* Out, U32 Cap)
+{
+        if (!AssetGltfImagePath(Import, ImageIndex, Extension, Out, Cap))
+        {
+                return false;
+        }
+        if (!FileSystem_WriteFile(Out, Data, Size))
+        {
+                AssetGltfError(Import, "image %u could not be written to '%s'", ImageIndex, Out);
+                return false;
+        }
+        return true;
+}
+
 /* Texture file path of one glTF texture reference (the object that carries the
 * "index" of a texture, e.g. baseColorTexture) resolved through the textures
-* and images tables. Returns false with an error when the chain is broken or
-* the image is embedded in a buffer instead of a file. */
+* and images tables. File uris are percent-decoded; embedded images (data:
+* uris and buffer view slices) are extracted to cache files beside the engine
+* map. Returns false with an error when the chain is broken. */
 
 static Bool AssetGltfTexturePath(AssetGltfContext* Import, struct json_value_s* TextureReference, C8* Out, U32 Cap)
 {
@@ -625,8 +854,42 @@ static Bool AssetGltfTexturePath(AssetGltfContext* Import, struct json_value_s* 
         }
         if (AssetGltfField(Image, "bufferView") != NULL)
         {
-                AssetGltfError(Import, "image of texture %lld is embedded in a buffer (file images only)", (long long)TextureIndex);
-                return false;
+                // the image bytes live in a buffer view slice
+                I64 ViewIndex = AssetGltfIntegerOr(Image, "bufferView", -1);
+                struct json_value_s* BufferView = AssetGltfArrayAt(Import->BufferViews, (U32)(ViewIndex >= 0 ? ViewIndex : 0));
+                const C8* Extension = AssetGltfImageExtension(AssetGltfTextOr(Image, "mimeType", NULL));
+                I64 ViewBuffer;
+                I64 ViewOffset;
+                I64 ViewLength;
+
+                if (ViewIndex < 0 || BufferView == NULL)
+                {
+                        AssetGltfError(Import, "image of texture %lld references a bufferView out of range", (long long)TextureIndex);
+                        return false;
+                }
+                ViewBuffer = AssetGltfIntegerOr(BufferView, "buffer", -1);
+                ViewOffset = AssetGltfIntegerOr(BufferView, "byteOffset", 0);
+                ViewLength = AssetGltfIntegerOr(BufferView, "byteLength", 0);
+                if (ViewBuffer < 0 || (U32)ViewBuffer >= Import->BufferCount || Import->Buffers[ViewBuffer] == NULL
+                        || ViewOffset < 0 || ViewLength < 0
+                        || (U64)ViewOffset + (U64)ViewLength > (U64)Import->BufferSizes[ViewBuffer])
+                {
+                        AssetGltfError(Import, "image of texture %lld has an invalid bufferView", (long long)TextureIndex);
+                        return false;
+                }
+                if ((U32)ImageIndex < Import->ImageExtractedCount && Import->ImageExtracted[ImageIndex])
+                {
+                        return AssetGltfImagePath(Import, (U32)ImageIndex, Extension, Out, Cap); // already extracted: the same path
+                }
+                if (!AssetGltfExtractImage(Import, (U32)ImageIndex, Import->Buffers[ViewBuffer] + ViewOffset, (ISize)ViewLength, Extension, Out, Cap))
+                {
+                        return false;
+                }
+                if ((U32)ImageIndex < Import->ImageExtractedCount)
+                {
+                        Import->ImageExtracted[ImageIndex] = true;
+                }
+                return true;
         }
         Uri = AssetGltfTextOr(Image, "uri", NULL);
         if (Uri == NULL || Uri[0] == '\0')
@@ -634,10 +897,54 @@ static Bool AssetGltfTexturePath(AssetGltfContext* Import, struct json_value_s* 
                 AssetGltfError(Import, "image of texture %lld has no uri", (long long)TextureIndex);
                 return false;
         }
-        if (FileSystem_PathJoin(Out, Cap, Import->Directory, Uri) < 0)
+        if (Uri[0] == 'd' && Uri[1] == 'a' && Uri[2] == 't' && Uri[3] == 'a' && Uri[4] == ':')
         {
-                AssetGltfError(Import, "image path of texture %lld is too long", (long long)TextureIndex);
-                return false;
+                // the image bytes ride inside the uri as base64
+                const C8* Comma = Uri;
+                ISize Size = 0;
+                U8* Data;
+                const C8* Extension;
+
+                while (*Comma != '\0' && *Comma != ',')
+                {
+                        ++Comma;
+                }
+                if (*Comma != ',')
+                {
+                        AssetGltfError(Import, "image of texture %lld has a malformed data: uri", (long long)TextureIndex);
+                        return false;
+                }
+                Data = AssetGltfDecodeBase64(Comma + 1, &Size);
+                if (Data == NULL)
+                {
+                        AssetGltfError(Import, "image of texture %lld has a malformed base64 data: uri", (long long)TextureIndex);
+                        return false;
+                }
+                Extension = AssetGltfImageExtension(strncmp(Uri, "data:image/png;", 15) == 0 ? "image/png"
+                        : (strncmp(Uri, "data:image/jpeg;", 16) == 0 ? "image/jpeg" : NULL));
+                if (!AssetGltfExtractImage(Import, (U32)ImageIndex, Data, Size, Extension, Out, Cap))
+                {
+                        MemoryGp_Free(AssetInternal_Gp(), Data);
+                        return false;
+                }
+                MemoryGp_Free(AssetInternal_Gp(), Data);
+                return true;
+        }
+        {
+                C8 Decoded[ASSET_MAX_STRING];
+
+                snprintf(Decoded, sizeof(Decoded), "%s", Uri);
+                AssetGltfDecodePercent(Decoded);
+                if (Decoded[0] == '\0')
+                {
+                        AssetGltfError(Import, "image of texture %lld has an empty uri", (long long)TextureIndex);
+                        return false;
+                }
+                if (FileSystem_PathJoin(Out, Cap, Import->Directory, Decoded) < 0)
+                {
+                        AssetGltfError(Import, "image path of texture %lld is too long", (long long)TextureIndex);
+                        return false;
+                }
         }
         return true;
 }
@@ -662,55 +969,79 @@ static Bool AssetGltfImportMaterial(AssetGltfContext* Import, U32 Index)
         Definition.BaseColor[0] = 1.0f;
         Definition.BaseColor[1] = 1.0f;
         Definition.BaseColor[2] = 1.0f;
-        Pbr = AssetGltfField(Material, "pbrMetallicRoughness");
-        if (Pbr != NULL)
+        // the specular-glossiness extension wins when it is present (the
+        // glTF fallback rules); it maps onto roughness = 1 - glossiness and a
+        // dielectric metallic of 0, and its diffuseTexture is the base color
+        SpecularGlossiness = AssetGltfField(AssetGltfField(Material, "extensions"), "KHR_materials_pbrSpecularGlossiness");
+        if (SpecularGlossiness != NULL)
         {
-                if (AssetGltfNumberArray(AssetGltfField(Pbr, "baseColorFactor"), Factors, 4))
+                if (AssetGltfNumberArray(AssetGltfField(SpecularGlossiness, "diffuseFactor"), Factors, 4))
                 {
                         Definition.BaseColor[0] = (F32)AssetGltfClamp01(Factors[0]);
                         Definition.BaseColor[1] = (F32)AssetGltfClamp01(Factors[1]);
                         Definition.BaseColor[2] = (F32)AssetGltfClamp01(Factors[2]);
                 }
-                Definition.Metallic = (F32)AssetGltfClamp01(AssetGltfNumberOr(Pbr, "metallicFactor", 1.0));
-                Definition.Roughness = (F32)AssetGltfClamp01(AssetGltfNumberOr(Pbr, "roughnessFactor", 1.0));
+                Definition.Roughness = (F32)AssetGltfClamp01(1.0 - AssetGltfNumberOr(SpecularGlossiness, "glossinessFactor", 1.0));
+                if (!AssetGltfTexturePath(Import, AssetGltfField(SpecularGlossiness, "diffuseTexture"), Diffuse, sizeof(Diffuse)))
+                {
+                        return false;
+                }
         }
         else
         {
-                SpecularGlossiness = AssetGltfField(AssetGltfField(Material, "extensions"), "KHR_materials_pbrSpecularGlossiness");
-                if (SpecularGlossiness != NULL)
+                Pbr = AssetGltfField(Material, "pbrMetallicRoughness");
+                if (Pbr != NULL)
                 {
-                        if (AssetGltfNumberArray(AssetGltfField(SpecularGlossiness, "diffuseFactor"), Factors, 4))
+                        if (AssetGltfNumberArray(AssetGltfField(Pbr, "baseColorFactor"), Factors, 4))
                         {
                                 Definition.BaseColor[0] = (F32)AssetGltfClamp01(Factors[0]);
                                 Definition.BaseColor[1] = (F32)AssetGltfClamp01(Factors[1]);
                                 Definition.BaseColor[2] = (F32)AssetGltfClamp01(Factors[2]);
                         }
-                        Definition.Roughness = (F32)AssetGltfClamp01(1.0 - AssetGltfNumberOr(SpecularGlossiness, "glossinessFactor", 1.0));
+                        Definition.Metallic = (F32)AssetGltfClamp01(AssetGltfNumberOr(Pbr, "metallicFactor", 1.0));
+                        Definition.Roughness = (F32)AssetGltfClamp01(AssetGltfNumberOr(Pbr, "roughnessFactor", 1.0));
                 }
-        }
-        if (!AssetGltfTexturePath(Import, AssetGltfField(Material, "baseColorTexture"), Diffuse, sizeof(Diffuse)))
-        {
-                return false;
+                // the metal-rough textures live inside pbrMetallicRoughness,
+                // not on the material root (the root lookup never found them
+                // and left every textured material gray with default factors)
+                if (!AssetGltfTexturePath(Import, AssetGltfField(Pbr, "baseColorTexture"), Diffuse, sizeof(Diffuse)))
+                {
+                        return false;
+                }
+                if (!AssetGltfTexturePath(Import, AssetGltfField(Pbr, "metallicRoughnessTexture"), RoughnessMetallic, sizeof(RoughnessMetallic)))
+                {
+                        return false;
+                }
         }
         if (!AssetGltfTexturePath(Import, AssetGltfField(Material, "normalTexture"), Normal, sizeof(Normal)))
         {
                 return false;
         }
-        if (!AssetGltfTexturePath(Import, AssetGltfField(Material, "metallicRoughnessTexture"), RoughnessMetallic, sizeof(RoughnessMetallic)))
+        if (SpecularGlossiness == NULL)
         {
-                return false;
+                Definition.Diffuse = Diffuse[0] != '\0' ? Diffuse : NULL;
+                Definition.RoughnessMetallic = RoughnessMetallic[0] != '\0' ? RoughnessMetallic : NULL;
         }
-        Definition.Diffuse = Diffuse[0] != '\0' ? Diffuse : NULL;
+        else
+        {
+                Definition.Diffuse = Diffuse[0] != '\0' ? Diffuse : NULL;
+                // a specular-glossiness texture (rgb specular, a glossiness)
+                // cannot be expressed in the packed roughness-metallic format,
+                // so only the factors map; the material shades dielectric
+                Definition.RoughnessMetallic = NULL;
+        }
         Definition.Normal = Normal[0] != '\0' ? Normal : NULL;
-        Definition.RoughnessMetallic = RoughnessMetallic[0] != '\0' ? RoughnessMetallic : NULL;
         if (strcmp(AssetGltfTextOr(Material, "alphaMode", "OPAQUE"), "MASK") == 0)
         {
+                // the renderer discards below the cutoff (the alpha tested
+                // variant), the texture alpha provides the value
                 Definition.Flags |= ShaderFlagAlphaTest;
                 Definition.Alpha = (F32)AssetGltfClamp01(AssetGltfNumberOr(Material, "alphaCutoff", 0.5));
         }
         else if (strcmp(AssetGltfTextOr(Material, "alphaMode", "OPAQUE"), "BLEND") == 0)
         {
                 // the deferred pipeline has no per pixel blend, approximate it
+                // with the alpha tested variant at the 0.5 cutoff
                 Definition.Flags |= ShaderFlagAlphaTest;
                 Definition.Alpha = 0.5f;
         }
@@ -1417,7 +1748,83 @@ Bool AssetGltfImport(STR Path, C8* Error, ISize ErrorCap)
                 AssetGltfError(&Import, "'%s' is missing, unreadable or empty", Path);
                 goto Cleanup;
         }
-        Import.Root = json_parse_ex(Import.Json, (USize)Import.JsonSize, 0, AssetGltfJsonAlloc, AssetInternal_Gp(), &Result);
+        // the engine-format cache path is needed up front: embedded images
+        // (buffer views, data: uris) are extracted to "<cache>.img<n>.<ext>"
+        // files beside it, and the material paths point at those
+        if (!Asset_GetCachePath(Path, CachePath, sizeof(CachePath)))
+        {
+                AssetGltfError(&Import, "'%s' has no valid cache path", Path);
+                goto Cleanup;
+        }
+        snprintf(Import.ImageCacheRoot, sizeof(Import.ImageCacheRoot), "%s", CachePath);
+        // a .glb is a binary container: a 12 byte header, then the JSON chunk
+        // (parsing below) and an optional BIN chunk (buffer 0)
+        if (Import.JsonSize >= 12 && Import.Json[0] == 'g' && Import.Json[1] == 'l' && Import.Json[2] == 'T' && Import.Json[3] == 'F')
+        {
+                U32 Header[3];
+                ISize Offset = 12;
+
+                if (Import.JsonSize < 20)
+                {
+                        AssetGltfError(&Import, "'%s' is a truncated .glb", Path);
+                        goto Cleanup;
+                }
+                memcpy(Header, Import.Json, sizeof(Header));
+                if (Header[1] != 2)
+                {
+                        AssetGltfError(&Import, "'%s' is a .glb version %u, only 2 is supported", Path, (unsigned)Header[1]);
+                        goto Cleanup;
+                }
+                if ((U64)Header[2] > (U64)Import.JsonSize)
+                {
+                        AssetGltfError(&Import, "'%s' declares %u bytes but holds %lld", Path, (unsigned)Header[2], (long long)Import.JsonSize);
+                        goto Cleanup;
+                }
+                while (Offset + 8 <= (ISize)Header[2] && (Import.GlbJson == NULL || Import.GlbBin == NULL))
+                {
+                        U32 ChunkHeader[2];
+                        ISize ChunkLength;
+
+                        memcpy(ChunkHeader, Import.Json + Offset, sizeof(ChunkHeader));
+                        Offset += 8;
+                        ChunkLength = (ISize)ChunkHeader[0];
+                        if (ChunkLength < 0 || Offset + ChunkLength > (ISize)Header[2])
+                        {
+                                break;
+                        }
+                        if (ChunkHeader[1] == 0x4E4F534Au) // "JSON"
+                        {
+                                if (Import.GlbJson == NULL)
+                                {
+                                        Import.GlbJson = (C8*)MemoryGp_Alloc(AssetInternal_Gp(), ChunkLength + 1, MemoryTagAssets);
+                                        if (Import.GlbJson == NULL)
+                                        {
+                                                AssetGltfError(&Import, "the JSON chunk of '%s' could not be buffered", Path);
+                                                goto Cleanup;
+                                        }
+                                        memcpy(Import.GlbJson, Import.Json + Offset, (USize)ChunkLength);
+                                        Import.GlbJson[ChunkLength] = '\0'; // json_parse_ex reads a size, the NUL guards the tail
+                                        Import.JsonSize = ChunkLength;
+                                }
+                        }
+                        else if (ChunkHeader[1] == 0x004E4942u) // "BIN\0"
+                        {
+                                if (Import.GlbBin == NULL)
+                                {
+                                        Import.GlbBin = (U8*)(Import.Json + Offset);
+                                        Import.GlbBinSize = ChunkLength;
+                                }
+                        }
+                        Offset += ChunkLength;
+                }
+                if (Import.GlbJson == NULL)
+                {
+                        AssetGltfError(&Import, "'%s' has no JSON chunk", Path);
+                        goto Cleanup;
+                }
+        }
+        Import.Root = json_parse_ex(Import.GlbJson != NULL ? Import.GlbJson : Import.Json,
+                (USize)Import.JsonSize, 0, AssetGltfJsonAlloc, AssetInternal_Gp(), &Result);
         if (Import.Root == NULL)
         {
                 AssetGltfError(&Import, "'%s' is not valid JSON (line %llu)", Path, (unsigned long long)Result.error_line_no);
@@ -1449,6 +1856,18 @@ Bool AssetGltfImport(STR Path, C8* Error, ISize ErrorCap)
         Import.Images = AssetGltfField(Import.Root, "images");
         Import.Nodes = AssetGltfField(Import.Root, "nodes");
         Import.Lights = AssetGltfField(AssetGltfField(AssetGltfField(Import.Root, "extensions"), "KHR_lights_punctual"), "lights");
+        Import.ImageExtractedCount = AssetGltfArrayLength(Import.Images);
+        if (Import.ImageExtractedCount > 0)
+        {
+                Import.ImageExtracted = (Bool*)MemoryGp_Alloc(AssetInternal_Gp(),
+                        (ISize)Import.ImageExtractedCount * sizeof(Bool), MemoryTagAssets);
+                if (Import.ImageExtracted == NULL)
+                {
+                        AssetGltfError(&Import, "the image table of '%s' could not be buffered", Path);
+                        goto Cleanup;
+                }
+                memset(Import.ImageExtracted, 0, (USize)Import.ImageExtractedCount * sizeof(Bool));
+        }
         if (Import.Meshes != NULL && Import.Accessors == NULL)
         {
                 AssetGltfError(&Import, "'%s' has meshes but no accessors", Path);
@@ -1475,11 +1894,6 @@ Bool AssetGltfImport(STR Path, C8* Error, ISize ErrorCap)
         {
                 goto Cleanup;
         }
-        if (!Asset_GetCachePath(Path, CachePath, sizeof(CachePath)))
-        {
-                AssetGltfError(&Import, "'%s' has no valid cache path", Path);
-                goto Cleanup;
-        }
         if (!MapBuilder_Save(Builder, CachePath))
         {
                 AssetGltfError(&Import, "writing '%s' failed: %s", CachePath, Map_GetLastError());
@@ -1496,9 +1910,17 @@ Cleanup:
         {
                 MemoryGp_Free(AssetInternal_Gp(), Import.Root);
         }
+        if (Import.GlbJson != NULL)
+        {
+                MemoryGp_Free(AssetInternal_Gp(), Import.GlbJson);
+        }
         if (Import.Json != NULL)
         {
                 MemoryGp_Free(AssetInternal_Gp(), Import.Json);
+        }
+        if (Import.ImageExtracted != NULL)
+        {
+                MemoryGp_Free(AssetInternal_Gp(), Import.ImageExtracted);
         }
         if (Import.Buffers != NULL)
         {
@@ -1506,7 +1928,7 @@ Cleanup:
 
                 for (B = 0; B < Import.BufferCount; ++B)
                 {
-                        if (Import.Buffers[B] != NULL)
+                        if (Import.Buffers[B] != NULL && !Import.BufferEmbedded[B])
                         {
                                 MemoryGp_Free(AssetInternal_Gp(), Import.Buffers[B]);
                         }
@@ -1515,6 +1937,10 @@ Cleanup:
                 if (Import.BufferSizes != NULL)
                 {
                         MemoryGp_Free(AssetInternal_Gp(), Import.BufferSizes);
+                }
+                if (Import.BufferEmbedded != NULL)
+                {
+                        MemoryGp_Free(AssetInternal_Gp(), Import.BufferEmbedded);
                 }
         }
         if (Import.MaterialMap != NULL)

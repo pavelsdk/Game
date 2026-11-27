@@ -639,11 +639,12 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
 // also retires its material descriptor set back into its pool, a texture
 // entry the image and its view.
 
-enum
+typedef enum
 {
         RendererDeferredKindMesh = 0,
-        RendererDeferredKindTexture = 1
-};
+        RendererDeferredKindTexture = 1,
+        RendererDeferredKindBuffer = 2
+} RendererDeferredKind;
 
 typedef struct RendererDeferredMark
 {
@@ -689,6 +690,12 @@ static void RendererMemory_RetireDeferred(RendererDeferredDelete* Entry)
                         RendererTexture_FreeMaterialSet(Entry->SetPool, Entry->Set);
                 }
                 MemoryGp_Free(GlobalRenderer.Gp, Entry->Memory);
+        }
+        else if (Entry->Kind == RendererDeferredKindBuffer)
+        {
+                RendererMemory_DestroyBuffer(&Entry->Buffers[0]);
+                MemoryGp_Free(GlobalRenderer.Gp, Entry);
+                return;
         }
         else
         {
@@ -784,6 +791,32 @@ void RendererMemory_DeferTexture(RendererTexture* Texture)
                 Entry->Marks[I].Serial = Output->SubmissionSerial;
                 ++I;
         }
+        Entry->Next = GlobalRenderer.DeferredDeletes;
+        GlobalRenderer.DeferredDeletes = Entry;
+}
+
+void RendererMemory_DeferBuffer(const RendererBuffer* Buffer, RendererOutput* Output, U32 Serial)
+{
+        RendererDeferredDelete* Entry;
+
+        if (Buffer == NULL || Output == NULL)
+        {
+                return;
+        }
+        Entry = (RendererDeferredDelete*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)sizeof(RendererDeferredDelete), MemoryTagRenderer);
+        if (Entry == NULL)
+        {
+                // the queue allocation failed: fall back to the full stall, slow but correct
+                Vk.DeviceWaitIdle(GlobalRenderer.Device);
+                RendererMemory_DestroyBuffer((RendererBuffer*)Buffer);
+                return;
+        }
+        memset(Entry, 0, sizeof(*Entry));
+        Entry->Kind = RendererDeferredKindBuffer;
+        Entry->Buffers[0] = *Buffer; // one mark only: the buffer's last use is Serial of Output
+        Entry->MarkCount = 1;
+        Entry->Marks[0].Output = Output;
+        Entry->Marks[0].Serial = Serial;
         Entry->Next = GlobalRenderer.DeferredDeletes;
         GlobalRenderer.DeferredDeletes = Entry;
 }
@@ -923,21 +956,16 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
                         if (P[2] > Mesh->Max[2]) Mesh->Max[2] = P[2];
                 }
         }
-        if (Params->BaseColor[0] == 0.0f && Params->BaseColor[1] == 0.0f && Params->BaseColor[2] == 0.0f)
-        {
-                Mesh->BaseColor[0] = 1.0f;
-                Mesh->BaseColor[1] = 1.0f;
-                Mesh->BaseColor[2] = 1.0f;
-        }
-        else
-        {
-                Mesh->BaseColor[0] = Params->BaseColor[0];
-                Mesh->BaseColor[1] = Params->BaseColor[1];
-                Mesh->BaseColor[2] = Params->BaseColor[2];
-        }
-        Mesh->Roughness = Params->Roughness <= 0.0f ? 0.5f : (Params->Roughness > 1.0f ? 1.0f : Params->Roughness);
+        Mesh->BaseColor[0] = Params->BaseColor[0] < 0.0f ? 1.0f : (Params->BaseColor[0] > 1.0f ? 1.0f : Params->BaseColor[0]);
+        Mesh->BaseColor[1] = Params->BaseColor[1] < 0.0f ? 1.0f : (Params->BaseColor[1] > 1.0f ? 1.0f : Params->BaseColor[1]);
+        Mesh->BaseColor[2] = Params->BaseColor[2] < 0.0f ? 1.0f : (Params->BaseColor[2] > 1.0f ? 1.0f : Params->BaseColor[2]);
+        // a negative roughness picks the default 0.5; zero stays zero, so a
+        // perfect mirror is expressible
+        Mesh->Roughness = Params->Roughness < 0.0f ? 0.5f : (Params->Roughness > 1.0f ? 1.0f : Params->Roughness);
         Mesh->Metallic = Params->Metallic < 0.0f ? 0.0f : (Params->Metallic > 1.0f ? 1.0f : Params->Metallic);
-        Mesh->Alpha = Params->Alpha <= 0.0f ? 1.0f : (Params->Alpha > 1.0f ? 1.0f : Params->Alpha);
+        // the alpha tested variant discards below Alpha (the glTF
+        // alphaCutoff); the default 0.5 keeps every texel
+        Mesh->Alpha = Params->Alpha < 0.0f ? 0.5f : (Params->Alpha > 1.0f ? 1.0f : Params->Alpha);
         Mesh->Flags = Flags;
         Mesh->GBufferVariant = GBufferVariant;
         Mesh->ShadowVariant = ShadowVariant;

@@ -277,6 +277,7 @@
     <ClCompile Include="Asset\AssetGltf.c" />
     <ClCompile Include="Renderer\RendererTexture.c" />
     <ClCompile Include="ThirdParty\Stb\StbImages.c" />
+    <ClCompile Include="ThirdParty\Stb\StbResize.c" />
     <ClCompile Include="Ui\UI.c" />
     <ClCompile Include="Renderer\RendererCore.c" />
     <ClCompile Include="Renderer\RendererDispatch.c" />
@@ -285,6 +286,7 @@
     <ClCompile Include="Renderer\RendererPipeline.c" />
     <ClCompile Include="Renderer\RendererCluster.c" />
     <ClCompile Include="Renderer\RendererFrame.c" />
+    <ClCompile Include="Renderer\RendererStreaming.c" />
     <ClCompile Include="Shaders\Shaders.c" />
     <ClCompile Include="ThirdParty\Miniz\miniz.c" />
   </ItemGroup>

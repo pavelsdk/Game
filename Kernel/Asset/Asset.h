@@ -32,9 +32,12 @@
                         source format by extension, loads native engine assets
                         (.pmap maps, through Map_Load unchanged) and imports foreign
                         sources into the engine formats first. Version 1 imports
-                        glTF 2.0 scenes (.gltf with external .bin buffers and image
-                        files); binary .glb containers are rejected with a clear
-                        message. Unknown extensions are AssetFormatUnknown.
+                        glTF 2.0 scenes: .gltf files with external .bin buffers
+                        and image files, binary .glb containers (the JSON chunk
+                        plus the embedded BIN buffer), data: uris (base64), images
+                        embedded in buffer views (extracted to cache files beside
+                        the engine map) and percent-encoded uris. Unknown
+                        extensions are AssetFormatUnknown.
         - Imported sources are built once and cached as engine assets beside the
                         source: same directory, same base name, MAP_EXTENSION
                         ("NewSponza_Main_glTF_003.gltf" becomes
@@ -69,20 +72,25 @@
         - Materials map onto the engine material table the Source way (shared by
                         mesh): baseColorFactor / metallicFactor / roughnessFactor
                         (KHR_materials_pbrSpecularGlossiness diffuse and glossiness
-                        map onto the same fields as a fallback), alphaMode MASK
-                        becomes the alpha tested G-buffer variant with the
-                        alphaCutoff, alphaMode BLEND is approximated by the same
-                        variant at 0.5 (the deferred pipeline has no per pixel
-                        blend). The diffuse, normal and packed roughness / metallic
-                        texture paths of the glTF are carried into the material
-                        table; the map module uploads them at load and the
-                        textured G-buffer variant samples them with the flat
-                        factors on top.
+                        map onto the same fields as a fallback, its diffuseTexture
+                        becomes the base color; the packed spec-gloss texture has
+                        no packed roughness-metallic equivalent and is skipped),
+                        alphaMode MASK becomes the alpha tested G-buffer variant
+                        that discards below the alphaCutoff, alphaMode BLEND is
+                        approximated by the same variant at the 0.5 cutoff (the
+                        deferred pipeline has no per pixel blend; baseColorFactor's
+                        alpha channel does not map). The base color, normal and
+                        packed roughness / metallic texture paths of the glTF are
+                        carried into the material table (baseColorTexture and
+                        metallicRoughnessTexture live inside
+                        pbrMetallicRoughness, where the importer looks them up);
+                        the map module uploads them at load and the textured
+                        G-buffer variant samples them with the flat factors on
+                        top.
         - KHR_lights_punctual point lights (root extension array, placed by node)
                         become map lights; directional and spot lights, morph
-                        targets, skins, animations, cameras, sparse accessors,
-                        interleaved image buffers (bufferView images) and data:
-                        URIs are skipped or rejected with a message in the error
+                        targets, skins, animations, cameras and sparse accessors
+                        are skipped or rejected with a message in the error
                         string. Everything the engine cannot represent is ignored
                         unless ignoring it would corrupt the scene.
 

@@ -6,20 +6,21 @@
 // roughness and w metallic (the same 8-bit precision the Source engines
 // shipped for years; bump the format to RGBA16 if banding ever shows).
 // SHADER_ALPHA_TEST (ShaderFlagAlphaTest): cutout transparency below the
-// 0.5 opacity threshold.
+// material's alpha cutoff (the push constant alpha, the glTF alphaCutoff).
 // SHADER_TEXTURED (ShaderFlagTextured): the material set (set 1) binds the
 // base color (sRGB), normal (tangent space, glTF +Y up) and packed
 // roughness/metallic (g roughness, b metallic) textures; the flat factors
 // multiply the samples, and the module defaults (white, flat normal, unit
 // roughness/metallic) fill the slots a material leaves empty.
 
-// The whole declared block, not just the members read, must sit inside the
-// fragment range [112, 144): explicit offsets place it after the vertex
-// block (model plus normal matrix) instead of mirroring those members.
-layout(push_constant) uniform PushData
+// The fragment block sits at push constant offset 100, after the vertex
+// block (model matrix plus the packed normal matrix, see GBuffer.vert),
+// inside the 128 byte minimum of maxPushConstants. std430 packs the
+// material params as a float array: rgb base color, roughness, metallic
+// and the alpha cutoff.
+layout(std430, push_constant) uniform PushData
 {
-        layout(offset = 112) vec4 BaseColor; // rgb albedo, a opacity
-        layout(offset = 128) vec4 MaterialParams; // x: roughness, y: metallic
+        layout(offset = 100) float Params[6];
 } Push;
 
 layout(location = 0) in vec3 InNormal;
@@ -64,21 +65,22 @@ vec3 PerturbNormal(vec3 Normal, vec3 ViewPosition, vec2 Uv, vec3 MapNormal)
 void main()
 {
         vec3 Normal = normalize(InNormal);
-        vec3 Albedo = Push.BaseColor.rgb;
-        vec2 RoughnessMetallic = Push.MaterialParams.xy;
-        float Opacity = Push.BaseColor.a;
+        vec3 Albedo = vec3(Push.Params[0], Push.Params[1], Push.Params[2]);
+        vec2 RoughnessMetallic = vec2(Push.Params[3], Push.Params[4]);
+        float Cutoff = Push.Params[5];
+        float Opacity = 1.0;
 #ifdef SHADER_TEXTURED
         vec4 BaseColorSample = texture(BaseColorTexture, InUv);
         vec2 PackedSample = texture(RoughnessMetallicTexture, InUv).gb;
         vec3 MapNormal = normalize(texture(NormalTexture, InUv).xyz * 2.0 - 1.0);
 
         Albedo *= BaseColorSample.rgb;
-        Opacity *= BaseColorSample.a;
+        Opacity = BaseColorSample.a;
         RoughnessMetallic *= PackedSample;
         Normal = PerturbNormal(Normal, InViewPosition, InUv, MapNormal);
 #endif
 #ifdef SHADER_ALPHA_TEST
-        if (Opacity < 0.5)
+        if (Opacity < Cutoff)
         {
                 discard;
         }

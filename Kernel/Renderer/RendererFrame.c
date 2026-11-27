@@ -655,10 +655,6 @@ static void RendererFrame_PrepareDraws(RendererOutput* Output)
                 U32 C;
                 U32 P;
 
-                if ((Draw->Mesh->Flags & ShaderFlagAlphaTest) != 0 && Draw->Mesh->Alpha < 0.5f)
-                {
-                        continue; // the alpha test would discard every fragment
-                }
                 // transform the mesh bounds into world space (8 corners,
                 // exact for any rotation) and drop the draw when one frustum
                 // plane has every corner on its negative side
@@ -728,12 +724,18 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Output->TimestampPool, First + 0);
         }
 
-        // (0) cull the draw list against the camera frustum and sort it by
+        // (0) stream texture uploads: replace the contents of every texture
+        // whose background decode finished, inside this frame's command
+        // buffer (the barriers order against the frames still in flight
+        // that sample the images) and paced by the upload budget
+        RendererStreaming_Record(Output, Command);
+
+        // (1) cull the draw list against the camera frustum and sort it by
         // pipeline and mesh (both passes below consume the prepared list;
         // the shadow time lands in the G-buffer timestamp pair)
         RendererFrame_PrepareDraws(Output);
 
-        // (1) the sun shadow cascade: depth only, cleared every frame (the
+        // (2) the sun shadow cascade: depth only, cleared every frame (the
         // UNDEFINED old layout discards exactly what the clear throws away).
         // The src stages cover the previous frame's shadow write and the
         // lighting compute that read the map while this frame was recording.
@@ -820,21 +822,15 @@ Bool RendererFrame_Record(RendererOutput* Output)
                                 // the vertex push block of the shadow pass is the
                                 // model matrix alone (the first 64 bytes of the
                                 // shared vertex range); the textured cutout variant
-                                // also reads the fragment block's opacity
+                                // also reads the fragment block's alpha cutoff
                                 Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(F32) * 16, Draw->Model);
                                 if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
                                 {
-                                        F32 FragmentPush[8];
+                                        F32 FragmentPush[RENDERER_PUSH_FRAGMENT_FLOATS];
 
-                                        FragmentPush[0] = Draw->Mesh->BaseColor[0];
-                                        FragmentPush[1] = Draw->Mesh->BaseColor[1];
-                                        FragmentPush[2] = Draw->Mesh->BaseColor[2];
-                                        FragmentPush[3] = Draw->Mesh->Alpha;
-                                        FragmentPush[4] = Draw->Mesh->Roughness;
-                                        FragmentPush[5] = Draw->Mesh->Metallic;
-                                        FragmentPush[6] = 0.0f;
-                                        FragmentPush[7] = 0.0f;
-                                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * 28, sizeof(F32) * 8, FragmentPush);
+                                        memset(FragmentPush, 0, sizeof(FragmentPush));
+                                        FragmentPush[5] = Draw->Mesh->Alpha;
+                                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * RENDERER_PUSH_VERTEX_FLOATS, sizeof(FragmentPush), FragmentPush);
                                 }
                                 Vk.CmdBindVertexBuffers(Command, 0, 1, &Draw->Mesh->VertexBuffer.Buffer, &Offset);
                                 Vk.CmdBindIndexBuffer(Command, Draw->Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -996,8 +992,8 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 for (I = 0; I < Output->DrawCount; ++I)
                 {
                         const RendererDraw* Draw = &Output->Draws[I];
-                        F32 VertexPush[28]; // model matrix + normal matrix columns
-                        F32 FragmentPush[8]; // base color + material params
+                        F32 VertexPush[RENDERER_PUSH_VERTEX_FLOATS]; // model matrix + packed normal matrix
+                        F32 FragmentPush[RENDERER_PUSH_FRAGMENT_FLOATS]; // base color + material params
                         F32 Normal[9];
                         VkDeviceSize Offset = 0;
 
@@ -1016,28 +1012,15 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         }
                         memcpy(VertexPush, Draw->Model, sizeof(F32) * 16);
                         RendererMathNormalMatrix(Normal, Draw->Model);
-                        VertexPush[16] = Normal[0];
-                        VertexPush[17] = Normal[1];
-                        VertexPush[18] = Normal[2];
-                        VertexPush[19] = 0.0f;
-                        VertexPush[20] = Normal[3];
-                        VertexPush[21] = Normal[4];
-                        VertexPush[22] = Normal[5];
-                        VertexPush[23] = 0.0f;
-                        VertexPush[24] = Normal[6];
-                        VertexPush[25] = Normal[7];
-                        VertexPush[26] = Normal[8];
-                        VertexPush[27] = 0.0f;
+                        memcpy(VertexPush + 16, Normal, sizeof(Normal));
                         FragmentPush[0] = Draw->Mesh->BaseColor[0];
                         FragmentPush[1] = Draw->Mesh->BaseColor[1];
                         FragmentPush[2] = Draw->Mesh->BaseColor[2];
-                        FragmentPush[3] = Draw->Mesh->Alpha;
-                        FragmentPush[4] = Draw->Mesh->Roughness;
-                        FragmentPush[5] = Draw->Mesh->Metallic;
-                        FragmentPush[6] = 0.0f;
-                        FragmentPush[7] = 0.0f;
-                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(F32) * 28, VertexPush);
-                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * 28, sizeof(F32) * 8, FragmentPush);
+                        FragmentPush[3] = Draw->Mesh->Roughness;
+                        FragmentPush[4] = Draw->Mesh->Metallic;
+                        FragmentPush[5] = Draw->Mesh->Alpha; // the alpha cutoff of the tested variant
+                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VertexPush), VertexPush);
+                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * RENDERER_PUSH_VERTEX_FLOATS, sizeof(FragmentPush), FragmentPush);
                         Vk.CmdBindVertexBuffers(Command, 0, 1, &Draw->Mesh->VertexBuffer.Buffer, &Offset);
                         Vk.CmdBindIndexBuffer(Command, Draw->Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
                         Vk.CmdDrawIndexed(Command, Draw->Mesh->IndexCount, 1, 0, 0, 0);

@@ -224,13 +224,22 @@ static Bool RendererCore_PickPhysicalDevice()
                 GlobalRenderer.SamplerAnisotropy = Features2.features.samplerAnisotropy ? true : false;
                 GlobalRenderer.MaxAnisotropy = Properties.limits.maxSamplerAnisotropy < 16.0f
                         ? Properties.limits.maxSamplerAnisotropy : 16.0f;
-                if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+                if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+                        || !RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         || !RendererCore_FormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                 {
                         RendererCore_RejectAdapter(Properties.deviceName, "required color formats are not supported");
                         continue;
                 }
-                GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_UNORM;
+                if (Properties.limits.maxPushConstantsSize < (U32)(sizeof(F32) * (RENDERER_PUSH_VERTEX_FLOATS + RENDERER_PUSH_FRAGMENT_FLOATS)))
+                {
+                        RendererCore_RejectAdapter(Properties.deviceName, "push constants below 124 bytes");
+                        continue;
+                }
+                // sRGB albedo target: an 8 bit linear albedo bands in the darks,
+                // the sRGB encoding keeps them, while the metallic (alpha)
+                // channel stays linear
+                GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_SRGB;
                 GlobalRenderer.NormalFormat = VK_FORMAT_R8G8B8A8_UNORM; // octahedral normal + roughness + metallic: half the old RGBA16F
                 GlobalRenderer.HdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // the lighting pass stores unbounded HDR colors
                 GlobalRenderer.DepthFormat = RendererCore_FormatSupported(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
@@ -725,6 +734,7 @@ void Renderer_Shutdown()
         {
                 return;
         }
+        RendererStreaming_Stop(); // join the streaming workers before any Vulkan teardown
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
         RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh and texture deletion
         RendererTexture_DestroyModuleObjects(); // the material defaults, pools, layout and sampler follow

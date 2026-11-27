@@ -50,14 +50,15 @@
                         table and every mesh references one by index. One renderer
                         mesh maps to exactly one map material. A material carries
                         three optional texture paths (diffuse, normal, packed
-                        roughness-metallic); the finalize uploads them (decoded
-                        with stb_image, deduplicated by path across the whole
-                        map, edges above MAP_TEXTURE_MAX_DIMENSION downscaled)
-                        into renderer textures the meshes bind: the textured
-                        G-buffer variant samples them with the flat factors on
-                        top, missing slots shade by factor alone. A texture
-                        file that is missing or fails to decode fails the load
-                        with the path in the error.
+                        roughness-metallic); the finalize streams them (or, with
+                        the streaming system inactive, decodes them synchronously
+                        with stb_image, deduplicated by path and format role
+                        across the whole map) into renderer textures the meshes
+                        bind: the textured G-buffer variant samples them with the
+                        flat factors on top, missing slots shade by factor alone.
+                        A texture file that is missing or fails to decode fails
+                        the load with the path in the error. The Alpha field is
+                        the discard cutoff of the alpha tested materials.
         - Entities and triggers carry key/value properties (Source style):
                         the engine stores and reports them, the game logic interprets
                         them. Triggers additionally keep the Data shortcut string for
@@ -124,14 +125,6 @@
 * serialized save buffer), which the default 64 MiB gp arena cannot serve. */
 #define MAP_GP_LARGE_ARENA_BYTES ((ISize)1024 * 1024 * 1024)
 
-/* Longest texture edge accepted at load: larger images are downscaled with a
-* box filter (sRGB aware for base color) before the upload. One 4096 RGBA8
-* image with its mip chain costs ~85 MiB of device memory, so a 4K PBR set
-* (three maps per material) alone can exhaust a 4..6 GiB budget. */
-#ifndef MAP_TEXTURE_MAX_DIMENSION
-#define MAP_TEXTURE_MAX_DIMENSION 2048
-#endif
-
 /* Engine material flags, stored beside the ShaderFlag* bits in the Flags
 * field of a material (the renderer masks Flags down to the shader bits it
 * supports, so the high bits never reach a pipeline). Meshes of a nodraw
@@ -187,7 +180,7 @@ typedef struct MapMaterialDefinition
         F32 BaseColor[3]; // linear albedo, default white when all zero
         F32 Roughness; // 0..1, clamped by the renderer
         F32 Metallic; // 0..1, clamped by the renderer
-        F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
+        F32 Alpha; // alpha cutoff of the alpha tested variant (discard below it, the glTF alphaCutoff)
         ShaderFlags Flags; // ShaderFlag* bits plus MAP_MATERIAL_FLAG_* bits
         STR Diffuse; // optional texture path, copied, "" when NULL
         STR Normal; // optional normal map path, copied, "" when NULL
@@ -251,7 +244,7 @@ typedef struct MapMaterialInfo
         F32 BaseColor[3]; // linear albedo
         F32 Roughness; // 0..1
         F32 Metallic; // 0..1
-        F32 Alpha; // 0..1
+        F32 Alpha; // 0..1, the alpha cutoff of the alpha tested variant
         ShaderFlags Flags; // ShaderFlag* plus MAP_MATERIAL_FLAG_* bits
         Bool NoDraw; // MAP_MATERIAL_FLAG_NODRAW: never rendered, still solid
         STR Diffuse; // texture path, "" when absent

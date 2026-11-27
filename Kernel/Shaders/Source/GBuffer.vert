@@ -25,10 +25,15 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 SunViewProj; // world to the sun shadow clip volume
 } Frame;
 
-layout(push_constant) uniform PushData
+// Push constant budget: the model matrix (64) plus the packed 3x3 normal
+// matrix (36) end at byte 100, and the fragment block (GBuffer.frag) takes
+// another 24 - 124 total, inside the 128 byte minimum of
+// maxPushConstantsSize. std430 packs the normal matrix as a float array
+// (no vec3 padding); the shadow pass reuses the model matrix alone.
+layout(std430, push_constant) uniform PushData
 {
-        mat4 Model;
-        mat3 NormalMatrix; // inverse transpose of mat3(Model), CPU side
+        layout(offset = 0) mat4 Model;
+        layout(offset = 64) float Normal[9]; // the 3x3 inverse transpose, 3 packed column vectors
 } Push;
 
 layout(location = 0) in vec3 InPosition;
@@ -44,9 +49,12 @@ layout(location = 2) out vec3 OutViewPosition;
 void main()
 {
         vec4 World = Push.Model * vec4(InPosition, 1.0);
+        mat3 NormalMatrix = mat3(vec3(Push.Normal[0], Push.Normal[1], Push.Normal[2]),
+                vec3(Push.Normal[3], Push.Normal[4], Push.Normal[5]),
+                vec3(Push.Normal[6], Push.Normal[7], Push.Normal[8]));
 
         gl_Position = Frame.ViewProj * World;
-        OutNormal = mat3(Frame.View) * (Push.NormalMatrix * InNormal);
+        OutNormal = mat3(Frame.View) * (NormalMatrix * InNormal);
         OutUv = InUv;
 #ifdef SHADER_TEXTURED
         OutViewPosition = (Frame.View * World).xyz;

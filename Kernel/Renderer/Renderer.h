@@ -29,6 +29,11 @@
                         shaderDemoteToHelperInvocation or the required format/storage
                         support) fails Renderer_Initialize and the module stays
                         uninitialized.
+        - The texture streaming system (RendererStreaming_Start) runs background
+                        decode workers: they touch only the memory, threading and file
+                        system modules (all documented thread safe), never Vulkan.
+                        Everything else in the module is main thread only. Renderer_Shutdown
+                        joins the workers itself, so Threading_Shutdown must come after it.
         - Failures never crash the process: functions return NULL / false / 0.
                         The module is silent; validation-layer messages (optional, see
                         RendererParams.Debug) are the only thing it ever prints. The reason
@@ -36,8 +41,10 @@
 
         Notes
         ================================================================================
-        - Pipeline per frame: (1) G-buffer pass fills albedo+metallic (RGBA8) and
-                        normal+roughness (RGBA16F) plus a D32 depth buffer; (2) a compute
+        - Pipeline per frame: (1) G-buffer pass fills albedo+metallic (sRGB RGBA8,
+                        the sampler decodes back to linear so 8 bit albedo does not band in
+                        the darks, metallic stays linear in alpha) and normal+roughness
+                        (RGBA8) plus a D32 depth buffer; (2) a compute
                         pass bins the frame's point lights into a 16x16x16-ish view-space
                         cluster grid; (3) a compute lighting pass reads the G-buffer and
                         evaluates the lights of the pixel's cluster (GGX + Lambert) into an
@@ -88,6 +95,26 @@
                         textured materials shade their missing channels by factor. A
                         textured mesh keeps its descriptor set until the deferred
                         delete retires it with the buffers.
+        - Push constants are 124 bytes total (model matrix + packed normal
+                        matrix in the vertex stage, base color + roughness + metallic +
+                        alpha cutoff in the fragment stage), inside the 128 byte
+                        minimum of maxPushConstantsSize every device guarantees;
+                        the check runs at Renderer_Initialize. Alpha tested materials
+                        discard below the pushed alpha cutoff (the glTF alphaCutoff),
+                        the base color factor stays separate from it.
+        - Texture streaming (RendererStreaming_Start): the id Tech-style answer
+                        to big worlds - device textures are capped by the budget
+                        (adaptive per texture, never above MaxTextureSize),
+                        requested instantly as neutral placeholders, decoded by
+                        background workers (multi-threaded, off the load path),
+                        paced into the frame's own command buffer (bounded bytes
+                        per frame, no hitching), and backed by a bounded LRU
+                        decoded-pixel cache tier (the system memory between the
+                        device and the files on disk). A requested texture never
+                        moves (the meshes' descriptor sets stay valid): its
+                        contents refine in place. Streaming requests also
+                        deduplicate by file + format role, and the map module
+                        routes its material textures through it when started.
         - The Vulkan loader (vulkan-1.dll) is resolved dynamically at
                         Renderer_Initialize; nothing is linked against vulkan-1.lib and the
                         process runs on any machine with the Vulkan runtime (Windows 10+).
@@ -228,11 +255,11 @@ typedef struct RendererMeshParams
         U32 VertexCount; // required, > 0
         const U32* Indices; // required, IndexCount entries
         U32 IndexCount; // required, > 0
-        F32 BaseColor[3]; // linear albedo, default white when all zero
-        F32 Roughness; // 0..1, clamped, default 0.5 when zero
-        F32 Metallic; // 0..1, clamped, default 0 when zero
+        F32 BaseColor[3]; // linear albedo, clamped into [0,1]; a negative channel picks white (the default), (0,0,0) renders black
+        F32 Roughness; // 0..1, clamped, a perfect mirror at 0; negative picks 0.5 (the default)
+        F32 Metallic; // 0..1, clamped, negative picks 0 (the default)
         ShaderFlags Flags; // ShaderFlag* bits; masked to the flags the G-buffer shader supports
-        F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
+        F32 Alpha; // alpha cutoff of the alpha tested variant (discard below it, the glTF alphaCutoff); negative picks 0.5, 0 keeps every texel
         RendererTexture* BaseColorTexture; // optional, sRGB albedo + alpha, multiplied with BaseColor
         RendererTexture* NormalTexture; // optional, tangent space normal map (glTF +Y up)
         RendererTexture* RoughnessMetallicTexture; // optional, g roughness, b metallic, multiplied with the factors
@@ -278,6 +305,71 @@ RendererTexture* RendererTexture_Create(const RendererTextureParams* Params);
 * no device stall). Textures must outlive the meshes that sample them: the
 * map module guarantees it by destroying its meshes first. NULL-safe. */
 void RendererTexture_Destroy(RendererTexture* Texture);
+
+// Texture streaming (the id Tech-style multi-memory system; see Notes)
+
+typedef struct RendererStreamingParams
+{
+        U32 MaxTextureSize; // cap of the longest texture side, 0 -> 2048
+        U64 DeviceBudgetBytes; // device bytes of the streamed textures, 0 -> 512 MiB
+        U64 CacheBudgetBytes; // decoded-pixel cache tier, 0 -> 256 MiB
+        U64 UploadBytesPerFrame; // upload pacing budget, 0 -> 16 MiB
+        U32 WorkerCount; // decode workers, 0 -> half the logical processors, at most 4
+} RendererStreamingParams;
+
+/* Start the streaming workers after Renderer_Initialize (needs the memory,
+* threading and file system modules). Returns false before the renderer is
+* initialized, when Threading_Initialize has not run, or when no worker
+* could be started; the engine then simply streams nothing (callers fall
+* back to loading textures whole, see the map module). Calling it again
+* while started returns true without touching the state. */
+Bool RendererStreaming_Start(const RendererStreamingParams* Params);
+
+/* Wake and join every worker, then free the records, the pending jobs and
+* the cache tier (live streamed textures stay valid until their owner
+* destroys them; Renderer_Shutdown calls this first). Safe to call twice. */
+void RendererStreaming_Stop();
+
+Bool RendererStreaming_IsActive();
+
+/* Request Path as a streamed texture and return it at once: a neutral
+* placeholder image (sized by the adaptive cap, never above
+* Params.MaxTextureSize, shrunk while the device budget is full) whose
+* contents refine once the background decode lands. Srgb picks the base
+* color format role, NormalMap picks the placeholder contents and the
+* post-downscale renormalization. The same file in the same role returns
+* the same texture object; the file is read by header first, so a missing
+* or undecodable image fails here. Release it (after the meshes that bind
+* it are gone) with RendererStreaming_ReleaseTexture. */
+RendererTexture* RendererStreaming_RequestTexture(STR Path, Bool Srgb, Bool NormalMap);
+
+/* Release a streamed texture: the image retires through the same deferred
+* path as RendererTexture_Destroy (which a plain, non-streamed texture
+* takes through this call instead). NULL-safe. */
+void RendererStreaming_ReleaseTexture(RendererTexture* Texture);
+
+// Snapshot of the streaming system; zeros while it is not started.
+typedef struct RendererStreamingStats
+{
+        U32 WorkerCount; // decode workers
+        U32 MaxTextureSize; // the cap the requests use
+        U32 PendingCount; // queued, decoding or decoded, not yet on the device
+        U32 ResidentCount; // live streamed textures (placeholder or real)
+        U32 PlaceholderCount; // still showing the placeholder contents
+        U64 DeviceBytes; // device bytes of the streamed textures
+        U64 DeviceBudgetBytes;
+        U64 CacheBytes; // decoded-pixel cache tier
+        U64 CacheBudgetBytes;
+        U64 UploadBytesPerFrame; // the pacing budget
+        U32 Decodes; // finished worker decodes
+        U32 CacheHits; // requests served without a decode
+        U64 Uploads; // textures uploaded through the frame pump
+        U64 UploadedBytes;
+} RendererStreamingStats;
+
+/* Copy the streaming snapshot into Out (all zeros when the system never
+* started). NULL-safe. */
+void Renderer_GetStreamingStats(RendererStreamingStats* Out);
 
 // Per-frame values
 

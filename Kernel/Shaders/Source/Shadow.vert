@@ -25,9 +25,9 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 SunViewProj; // world to this shadow clip volume
 } Frame;
 
-layout(push_constant) uniform PushData
+layout(std430, push_constant) uniform PushData
 {
-        mat4 Model;
+        layout(offset = 0) mat4 Model;
 } Push;
 
 layout(location = 0) in vec3 InPosition;
