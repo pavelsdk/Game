@@ -1,52 +1,53 @@
 #pragma once
 
 /*
-	Central Threading Module
+        Central Threading Module
 
-	Rules
-	================================================================================
-	- Call Memory_Initialize() first, then Threading_Initialize(), from
-			the main thread. Threading_Shutdown() before Memory_Shutdown().
-	- Every thread created through this module must have exited (joined or
-			finished on its own) before Threading_Shutdown(): worker
-			trampolines free their startup block through the module's
-			allocator after Entry returns.
-	- Module objects (threads, mutexes, conditions, semaphores) come from
-			one internal gp; ThreadJoin / ThreadDetach / the Destroy
-			functions hand them back. Destroying the module while objects
-			are alive leaks them to the memory module's shutdown report.
-	- Join, Detach and the Destroy functions are one-shot: using an already
-			released object is undefined (same rule as a double free).
-	- Mutexes are not recursive: locking twice from one thread is a
-			deadlock. Unlocking a mutex the calling thread does not hold is
-			undefined (same rules as the underlying SRW locks).
-	- Conditions pair with ThreadingMutex only. Wait can wake spuriously;
-			always wait in a predicate loop.
-	- Timeouts are in milliseconds; THREADING_WAIT_INFINITE waits forever.
-	- Failures never crash the process: functions return NULL / false / 0.
-			This module is silent; errors are not routed through the memory
-			module's report sink.
+        Rules
+        ================================================================================
+        - Call Memory_Initialize() first, then Threading_Initialize(), from
+                        the main thread. Threading_Shutdown() before Memory_Shutdown().
+        - Every thread created through this module must have exited (joined or
+                        finished on its own) before Threading_Shutdown(): worker
+                        trampolines free their startup block through the module's
+                        allocator after Entry returns.
+        - Module objects (threads, mutexes, conditions, semaphores) come from
+                        one internal gp; ThreadJoin / ThreadDetach / the Destroy
+                        functions hand them back. Destroying the module while objects
+                        are alive leaks them to the memory module's shutdown report.
+        - Join, Detach and the Destroy functions are one-shot: using an already
+                        released object is undefined (same rule as a double free).
+        - Mutexes are not recursive: locking twice from one thread is a
+                        deadlock. Unlocking a mutex the calling thread does not hold is
+                        undefined (same rules as the underlying SRW locks).
+        - Conditions pair with ThreadingMutex only. Wait can wake spuriously;
+                        always wait in a predicate loop.
+        - Timeouts are in milliseconds; THREADING_WAIT_INFINITE waits forever.
+        - Failures never crash the process: functions return NULL / false / 0.
+                        This module is silent; errors are not routed through the memory
+                        module's report sink.
 
-	Notes
-	================================================================================
-	- Sleep, Yield, CurrentId and GetProcessorCount are plain OS helpers;
-			they need no initialization.
-	- Thread names are best effort (SetThreadDescription, Windows 10
-			1607+); where the OS cannot name threads the name is silently
-			skipped. Names are plain ANSI; non-ASCII bytes map to '?'.
-	- ThreadJoin frees the thread object on success; a timeout leaves it
-			valid so it can be joined again. ThreadDetach releases the
-			object immediately; the thread keeps running and its startup
-			block frees itself.
-	- A once object is a small embeddable value: initialize it in place
-			with THREADING_ONCE_INIT. A false return from the init function
-			resets the once object so a later call runs it again; waiters
-			spin with Yield.
+        Notes
+        ================================================================================
+        - Sleep, Yield, CurrentId and GetProcessorCount are plain OS helpers;
+                        they need no initialization.
+        - Thread names are best effort (SetThreadDescription, Windows 10
+                        1607+); where the OS cannot name threads the name is silently
+                        skipped. Names are plain ANSI; non-ASCII bytes map to '?'.
+        - ThreadJoin frees the thread object on success; a timeout leaves it
+                        valid so it can be joined again. ThreadDetach releases the
+                        object immediately; the thread keeps running and its startup
+                        block frees itself.
+        - A once object is a small embeddable value: initialize it in place
+                        with THREADING_ONCE_INIT. A false return from the init function
+                        resets the once object so a later call runs it again; waiters
+                        block on the OS futex (WaitOnAddress family, resolved at
+                        runtime; spin with Yield where the OS has none).
 
-	Build
-	================================================================================
-	- Part of the Kernel project (Kernel\Threading\Threading.c); include
-			Threading.h and link Kernel.lib / import Kernel.dll.
+        Build
+        ================================================================================
+        - Part of the Kernel project (Kernel\Threading\Threading.c); include
+                        Threading.h and link Kernel.lib / import Kernel.dll.
 */
 
 #include "../Memory/Memory.h"
@@ -56,7 +57,7 @@
 
 typedef struct ThreadingParams
 {
-	STR Name; // optional, copied into memory reports ("threading" when NULL)
+        STR Name; // optional, copied into memory reports ("threading" when NULL)
 } ThreadingParams;
 
 /* Create the module's internal gp allocator and resolve the thread-name
@@ -96,10 +97,10 @@ typedef void (*ThreadingThreadEntry)(void* UserData);
 
 typedef struct ThreadingThreadParams
 {
-	ThreadingThreadEntry Entry; // required
-	void* UserData; // optional, handed to Entry
-	STR Name; // optional debugger name, best effort
-	ISize StackSize; // 0 -> OS default, otherwise the reserve in bytes
+        ThreadingThreadEntry Entry; // required
+        void* UserData; // optional, handed to Entry
+        STR Name; // optional debugger name, best effort
+        ISize StackSize; // 0 -> OS default, otherwise the reserve in bytes
 } ThreadingThreadParams;
 
 typedef struct ThreadingThread ThreadingThread;
@@ -192,7 +193,7 @@ typedef Bool (*ThreadingOnceFn)(void* Param);
 
 typedef struct ThreadingOnce
 {
-	void* volatile State; // internal, leave initialized to THREADING_ONCE_INIT
+        void* volatile State; // internal, leave initialized to THREADING_ONCE_INIT
 } ThreadingOnce;
 
 #define THREADING_ONCE_INIT { NULL }

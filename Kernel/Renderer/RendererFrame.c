@@ -794,19 +794,48 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 Vk.CmdSetViewport(Command, 0, 1, &ShadowViewport);
                 Vk.CmdSetScissor(Command, 0, 1, &ShadowScissor);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
-                Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipeline);
                 {
                         U32 I;
+                        U32 BoundVariant = (U32)-1;
+                        VkDescriptorSet BoundSet = VK_NULL_HANDLE;
 
                         for (I = 0; I < Output->DrawCount; ++I)
                         {
                                 const RendererDraw* Draw = &Output->Draws[I];
                                 VkDeviceSize Offset = 0;
 
+                                if (Draw->Mesh->ShadowVariant != BoundVariant)
+                                {
+                                        Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipelines[Draw->Mesh->ShadowVariant]);
+                                        BoundVariant = Draw->Mesh->ShadowVariant;
+                                }
+                                if (Draw->Mesh->MaterialSet != BoundSet)
+                                {
+                                        if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
+                                        {
+                                                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Draw->Mesh->MaterialSet, 0, NULL);
+                                        }
+                                        BoundSet = Draw->Mesh->MaterialSet;
+                                }
                                 // the vertex push block of the shadow pass is the
                                 // model matrix alone (the first 64 bytes of the
-                                // shared vertex range)
+                                // shared vertex range); the textured cutout variant
+                                // also reads the fragment block's opacity
                                 Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(F32) * 16, Draw->Model);
+                                if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
+                                {
+                                        F32 FragmentPush[8];
+
+                                        FragmentPush[0] = Draw->Mesh->BaseColor[0];
+                                        FragmentPush[1] = Draw->Mesh->BaseColor[1];
+                                        FragmentPush[2] = Draw->Mesh->BaseColor[2];
+                                        FragmentPush[3] = Draw->Mesh->Alpha;
+                                        FragmentPush[4] = Draw->Mesh->Roughness;
+                                        FragmentPush[5] = Draw->Mesh->Metallic;
+                                        FragmentPush[6] = 0.0f;
+                                        FragmentPush[7] = 0.0f;
+                                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * 28, sizeof(F32) * 8, FragmentPush);
+                                }
                                 Vk.CmdBindVertexBuffers(Command, 0, 1, &Draw->Mesh->VertexBuffer.Buffer, &Offset);
                                 Vk.CmdBindIndexBuffer(Command, Draw->Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
                                 Vk.CmdDrawIndexed(Command, Draw->Mesh->IndexCount, 1, 0, 0, 0);
@@ -962,6 +991,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         {
                 U32 I;
                 U32 BoundVariant = (U32)-1;
+                VkDescriptorSet BoundSet = VK_NULL_HANDLE;
 
                 for (I = 0; I < Output->DrawCount; ++I)
                 {
@@ -975,6 +1005,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         {
                                 Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelines[Draw->Mesh->GBufferVariant]);
                                 BoundVariant = Draw->Mesh->GBufferVariant;
+                        }
+                        if (Draw->Mesh->MaterialSet != BoundSet)
+                        {
+                                if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
+                                {
+                                        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Draw->Mesh->MaterialSet, 0, NULL);
+                                }
+                                BoundSet = Draw->Mesh->MaterialSet;
                         }
                         memcpy(VertexPush, Draw->Model, sizeof(F32) * 16);
                         RendererMathNormalMatrix(Normal, Draw->Model);

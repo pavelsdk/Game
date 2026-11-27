@@ -8,7 +8,8 @@
 enum
 {
 	ShaderFlagAlphaTest = 1U << 0,
-	ShaderFlagCount = 1
+	ShaderFlagTextured = 1U << 1,
+	ShaderFlagCount = 2
 };
 
 // Shader ids (manifest order).
@@ -23,4 +24,4 @@ enum
 };
 
 // Largest variant count of a single shader.
-#define SHADER_MAX_VARIANTS 2
+#define SHADER_MAX_VARIANTS 4

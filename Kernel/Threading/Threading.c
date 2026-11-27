@@ -6,23 +6,17 @@
 
 #include "Threading.h"
 
-// WaitOnAddress / WakeByAddressAll need Windows 8 or newer. The version
-// macros make their prototypes visible: a wrong argument count is then a
-// compile error instead of a silent implicit call (which passes garbage in
-// the size and flags registers). The engine targets Windows 8+ anyway
-// (Vulkan drivers ship for it).
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0602
-#endif
-#ifndef WINVER
-#define WINVER 0x0602
-#endif
-
 #include <windows.h>
 #include <string.h>
 
 // Module state
 
+// WaitOnAddress family, resolved at runtime like SetThreadDescription below:
+// some import libraries do not carry the Windows 8 futex exports (LNK2001
+// on WaitOnAddress / WakeByAddressAll), and resolving them through
+// GetProcAddress keeps the module linkable against every SDK.
+typedef BOOL (WINAPI *ThreadingWaitOnAddressFn)(volatile VOID* Address, PVOID CompareAddress, SIZE_T AddressSize, DWORD Milliseconds);
+typedef VOID (WINAPI *ThreadingWakeByAddressFn)(PVOID Address);
 typedef long (*ThreadingSetDescriptionFn)(void* Handle, const U16* Name);
 
 typedef struct ThreadingState
@@ -30,6 +24,8 @@ typedef struct ThreadingState
         volatile long Initialized;
         MemoryGp* Gp;
         ThreadingSetDescriptionFn SetDescription;
+        ThreadingWaitOnAddressFn WaitOnAddress;
+        ThreadingWakeByAddressFn WakeByAddressAll;
 } ThreadingState;
 
 static ThreadingState GlobalThreading;
@@ -94,6 +90,8 @@ Bool Threading_Initialize(const ThreadingParams* Params)
         if (Module)
         {
                 GlobalThreading.SetDescription = (ThreadingSetDescriptionFn)(UPointer)GetProcAddress(Module, "SetThreadDescription");
+                GlobalThreading.WaitOnAddress = (ThreadingWaitOnAddressFn)(UPointer)GetProcAddress(Module, "WaitOnAddress");
+                GlobalThreading.WakeByAddressAll = (ThreadingWakeByAddressFn)(UPointer)GetProcAddress(Module, "WakeByAddressAll");
         }
         GlobalThreading.Initialized = 1;
         return true;
@@ -455,9 +453,19 @@ Bool Threading_OnceCall(ThreadingOnce* Once, ThreadingOnceFn Fn, void* Param)
                 {
                         // another caller is inside Fn: block on the state instead of
                         // spinning - the init function may take arbitrarily long
-                        void* Compare = (void*)ThreadingOnceRunning;
+                        while (Once->State == (void*)ThreadingOnceRunning)
+                        {
+                                if (GlobalThreading.WaitOnAddress != NULL)
+                                {
+                                        void* Compare = (void*)ThreadingOnceRunning;
 
-                        WaitOnAddress(&Once->State, &Compare, sizeof(Compare), INFINITE);
+                                        GlobalThreading.WaitOnAddress(&Once->State, &Compare, sizeof(Compare), INFINITE);
+                                }
+                                else
+                                {
+                                        Threading_Yield(); // pre Windows 8: the futex is unavailable, spin politely
+                                }
+                        }
                         continue;
                 }
                 {
@@ -465,8 +473,10 @@ Bool Threading_OnceCall(ThreadingOnce* Once, ThreadingOnceFn Fn, void* Param)
 
                         InterlockedExchangePointer(&Once->State,
                                 Ok ? (void*)ThreadingOnceDone : (void*)ThreadingOnceIdle);
-                        // the cast only drops volatile for the wake: the value is final here
-                        WakeByAddressAll((void*)&Once->State); // release everyone blocked on it
+                        if (GlobalThreading.WakeByAddressAll != NULL)
+                        {
+                                GlobalThreading.WakeByAddressAll((void*)&Once->State); // release everyone blocked on it
+                        }
                         return Ok;
                 }
         }

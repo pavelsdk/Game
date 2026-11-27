@@ -310,7 +310,7 @@ void RendererMemory_DestroyBuffer(RendererBuffer* Buffer)
         memset(Buffer, 0, sizeof(*Buffer));
 }
 
-Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
+Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, U32 Levels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
 {
         VkImageCreateInfo ImageInfo;
         VkMemoryRequirements Requirements;
@@ -319,7 +319,7 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
         VkResult Result;
         U32 MemoryType;
 
-        if (!GlobalRenderer.Initialized || Out == NULL || Width == 0 || Height == 0)
+        if (!GlobalRenderer.Initialized || Out == NULL || Width == 0 || Height == 0 || Levels == 0)
         {
                 return false;
         }
@@ -332,7 +332,7 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
         ImageInfo.extent.width = Width;
         ImageInfo.extent.height = Height;
         ImageInfo.extent.depth = 1;
-        ImageInfo.mipLevels = 1;
+        ImageInfo.mipLevels = Levels;
         ImageInfo.arrayLayers = 1;
         ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -375,7 +375,7 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
         ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ViewInfo.format = Format;
         ViewInfo.subresourceRange.aspectMask = Aspect;
-        ViewInfo.subresourceRange.levelCount = 1;
+        ViewInfo.subresourceRange.levelCount = Levels;
         ViewInfo.subresourceRange.layerCount = 1;
         Result = Vk.CreateImageView(GlobalRenderer.Device, &ViewInfo, NULL, &Out->View);
         if (Result != VK_SUCCESS)
@@ -387,6 +387,7 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
         Out->Format = Format;
         Out->Width = Width;
         Out->Height = Height;
+        Out->Levels = Levels;
         return true;
 }
 
@@ -418,9 +419,9 @@ void RendererMemory_DestroyImage(RendererImage* Image)
 * command buffer opens with a transfer barrier that makes the copies
 * available to every vertex, index and shader read of the frame, whatever
 * the submission boundaries. RendererFrame_SignalFence waits the pending
-* batch before it reuses the upload command buffer as its scratch. */
-
-static Bool RendererUploadPending;
+* batch before it reuses the upload command buffer as its scratch. The
+* flag lives in the module state: the texture upload path
+* (RendererTexture.c) shares the same staging machinery. */
 
 // A lost device can leave a fence unsignaled forever, so the wait is
 // bounded: on a timeout the device idle call surfaces VK_ERROR_DEVICE_LOST
@@ -454,7 +455,7 @@ static Bool RendererMemory_WaitUploadFence()
 
 Bool RendererMemory_WaitPendingUpload()
 {
-        if (!RendererUploadPending)
+        if (!GlobalRenderer.UploadPending)
         {
                 return true;
         }
@@ -462,7 +463,7 @@ Bool RendererMemory_WaitPendingUpload()
         {
                 return false;
         }
-        RendererUploadPending = false;
+        GlobalRenderer.UploadPending = false;
         return true;
 }
 
@@ -472,7 +473,7 @@ Bool RendererMemory_WaitPendingUpload()
 // batch, if any, must finish first: the scratch command buffer below is the
 // upload command buffer.
 
-static Bool RendererMemory_SignalUploadFence()
+Bool RendererMemory_SignalUploadFence()
 {
         VkCommandBufferBeginInfo BeginInfo;
         VkSubmitInfo SubmitInfo;
@@ -498,9 +499,9 @@ static Bool RendererMemory_SignalUploadFence()
         SubmitInfo.commandBufferCount = 1;
         SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
         Result = Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence);
-        RendererUploadPending = true; // the empty batch holds the fence until the next wait
+        GlobalRenderer.UploadPending = true; // the empty batch holds the fence until the next wait
         Vk.DeviceWaitIdle(GlobalRenderer.Device); // the scratch command buffer must not stay pending
-        RendererUploadPending = false; // the idle device retired it
+        GlobalRenderer.UploadPending = false; // the idle device retired it
         return Result == VK_SUCCESS;
 }
 
@@ -608,7 +609,7 @@ Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count
                         RendererMemory_SignalUploadFence();
                         return false;
                 }
-                RendererUploadPending = true; // retired by the next wait, the frame barrier covers the reads
+                GlobalRenderer.UploadPending = true; // retired by the next wait, the frame barrier covers the reads
                 if (!More && Total > 0)
                 {
                         return false; // unreachable: guards a stuck accounting bug from looping forever
@@ -628,13 +629,21 @@ Bool RendererMemory_Upload(const RendererBuffer* Dst, VkDeviceSize DstOffset, co
         return RendererMemory_UploadRegions(&Region, 1);
 }
 
-// Deferred mesh destruction
+// Deferred destruction
 
-// A destroyed mesh's buffers may still be referenced by the frame submissions
-// that are in flight. Instead of a full device stall per mesh, the deletion
+// A destroyed mesh or texture may still be referenced by the frame submissions
+// that are in flight. Instead of a full device stall per object, the deletion
 // is queued with a mark per live output (its submission serial at the queue
 // moment) and retired once every output's frame slot fence waits advanced
-// past it - see the CompletedSerial tracking in RendererFrame.c.
+// past it - see the CompletedSerial tracking in RendererFrame.c. A mesh entry
+// also retires its material descriptor set back into its pool, a texture
+// entry the image and its view.
+
+enum
+{
+        RendererDeferredKindMesh = 0,
+        RendererDeferredKindTexture = 1
+};
 
 typedef struct RendererDeferredMark
 {
@@ -644,9 +653,13 @@ typedef struct RendererDeferredMark
 
 struct RendererDeferredDelete
 {
-        RendererBuffer Buffers[2]; // index buffer, vertex buffer
-        void* Memory; // the RendererMesh allocation
         RendererDeferredDelete* Next;
+        U32 Kind; // RendererDeferredKindMesh or RendererDeferredKindTexture
+        RendererBuffer Buffers[2]; // mesh: index buffer, vertex buffer
+        void* Memory; // the RendererMesh or RendererTexture allocation
+        RendererDescriptorPool* SetPool; // mesh: the material set pool, NULL when untextured
+        VkDescriptorSet Set; // mesh: the material set, VK_NULL_HANDLE when untextured
+        RendererImage Image; // texture: the image and its view
         U32 MarkCount;
         RendererDeferredMark Marks[1];
 };
@@ -667,9 +680,21 @@ static Bool RendererMemory_DeferredReady(RendererDeferredDelete* Entry)
 
 static void RendererMemory_RetireDeferred(RendererDeferredDelete* Entry)
 {
-        RendererMemory_DestroyBuffer(&Entry->Buffers[0]);
-        RendererMemory_DestroyBuffer(&Entry->Buffers[1]);
-        MemoryGp_Free(GlobalRenderer.Gp, Entry->Memory);
+        if (Entry->Kind == RendererDeferredKindMesh)
+        {
+                RendererMemory_DestroyBuffer(&Entry->Buffers[0]);
+                RendererMemory_DestroyBuffer(&Entry->Buffers[1]);
+                if (Entry->Set != VK_NULL_HANDLE)
+                {
+                        RendererTexture_FreeMaterialSet(Entry->SetPool, Entry->Set);
+                }
+                MemoryGp_Free(GlobalRenderer.Gp, Entry->Memory);
+        }
+        else
+        {
+                RendererMemory_DestroyImage(&Entry->Image);
+                MemoryGp_Free(GlobalRenderer.Gp, Entry->Memory);
+        }
         MemoryGp_Free(GlobalRenderer.Gp, Entry);
 }
 
@@ -695,15 +720,63 @@ void RendererMemory_DeferMesh(RendererMesh* Mesh)
         {
                 // the queue allocation failed: fall back to the full stall, slow but correct
                 Vk.DeviceWaitIdle(GlobalRenderer.Device);
+                if (Mesh->MaterialSet != VK_NULL_HANDLE)
+                {
+                        RendererTexture_FreeMaterialSet(Mesh->MaterialPool, Mesh->MaterialSet);
+                }
                 RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                 RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
                 MemoryGp_Free(GlobalRenderer.Gp, Mesh);
                 return;
         }
         memset(Entry, 0, (USize)Size);
+        Entry->Kind = RendererDeferredKindMesh;
         Entry->Buffers[0] = Mesh->IndexBuffer;
         Entry->Buffers[1] = Mesh->VertexBuffer;
         Entry->Memory = Mesh;
+        Entry->SetPool = Mesh->MaterialPool;
+        Entry->Set = Mesh->MaterialSet;
+        Entry->MarkCount = Count;
+        for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
+        {
+                Entry->Marks[I].Output = Output;
+                Entry->Marks[I].Serial = Output->SubmissionSerial;
+                ++I;
+        }
+        Entry->Next = GlobalRenderer.DeferredDeletes;
+        GlobalRenderer.DeferredDeletes = Entry;
+}
+
+void RendererMemory_DeferTexture(RendererTexture* Texture)
+{
+        RendererDeferredDelete* Entry;
+        RendererOutput* Output;
+        ISize Size;
+        U32 Count = 0;
+        U32 I = 0;
+
+        if (Texture == NULL)
+        {
+                return;
+        }
+        for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
+        {
+                ++Count;
+        }
+        Size = (ISize)sizeof(RendererDeferredDelete) + (ISize)(Count > 0 ? Count - 1 : 0) * (ISize)sizeof(RendererDeferredMark);
+        Entry = (RendererDeferredDelete*)MemoryGp_Alloc(GlobalRenderer.Gp, Size, MemoryTagRenderer);
+        if (Entry == NULL)
+        {
+                // the queue allocation failed: fall back to the full stall, slow but correct
+                Vk.DeviceWaitIdle(GlobalRenderer.Device);
+                RendererMemory_DestroyImage(&Texture->Image);
+                MemoryGp_Free(GlobalRenderer.Gp, Texture);
+                return;
+        }
+        memset(Entry, 0, (USize)Size);
+        Entry->Kind = RendererDeferredKindTexture;
+        Entry->Memory = Texture;
+        Entry->Image = Texture->Image;
         Entry->MarkCount = Count;
         for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
         {
@@ -770,7 +843,9 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         RendererMesh* Mesh;
         VkDeviceSize VertexSize;
         VkDeviceSize IndexSize;
+        ShaderFlags Flags;
         U32 GBufferVariant;
+        U32 ShadowVariant;
 
         if (!GlobalRenderer.Initialized || Params == NULL
                 || Params->Vertices == NULL || Params->VertexCount == 0
@@ -778,10 +853,19 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         {
                 return NULL;
         }
-        GBufferVariant = Shaders_ResolveVariantIndex(ShaderGBuffer, Params->Flags);
-        if (GBufferVariant == (U32)-1)
+        // a textured material binds the material set: the Textured flag rides
+        // along with any texture handle, the caller does not need to set it
+        Flags = Params->Flags;
+        if (Params->BaseColorTexture != NULL || Params->NormalTexture != NULL
+                || Params->RoughnessMetallicTexture != NULL)
         {
-                return NULL; // the masked flags match no compiled G-buffer variant
+                Flags |= ShaderFlagTextured;
+        }
+        GBufferVariant = Shaders_ResolveVariantIndex(ShaderGBuffer, Flags);
+        ShadowVariant = Shaders_ResolveVariantIndex(ShaderShadow, Flags);
+        if (GBufferVariant == (U32)-1 || ShadowVariant == (U32)-1)
+        {
+                return NULL; // the masked flags match no compiled variant
         }
         Mesh = (RendererMesh*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)sizeof(RendererMesh), MemoryTagRenderer);
         if (Mesh == NULL)
@@ -854,8 +938,18 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         Mesh->Roughness = Params->Roughness <= 0.0f ? 0.5f : (Params->Roughness > 1.0f ? 1.0f : Params->Roughness);
         Mesh->Metallic = Params->Metallic < 0.0f ? 0.0f : (Params->Metallic > 1.0f ? 1.0f : Params->Metallic);
         Mesh->Alpha = Params->Alpha <= 0.0f ? 1.0f : (Params->Alpha > 1.0f ? 1.0f : Params->Alpha);
-        Mesh->Flags = Params->Flags;
+        Mesh->Flags = Flags;
         Mesh->GBufferVariant = GBufferVariant;
+        Mesh->ShadowVariant = ShadowVariant;
+        if ((Flags & ShaderFlagTextured) != 0
+                && !RendererTexture_CreateMaterialSet(Params->BaseColorTexture, Params->NormalTexture,
+                        Params->RoughnessMetallicTexture, &Mesh->MaterialSet, &Mesh->MaterialPool))
+        {
+                RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
+                RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
+                MemoryGp_Free(GlobalRenderer.Gp, Mesh);
+                return NULL; // a textured material without its descriptor set cannot render
+        }
         return Mesh;
 }
 

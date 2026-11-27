@@ -42,13 +42,21 @@
                         in memory; every other table references them by index. Vertex
                         blobs are 16-byte aligned in the file, so the loader points the
                         renderer straight at the mapped file image.
+        - The module gp is created with a 1 GiB large-object arena: the load path
+                        and the builder allocate whole map images, which the default
+                        64 MiB gp arenas cannot serve.
         - Materials are shared the Source way: a map has few materials and
                         many meshes, so the material parameters live in their own
                         table and every mesh references one by index. One renderer
-                        mesh maps to exactly one map material. A material also carries
+                        mesh maps to exactly one map material. A material carries
                         three optional texture paths (diffuse, normal, packed
-                        roughness-metallic); the renderer cannot sample them yet, but
-                        the format and the runtime tables are ready for it.
+                        roughness-metallic); the finalize uploads them (decoded
+                        with stb_image, deduplicated by path across the whole map)
+                        into renderer textures the meshes bind: the textured
+                        G-buffer variant samples them with the flat factors on
+                        top, missing slots shade by factor alone. A texture
+                        file that is missing or fails to decode fails the load
+                        with the path in the error.
         - Entities and triggers carry key/value properties (Source style):
                         the engine stores and reports them, the game logic interprets
                         them. Triggers additionally keep the Data shortcut string for
@@ -64,13 +72,14 @@
                         data for the game. The engine built-in materials
                         (Map_FindBuiltInMaterial, e.g. "engine/nodraw" - the Source
                         NODRAW: solid for queries and ray casts, never rendered)
-                        cover the texture side until the renderer samples textures.
+                        cover the untextured fallback look.
         - The async pipeline: the worker thread reads the file, validates it and
                         builds the BVH (it touches only the memory, threading and file
-                        system modules, all documented thread safe). MapJob_Finalize then
-                        uploads the meshes on the main thread (RendererMesh_Create blocks
-                        per mesh) and releases the file image. Map_Load is the same
-                        pipeline run inline.
+                        system modules, all documented thread safe). MapJob_Finalize
+                        then uploads the material textures and the meshes on the
+                        main thread (RendererTexture_Create and RendererMesh_Create
+                        block per resource) and releases the file image. Map_Load is
+                        the same pipeline run inline.
         - Entity world bounds are exact: computed at load by transforming every
                         vertex of the entity's mesh. The BVH is a median-split binary tree
                         over those bounds and is rebuilt at load time; queries are the box
@@ -108,6 +117,11 @@
 
 // Longest path (or string) the module copies into its own storage.
 #define MAP_MAX_STRING 264
+
+/* Large-object arena of the module gp: the load path and the builder hold
+* whole map images (the .pmap file image, the builder mesh copies, the
+* serialized save buffer), which the default 64 MiB gp arena cannot serve. */
+#define MAP_GP_LARGE_ARENA_BYTES ((ISize)1024 * 1024 * 1024)
 
 /* Engine material flags, stored beside the ShaderFlag* bits in the Flags
 * field of a material (the renderer masks Flags down to the shader bits it
@@ -234,6 +248,9 @@ typedef struct MapMaterialInfo
         STR Diffuse; // texture path, "" when absent
         STR Normal; // texture path, "" when absent
         STR RoughnessMetallic; // texture path, "" when absent
+        RendererTexture* DiffuseTexture; // uploaded texture, NULL when absent or before the finalize
+        RendererTexture* NormalTexture;
+        RendererTexture* RoughnessMetallicTexture;
 } MapMaterialInfo;
 
 // Entity as the engine sees it after a load.

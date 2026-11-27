@@ -42,7 +42,13 @@
                         cluster grid; (3) a compute lighting pass reads the G-buffer and
                         evaluates the lights of the pixel's cluster (GGX + Lambert) into an
                         RGBA16F HDR image; (4) a fullscreen pass tone-maps (ACES filmic)
-                        into the swapchain image.
+                        into the swapchain image. Textured meshes run the Textured
+                        G-buffer variant: it samples the material's base color (sRGB),
+                        normal (tangent space, mapped through a screen-space derivative
+                        TBN - the vertex format carries no tangents) and packed
+                        roughness/metallic (g/b) textures, multiplying the flat
+                        factors on top; the sun shadow pass carries a matching cutout
+                        variant that samples the base color alpha.
         - The cluster grid is ClusterX x ClusterY x RENDERER_CLUSTER_SLICES with
                         16 pixel tiles and a logarithmic depth split between the camera
                         near and far planes. The cluster bounding boxes are derived
@@ -58,7 +64,13 @@
                         indices are U32. Mesh uploads run through a 16 MiB staging buffer
                         (tiled in chunks for larger meshes, the vertex and index data
                         share one submit-and-wait cycle) and block until the copy
-                        finishes; create meshes at load time, not per frame.
+                        finishes; create meshes at load time, not per frame. Texture
+                        uploads share the same staging machinery (row chunks) and the
+                        same submit-without-a-wait contract; a texture's mip chain is
+                        blitted on the device into VK_IMAGE_USAGE_TRANSFER_SRC + DST
+                        images, so no CPU resize pass exists. Textures must be created
+                        before the meshes that bind them (mesh creation binds the
+                        material set) and destroyed after those meshes are gone.
         - RendererMesh_Destroy does not stall the device: the buffers retire
                         a few frames later, once every submission that was in flight
                         at the destroy call has finished (keyed to the frame slot
@@ -66,6 +78,16 @@
         - Each buffer and image owns one dedicated VkDeviceMemory (no suballocation
                         v1); the module never reserves device memory beyond the resources
                         the caller creates.
+        - Textures: one shared sampler (REPEAT for tileable PBR sets, linear +
+                        mip-linear, anisotropy when the adapter supports it, capped at
+                        16x), one module-level descriptor set layout (set 1 of the
+                        G-buffer and shadow pipelines: base color / normal / packed
+                        roughness-metallic) and a pool chain that grows a chunk every
+                        256 textured meshes. The 1x1 module defaults (white, flat
+                        normal) fill the slots a material leaves empty, so partially
+                        textured materials shade their missing channels by factor. A
+                        textured mesh keeps its descriptor set until the deferred
+                        delete retires it with the buffers.
         - The Vulkan loader (vulkan-1.dll) is resolved dynamically at
                         Renderer_Initialize; nothing is linked against vulkan-1.lib and the
                         process runs on any machine with the Vulkan runtime (Windows 10+).
@@ -195,7 +217,10 @@ typedef struct RendererAdapter
 
 void Renderer_GetAdapter(RendererAdapter* Out);
 
-// Meshes (device-local vertex/index buffers plus inline material values)
+// Meshes (device-local vertex/index buffers plus inline material values) and
+// textures (sampled material images)
+
+typedef struct RendererTexture RendererTexture; // opaque, completed below
 
 typedef struct RendererMeshParams
 {
@@ -208,18 +233,51 @@ typedef struct RendererMeshParams
         F32 Metallic; // 0..1, clamped, default 0 when zero
         ShaderFlags Flags; // ShaderFlag* bits; masked to the flags the G-buffer shader supports
         F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
+        RendererTexture* BaseColorTexture; // optional, sRGB albedo + alpha, multiplied with BaseColor
+        RendererTexture* NormalTexture; // optional, tangent space normal map (glTF +Y up)
+        RendererTexture* RoughnessMetallicTexture; // optional, g roughness, b metallic, multiplied with the factors
 } RendererMeshParams;
 
 /* Upload the vertex and index data (a synchronous staging copy that blocks
 * until the transfer finished) and return the mesh object, or NULL before
 * initialization, on a bad/failed upload, or when the flags (masked to the
-* flags the G-buffer shader supports) match no compiled variant. */
+* flags the G-buffer shader supports) match no compiled variant. Any texture
+* handle adds the Textured flag automatically: the mesh then renders through
+* the textured G-buffer and shadow variants, which sample the bound
+* textures and multiply the flat factors on top; the module's 1x1 defaults
+* fill the slots left NULL, so a texture-less slot shades by factor alone. */
 typedef struct RendererMesh RendererMesh;
 
 RendererMesh* RendererMesh_Create(const RendererMeshParams* Params);
 
 // Destroy the buffers and return the object. NULL-safe.
 void RendererMesh_Destroy(RendererMesh* Mesh);
+
+// Textures (sampled material images, 8 bit RGBA)
+
+/* One texture to upload. Pixels is Width * Height tightly packed RGBA8
+* rows. Srgb picks R8G8B8A8_SRGB (base color images, the sampler decodes to
+* linear) over R8G8B8A8_UNORM (normal maps, packed roughness/metallic).
+* Mipmaps generates the full mip chain on the device (blit chain) after the
+* level 0 upload, so distant surfaces filter cleanly. */
+typedef struct RendererTextureParams
+{
+        const void* Pixels; // required, Width * Height * 4 bytes
+        U32 Width; // required, > 0
+        U32 Height; // required, > 0
+        Bool Srgb; // true: R8G8B8A8_SRGB (color textures), false: UNORM (data textures)
+        Bool Mipmaps; // true: device generated full mip chain
+} RendererTextureParams;
+
+/* Upload the pixels (a synchronous staging upload in row chunks, submitted
+* without a wait exactly like mesh uploads) and return the texture object,
+* or NULL before initialization, on a bad input or a failed upload. */
+RendererTexture* RendererTexture_Create(const RendererTextureParams* Params);
+
+/* Destroy the image and return the object (retired with the frame fences,
+* no device stall). Textures must outlive the meshes that sample them: the
+* map module guarantees it by destroying its meshes first. NULL-safe. */
+void RendererTexture_Destroy(RendererTexture* Texture);
 
 // Per-frame values
 

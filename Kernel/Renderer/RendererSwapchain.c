@@ -255,13 +255,13 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 return false;
         }
 
-        if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, GlobalRenderer.AlbedoFormat,
+        if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, 1, GlobalRenderer.AlbedoFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-                || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, 1, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-                || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
+                || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, 1, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
-                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.HdrFormat,
+                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, 1, GlobalRenderer.HdrFormat,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
         {
                 RendererSwapchain_DestroyTargets(Output);

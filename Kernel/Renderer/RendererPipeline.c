@@ -292,6 +292,7 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 {
         VkPushConstantRange PushRanges[2];
+        VkDescriptorSetLayout GBufferSets[2];
         VkDescriptorSetLayout LightingSets[2];
         VkPipelineLayoutCreateInfo Info;
 
@@ -311,8 +312,10 @@ static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
         PushRanges[1].size = sizeof(F32) * 8; // base color (4) + material params (4)
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        Info.setLayoutCount = 1;
-        Info.pSetLayouts = &Output->FrameSetLayout;
+        Info.setLayoutCount = 2; // set 0 frame uniform, set 1 the material textures of textured meshes
+        GBufferSets[0] = Output->FrameSetLayout;
+        GBufferSets[1] = GlobalRenderer.MaterialSetLayout;
+        Info.pSetLayouts = GBufferSets;
         Info.pushConstantRangeCount = 2;
         Info.pPushConstantRanges = PushRanges;
         if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->GBufferPipelineLayout) != VK_SUCCESS)
@@ -542,9 +545,8 @@ static Bool RendererPipeline_CreateCompositionPipeline(RendererOutput* Output, V
  * depth pass consumes no other attribute), no color attachments, reusing
  * the G-buffer pipeline layout (its vertex push range covers the model
  * matrix the shadow pass pushes). */
-static Bool RendererPipeline_CreateShadowPipeline(RendererOutput* Output, const VkPipelineVertexInputStateCreateInfo* VertexInput, const VkPipelineInputAssemblyStateCreateInfo* InputAssembly, const VkPipelineViewportStateCreateInfo* ViewportState, const VkPipelineRasterizationStateCreateInfo* Rasterization, const VkPipelineMultisampleStateCreateInfo* Multisample, const VkPipelineDepthStencilStateCreateInfo* DepthStencil, const VkPipelineDynamicStateCreateInfo* DynamicState)
+static Bool RendererPipeline_CreateShadowPipeline(RendererOutput* Output, const ShaderVariantInfo* Variant, const VkPipelineVertexInputStateCreateInfo* VertexInput, const VkPipelineInputAssemblyStateCreateInfo* InputAssembly, const VkPipelineViewportStateCreateInfo* ViewportState, const VkPipelineRasterizationStateCreateInfo* Rasterization, const VkPipelineMultisampleStateCreateInfo* Multisample, const VkPipelineDepthStencilStateCreateInfo* DepthStencil, const VkPipelineDynamicStateCreateInfo* DynamicState, VkPipeline* Out)
 {
-        ShaderVariantInfo Variant;
         VkPipelineShaderStageCreateInfo Stages[2];
         VkPipelineRenderingCreateInfo RenderingInfo;
         VkPipelineColorBlendStateCreateInfo ColorBlend;
@@ -552,12 +554,8 @@ static Bool RendererPipeline_CreateShadowPipeline(RendererOutput* Output, const 
         VkShaderModule Modules[2];
         VkResult Result;
 
-        if (!Shaders_GetVariantByIndex(ShaderShadow, 0, &Variant))
-        {
-                return false;
-        }
-        Modules[0] = RendererCore_CreateShaderModule(Variant.Stages[ShaderStageVertex]);
-        Modules[1] = RendererCore_CreateShaderModule(Variant.Stages[ShaderStageFragment]);
+        Modules[0] = RendererCore_CreateShaderModule(Variant->Stages[ShaderStageVertex]);
+        Modules[1] = RendererCore_CreateShaderModule(Variant->Stages[ShaderStageFragment]);
         if (Modules[0] == VK_NULL_HANDLE || Modules[1] == VK_NULL_HANDLE)
         {
                 Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[0], NULL);
@@ -596,7 +594,7 @@ static Bool RendererPipeline_CreateShadowPipeline(RendererOutput* Output, const 
         GraphicsInfo.pDynamicState = DynamicState;
         GraphicsInfo.layout = Output->GBufferPipelineLayout;
         GraphicsInfo.renderPass = VK_NULL_HANDLE;
-        Result = Vk.CreateGraphicsPipelines(GlobalRenderer.Device, GlobalRenderer.PipelineCache, 1, &GraphicsInfo, NULL, &Output->ShadowPipeline);
+        Result = Vk.CreateGraphicsPipelines(GlobalRenderer.Device, GlobalRenderer.PipelineCache, 1, &GraphicsInfo, NULL, Out);
         Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[0], NULL);
         Vk.DestroyShaderModule(GlobalRenderer.Device, Modules[1], NULL);
         return Result == VK_SUCCESS;
@@ -737,14 +735,24 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
                 RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->LightingPipeline, "clustered deferred lighting");
         }
 
-        // Sun shadow pipeline (depth only, one cascade)
-        if (Success && !RendererPipeline_CreateShadowPipeline(Output, &ShadowVertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &DynamicState))
+        // Sun shadow pipelines, one per compiled shadow variant (the textured
+        // one samples the base color alpha so cutouts cast perforated shadows;
+        // it consumes the full vertex format for the uv)
+        for (I = 0; Success && I < Shaders_GetVariantCount(ShaderShadow); ++I)
         {
-                Success = false;
-        }
-        else if (Success)
-        {
-                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->ShadowPipeline, "sun shadow depth");
+                C8 Name[48];
+
+                if (!Shaders_GetVariantByIndex(ShaderShadow, I, &Variant)
+                        || !RendererPipeline_CreateShadowPipeline(Output, &Variant,
+                                (Variant.Flags & ShaderFlagTextured) != 0 ? &VertexInput : &ShadowVertexInput,
+                                &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &DynamicState,
+                                &Output->ShadowPipelines[I]))
+                {
+                        Success = false;
+                        break;
+                }
+                snprintf(Name, sizeof(Name), "sun shadow depth (flags 0x%x)", (unsigned)Variant.Flags);
+                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->ShadowPipelines[I], Name);
         }
 
         // Composition pipeline for the current swapchain format
@@ -770,7 +778,7 @@ Bool RendererPipeline_CreateStaticObjects(RendererOutput* Output)
         // the shadow map is size independent: one cascade, fixed resolution.
         // The view samples depth only (the D24S8 fallback's stencil stays out);
         // the frame barriers carry both aspects.
-        if (!RendererMemory_CreateImage(&Output->Shadow, RENDERER_SHADOW_SIZE, RENDERER_SHADOW_SIZE, GlobalRenderer.DepthFormat,
+        if (!RendererMemory_CreateImage(&Output->Shadow, RENDERER_SHADOW_SIZE, RENDERER_SHADOW_SIZE, 1, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
         {
                 return false;
@@ -797,14 +805,17 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
                 Vk.DestroyPipeline(GlobalRenderer.Device, Output->GBufferPipelines[I], NULL);
                 Output->GBufferPipelines[I] = VK_NULL_HANDLE;
         }
+        for (I = 0; I < SHADER_MAX_VARIANTS; ++I)
+        {
+                Vk.DestroyPipeline(GlobalRenderer.Device, Output->ShadowPipelines[I], NULL);
+                Output->ShadowPipelines[I] = VK_NULL_HANDLE;
+        }
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->CompositionPipeline, NULL);
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->LightingPipeline, NULL);
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->BinningPipeline, NULL);
-        Vk.DestroyPipeline(GlobalRenderer.Device, Output->ShadowPipeline, NULL);
         Output->CompositionPipeline = VK_NULL_HANDLE;
         Output->LightingPipeline = VK_NULL_HANDLE;
         Output->BinningPipeline = VK_NULL_HANDLE;
-        Output->ShadowPipeline = VK_NULL_HANDLE;
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->CompositionPipelineLayout, NULL);
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->LightingPipelineLayout, NULL);
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->GBufferPipelineLayout, NULL);

@@ -342,6 +342,7 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                                 MapLoad_DestroyMap(MapData);
                                 return NULL;
                         }
+                        memset(&MapData->Materials[I], 0, sizeof(MapData->Materials[I])); // the texture handles upload later
                         MapData->Materials[I].Name = File.Name;
                         MapData->Materials[I].Diffuse = File.Diffuse;
                         MapData->Materials[I].Normal = File.Normal;

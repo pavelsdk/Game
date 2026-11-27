@@ -26,6 +26,9 @@ Bool Map_Initialize(const MapParams* Params)
         }
         memset(&GpParams, 0, sizeof(GpParams));
         GpParams.Name = (Params && Params->Name) ? Params->Name : "map";
+        // the gp must serve whole map images (the .pmap file image, the builder
+        // mesh copies, the serialized save buffer of real world scenes)
+        GpParams.LargeArenaSize = MAP_GP_LARGE_ARENA_BYTES;
         GlobalMap.Gp = MemoryGp_Create(&GpParams);
         if (GlobalMap.Gp == NULL)
         {
@@ -286,6 +289,9 @@ Bool Map_GetMaterial(const Map* MapData, U32 Index, MapMaterialInfo* Out)
         Out->Diffuse = MapGetString(MapData, MapData->Materials[Index].Diffuse);
         Out->Normal = MapGetString(MapData, MapData->Materials[Index].Normal);
         Out->RoughnessMetallic = MapGetString(MapData, MapData->Materials[Index].RoughnessMetallic);
+        Out->DiffuseTexture = MapData->Materials[Index].DiffuseTexture;
+        Out->NormalTexture = MapData->Materials[Index].NormalTexture;
+        Out->RoughnessMetallicTexture = MapData->Materials[Index].RoughnessMetallicTexture;
         return true;
 }
 

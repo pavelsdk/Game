@@ -5,8 +5,13 @@
 // RGBA8 - half the RGBA16F it replaced - with xy the octahedral normal, z
 // roughness and w metallic (the same 8-bit precision the Source engines
 // shipped for years; bump the format to RGBA16 if banding ever shows).
-// SHADER_ALPHA_TEST (ShaderFlagAlphaTest): cutout transparency from the push
-// constant alpha below 0.5.
+// SHADER_ALPHA_TEST (ShaderFlagAlphaTest): cutout transparency below the
+// 0.5 opacity threshold.
+// SHADER_TEXTURED (ShaderFlagTextured): the material set (set 1) binds the
+// base color (sRGB), normal (tangent space, glTF +Y up) and packed
+// roughness/metallic (g roughness, b metallic) textures; the flat factors
+// multiply the samples, and the module defaults (white, flat normal, unit
+// roughness/metallic) fill the slots a material leaves empty.
 
 // The whole declared block, not just the members read, must sit inside the
 // fragment range [112, 144): explicit offsets place it after the vertex
@@ -19,6 +24,12 @@ layout(push_constant) uniform PushData
 
 layout(location = 0) in vec3 InNormal;
 layout(location = 1) in vec2 InUv;
+#ifdef SHADER_TEXTURED
+layout(location = 2) in vec3 InViewPosition;
+layout(set = 1, binding = 0) uniform sampler2D BaseColorTexture;
+layout(set = 1, binding = 1) uniform sampler2D NormalTexture;
+layout(set = 1, binding = 2) uniform sampler2D RoughnessMetallicTexture;
+#endif
 
 layout(location = 0) out vec4 OutAlbedo; // rgb albedo, a metallic
 layout(location = 1) out vec4 OutNormalRoughness; // xy octahedral normal, z roughness, w metallic
@@ -29,17 +40,51 @@ vec2 OctWrap(vec2 V)
         return (1.0 - abs(V.yx)) * Sign;
 }
 
+#ifdef SHADER_TEXTURED
+/* Tangent space from the screen space derivatives of the view position and
+* the uv (the vertex format carries no tangents): the classic derivative
+* frame, so normal maps shade every mesh without imported tangents. */
+vec3 PerturbNormal(vec3 Normal, vec3 ViewPosition, vec2 Uv, vec3 MapNormal)
+{
+        vec3 PositionX = dFdx(ViewPosition);
+        vec3 PositionY = dFdy(ViewPosition);
+        vec2 UvX = dFdx(Uv);
+        vec2 UvY = dFdy(Uv);
+        vec3 PerpendicularY = cross(PositionY, Normal);
+        vec3 PerpendicularX = cross(Normal, PositionX);
+        vec3 Tangent = PerpendicularY * UvX.x + PerpendicularX * UvY.x;
+        vec3 Bitangent = PerpendicularY * UvX.y + PerpendicularX * UvY.y;
+        float Det = max(dot(Tangent, Tangent), dot(Bitangent, Bitangent));
+        float Scale = Det == 0.0 ? 0.0 : (gl_FrontFacing ? 1.0 : -1.0) * inversesqrt(Det);
+
+        return normalize(Tangent * (MapNormal.x * Scale) + Bitangent * (MapNormal.y * Scale) + Normal * MapNormal.z);
+}
+#endif
+
 void main()
 {
+        vec3 Normal = normalize(InNormal);
+        vec3 Albedo = Push.BaseColor.rgb;
+        vec2 RoughnessMetallic = Push.MaterialParams.xy;
+        float Opacity = Push.BaseColor.a;
+#ifdef SHADER_TEXTURED
+        vec4 BaseColorSample = texture(BaseColorTexture, InUv);
+        vec2 PackedSample = texture(RoughnessMetallicTexture, InUv).gb;
+        vec3 MapNormal = normalize(texture(NormalTexture, InUv).xyz * 2.0 - 1.0);
+
+        Albedo *= BaseColorSample.rgb;
+        Opacity *= BaseColorSample.a;
+        RoughnessMetallic *= PackedSample;
+        Normal = PerturbNormal(Normal, InViewPosition, InUv, MapNormal);
+#endif
 #ifdef SHADER_ALPHA_TEST
-        if (Push.BaseColor.a < 0.5)
+        if (Opacity < 0.5)
         {
                 discard;
         }
 #endif
-        vec3 Normal = normalize(InNormal);
         Normal /= abs(Normal.x) + abs(Normal.y) + abs(Normal.z);
         vec2 Oct = Normal.z >= 0.0 ? Normal.xy : OctWrap(Normal.xy);
-        OutAlbedo = vec4(Push.BaseColor.rgb, Push.MaterialParams.y);
-        OutNormalRoughness = vec4(Oct * 0.5 + 0.5, Push.MaterialParams.x, Push.MaterialParams.y);
+        OutAlbedo = vec4(Albedo, RoughnessMetallic.y);
+        OutNormalRoughness = vec4(Oct * 0.5 + 0.5, RoughnessMetallic.x, RoughnessMetallic.y);
 }

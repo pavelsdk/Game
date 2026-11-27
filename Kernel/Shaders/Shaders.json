@@ -1,6 +1,7 @@
 {
     "Flags": [
-        "AlphaTest"
+        "AlphaTest",
+        "Textured"
     ],
     "Shaders": [
         {
@@ -9,7 +10,9 @@
             "Fragment": "GBuffer.frag",
             "Variants": [
                 "",
-                "AlphaTest"
+                "AlphaTest",
+                "Textured",
+                "AlphaTest Textured"
             ]
         },
         {
@@ -39,7 +42,8 @@
             "Vertex": "Shadow.vert",
             "Fragment": "Shadow.frag",
             "Variants": [
-                ""
+                "",
+                "Textured"
             ]
         }
     ]

@@ -64,6 +64,9 @@ typedef struct MapMaterialData
         F32 Roughness;
         F32 Metallic;
         F32 Alpha;
+        RendererTexture* DiffuseTexture; // uploaded by the finalize, NULL when absent or failed
+        RendererTexture* NormalTexture;
+        RendererTexture* RoughnessMetallicTexture;
 } MapMaterialData;
 
 typedef struct MapMeshData

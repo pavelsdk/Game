@@ -220,6 +220,10 @@ static Bool RendererCore_PickPhysicalDevice()
                 GlobalRenderer.PhysicalDevice = Devices[I];
                 GlobalRenderer.TimestampsSupported = GlobalRenderer.TimestampValidBits != 0;
                 GlobalRenderer.TimestampPeriod = (F32)Properties.limits.timestampPeriod;
+                // optional today: the shared material sampler filters anisotropically
+                GlobalRenderer.SamplerAnisotropy = Features2.features.samplerAnisotropy ? true : false;
+                GlobalRenderer.MaxAnisotropy = Properties.limits.maxSamplerAnisotropy < 16.0f
+                        ? Properties.limits.maxSamplerAnisotropy : 16.0f;
                 if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         || !RendererCore_FormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                 {
@@ -350,6 +354,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         VkInstanceCreateInfo InstanceInfo;
         VkDebugUtilsMessengerCreateInfoEXT DebugInfo;
         VkPhysicalDeviceVulkan13Features Features13;
+        VkPhysicalDeviceFeatures2 DeviceFeatures; // chained only when the adapter filters anisotropically
         VkDeviceQueueCreateInfo QueueInfo;
         VkDeviceCreateInfo DeviceInfo;
         VkCommandPoolCreateInfo PoolInfo;
@@ -490,12 +495,20 @@ Bool Renderer_Initialize(const RendererParams* Params)
         // dynamic rendering and synchronization2 are used by every pass;
         // shaderDemoteToHelperInvocation is required by the alpha tested
         // G-buffer variants (discard compiles to OpDemoteToHelperInvocation
-        // with a Vulkan 1.3 target on current glslc versions)
+        // with a Vulkan 1.3 target on current glslc versions); sampler
+        // anisotropy upgrades the shared material sampler when available
         memset(&Features13, 0, sizeof(Features13));
         Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         Features13.dynamicRendering = VK_TRUE;
         Features13.synchronization2 = VK_TRUE;
         Features13.shaderDemoteToHelperInvocation = VK_TRUE;
+        if (GlobalRenderer.SamplerAnisotropy)
+        {
+                memset(&DeviceFeatures, 0, sizeof(DeviceFeatures));
+                DeviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                DeviceFeatures.features.samplerAnisotropy = VK_TRUE;
+                Features13.pNext = &DeviceFeatures;
+        }
 
         memset(&DeviceInfo, 0, sizeof(DeviceInfo));
         DeviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -672,6 +685,24 @@ Bool Renderer_Initialize(const RendererParams* Params)
         GlobalRenderer.UploadStagingMemory = Staging.Memory;
         GlobalRenderer.UploadStagingMapped = Staging.Mapped;
 
+        // the shared material sampler, the material set layout and the 1x1
+        // default textures ride on the upload scratch above
+        if (!RendererTexture_CreateModuleObjects())
+        {
+                RendererCore_SetError("the material texture objects could not be created");
+                Vk.DestroyFence(Device, UploadFence, NULL);
+                Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
+                Vk.DestroyCommandPool(Device, UploadPool, NULL);
+                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
+                MemoryGp_Destroy(GlobalRenderer.Gp);
+                Vk.DestroyDevice(Device, NULL);
+                Vk.DestroyInstance(Instance, NULL);
+                FreeLibrary(GlobalRenderer.Library);
+                GlobalRenderer.Library = NULL;
+                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                return false;
+        }
+
         // the persistent messenger needs the instance commands loaded above and cannot fail the module
         if (DebugUtils && Vk.CreateDebugUtilsMessengerEXT != NULL)
         {
@@ -695,7 +726,8 @@ void Renderer_Shutdown()
                 return;
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
-        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh deletion
+        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh and texture deletion
+        RendererTexture_DestroyModuleObjects(); // the material defaults, pools, layout and sampler follow
         RendererMemory_DestroyPools(); // the pooled device memory blocks follow
         // persist the compiled pipelines for the next start (best effort)
         if (Vk.GetPipelineCacheData != NULL)

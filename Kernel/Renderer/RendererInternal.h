@@ -18,6 +18,10 @@
 #include <stdlib.h>
 #include <math.h>
 
+// One chunk of the material descriptor pool chain (RendererTexture.c owns it);
+// the material texture struct itself completes after RendererImage below.
+typedef struct RendererDescriptorPool RendererDescriptorPool;
+
 // Small helpers
 
 #define RENDERER_UNUSED(X) ((void)(X))
@@ -137,6 +141,8 @@ typedef struct RendererDispatch
         PFN_vkCmdDrawIndexed CmdDrawIndexed;
         PFN_vkCmdDispatch CmdDispatch;
         PFN_vkCmdCopyBuffer CmdCopyBuffer;
+        PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
+        PFN_vkCmdBlitImage CmdBlitImage;
         PFN_vkCreateQueryPool CreateQueryPool;
         PFN_vkDestroyQueryPool DestroyQueryPool;
         PFN_vkCmdResetQueryPool CmdResetQueryPool;
@@ -183,6 +189,14 @@ typedef struct RendererState
         VkBuffer UploadStagingBuffer;
         VkDeviceMemory UploadStagingMemory;
         void* UploadStagingMapped;
+        Bool UploadPending; // an upload batch was submitted without a wait (mesh and texture uploads share it)
+        VkSampler TextureSampler; // shared sampler of the material textures (repeat, linear, mipmapped, anisotropic when supported)
+        VkDescriptorSetLayout MaterialSetLayout; // set 1 of the G-buffer and shadow pipelines: the three material textures
+        RendererDescriptorPool* MaterialPools; // descriptor pool chain of the material sets
+        RendererTexture* WhiteTexture; // 1x1 module default: neutral albedo and roughness/metallic
+        RendererTexture* FlatNormalTexture; // 1x1 module default: the tangent space +Z normal
+        Bool SamplerAnisotropy; // the device enables the feature, the shared sampler filters with it
+        F32 MaxAnisotropy; // adapter limit, clamped into the shared sampler
         RendererAdapter Adapter;
 } RendererState;
 
@@ -237,7 +251,18 @@ typedef struct RendererImage
         VkFormat Format;
         U32 Width;
         U32 Height;
+        U32 Levels; // mip levels (render targets carry one, textures the full chain)
 } RendererImage;
+
+// One sampled RGBA8 texture (see RendererTexture_Create; publicly opaque in
+// Renderer.h): the material sets of textured meshes bind its view.
+struct RendererTexture
+{
+        RendererImage Image;
+        U32 Levels;
+        U32 Width;
+        U32 Height;
+};
 
 // Internal types (defined here because the frame and output structs are
 // shared across the Renderer*.c files)
@@ -284,6 +309,9 @@ struct RendererMesh
         F32 Alpha; // opacity pushed to alpha tested G-buffer variants
         ShaderFlags Flags; // ShaderFlag* bits of the mesh material
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
+        U32 ShadowVariant; // resolved shadow variant of the same flags
+        VkDescriptorSet MaterialSet; // set 1 of the G-buffer and shadow passes, VK_NULL_HANDLE when untextured
+        RendererDescriptorPool* MaterialPool; // the owning pool of MaterialSet, NULL when untextured
         F32 Min[3]; // object space bounds of the vertices (the frustum cull
         F32 Max[3]; // transforms them with the draw's model matrix)
 };
@@ -314,7 +342,7 @@ struct RendererOutput
         Bool TargetsUsed; // false until the first recorded frame: the barriers of the first pass use UNDEFINED, the later ones the true previous layouts
         RendererImage Shadow; // single cascade sun shadow depth map
         VkSampler ShadowSampler; // comparison sampler of the shadow map
-        VkPipeline ShadowPipeline; // depth-only pass of the draw list
+        VkPipeline ShadowPipelines[SHADER_MAX_VARIANTS]; // depth-only pass, one per compiled shadow variant (textured cutouts)
         VkSampler PointSampler;
         VkSampler LinearSampler;
         VkDescriptorSetLayout FrameSetLayout; // set 0: frame uniform
@@ -403,9 +431,10 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
 void RendererMemory_DestroyBuffer(RendererBuffer* Buffer);
 
 /* Create a 2D image with one dedicated allocation, its view and the given
- * initial layout left undefined (barriers handle the transitions). Returns
- * false on a Vulkan failure. */
-Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
+ * initial layout left undefined (barriers handle the transitions); Levels
+ * allocates a mip chain (render targets pass 1, texture uploads fill the
+ * chain with device blits). Returns false on a Vulkan failure. */
+Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, U32 Levels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
 
 void RendererMemory_DestroyImage(RendererImage* Image);
 
@@ -428,10 +457,15 @@ typedef struct RendererUploadRegion
  * the staging buffer). Returns false on a bad input or a failed upload. */
 Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count);
 
-/* Defer the destruction of a mesh (its buffers and its allocation) until
- * every submission that was in flight at the call can no longer reference
- * it; retires at the frame flush points instead of stalling the device. */
+/* Defer the destruction of a mesh (its buffers, its allocation and its
+ * material descriptor set) until every submission that was in flight at the
+ * call can no longer reference it; retires at the frame flush points instead
+ * of stalling the device. */
 void RendererMemory_DeferMesh(RendererMesh* Mesh);
+
+/* Same deferred retirement for a texture (its image, view and allocation);
+ * textures must outlive the meshes that sample them. */
+void RendererMemory_DeferTexture(RendererTexture* Texture);
 
 /* Retire the deferred deletions whose frames finished on the device. */
 void RendererMemory_FlushDeferred();
@@ -440,6 +474,11 @@ void RendererMemory_FlushDeferred();
  * device is idle: shutdown and output destruction paths). */
 void RendererMemory_FlushAllDeferred();
 
+/* Keep the upload fence invariant after a failed submit: an empty command
+ * buffer signals the fence (the frame path has RendererFrame_SignalFence
+ * for exactly this), so the next upload does not wait 5 s and fail. */
+Bool RendererMemory_SignalUploadFence();
+
 /* Wait for an upload batch that was submitted without a wait (see
  * RendererMemory_UploadRegions). Returns false when the fence wait fails. */
 Bool RendererMemory_WaitPendingUpload();
@@ -447,6 +486,27 @@ Bool RendererMemory_WaitPendingUpload();
 /* Free every device memory pool block (the caller guarantees the device is
  * idle and every pooled buffer destroyed: shutdown paths). */
 void RendererMemory_DestroyPools();
+
+// RendererTexture.c
+
+/* Create the shared material texture sampler, the material set layout and
+ * the 1x1 default textures (called by Renderer_Initialize once the upload
+ * scratch exists). Returns false on a Vulkan failure. */
+Bool RendererTexture_CreateModuleObjects();
+
+/* Destroy them plus the material descriptor pool chain (called by
+ * Renderer_Shutdown once every deferred deletion retired). */
+void RendererTexture_DestroyModuleObjects();
+
+/* Allocate one material descriptor set from the module pool chain, bind the
+ * three material textures (the module defaults fill NULL slots) and return
+ * it with its owning pool. Returns false before initialization or when the
+ * set or a new pool cannot be allocated. */
+Bool RendererTexture_CreateMaterialSet(const RendererTexture* BaseColor, const RendererTexture* Normal, const RendererTexture* RoughnessMetallic, VkDescriptorSet* OutSet, RendererDescriptorPool** OutPool);
+
+/* Free one material set back into its pool (the caller guarantees no frame
+ * still references it, same contract as the deferred mesh retirement). */
+void RendererTexture_FreeMaterialSet(RendererDescriptorPool* Pool, VkDescriptorSet Set);
 
 // RendererSwapchain.c (also owns the render targets and the resize path)
 

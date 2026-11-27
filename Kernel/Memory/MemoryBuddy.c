@@ -219,12 +219,13 @@ static void BuddyPendingCarve(MemoryBuddy* B, U64 Off, U64 Size)
 	while (I < B->PendingCount)
 	{
 		BuddyPending* E = &B->Pending[I];
+		U64 EOff = E->Off; // saved: the swap-remove below overwrites the slot
 		U64 EEnd = E->Off + E->Size;
 		U64 CEnd = Off + Size;
-		U64 LeftSize = (Off > E->Off) ? Off - E->Off : 0;
+		U64 LeftSize = (Off > EOff) ? Off - EOff : 0;
 		U64 RightSize = (EEnd > CEnd) ? EEnd - CEnd : 0;
 
-		if (EEnd <= Off || CEnd <= E->Off)
+		if (EEnd <= Off || CEnd <= EOff)
 		{
 			++I; // no overlap
 			continue;
@@ -238,11 +239,11 @@ static void BuddyPendingCarve(MemoryBuddy* B, U64 Off, U64 Size)
 			U64 LeftEnd = Off & ~((U64)GlobalPageSize - 1);
 			U64 RightStart = (CEnd + (U64)GlobalPageSize - 1) & ~((U64)GlobalPageSize - 1);
 
-			LeftSize = LeftEnd > E->Off ? LeftEnd - E->Off : 0;
+			LeftSize = LeftEnd > EOff ? LeftEnd - EOff : 0;
 			RightSize = EEnd > RightStart ? EEnd - RightStart : 0;
 			if (LeftSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 			{
-				BuddyPendingAdd(B, E->Off, LeftSize);
+				BuddyPendingAdd(B, EOff, LeftSize);
 			}
 			if (RightSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 			{
