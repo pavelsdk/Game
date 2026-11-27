@@ -1362,13 +1362,14 @@ Bool RendererFrame_RecordUi(RendererOutput* Output, VkCommandBuffer Command)
         memcpy(Output->UiVertexBuffers[Slot].Mapped, Output->UiVertices, (USize)Output->UiVertexCount * sizeof(RendererUiVertex));
         memcpy(Output->UiIndexBuffers[Slot].Mapped, Output->UiIndices, (USize)Output->UiIndexCount * sizeof(U32));
 
-        // the push block of the Ui shader: pixel -> NDC (y down), then the
-        // clip rect in fragment coordinates (origin bottom-left), per batch
+        // the push block of the Ui shader: pixel -> NDC (Vulkan y down,
+        // row 0 maps to -1, the top of the screen), then the clip rect in
+        // fragment coordinates (top-left origin, same as the Ui geometry)
         memset(Push, 0, sizeof(Push));
         Push[0] = 2.0f / (F32)Output->Width;
-        Push[1] = -2.0f / (F32)Output->Height;
+        Push[1] = 2.0f / (F32)Output->Height;
         Push[2] = -1.0f;
-        Push[3] = 1.0f;
+        Push[3] = -1.0f;
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->UiPipeline);
         Vk.CmdBindVertexBuffers(Command, 0, 1, &Output->UiVertexBuffers[Slot].Buffer, &Offset);
         Vk.CmdBindIndexBuffer(Command, Output->UiIndexBuffers[Slot].Buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -1386,11 +1387,11 @@ Bool RendererFrame_RecordUi(RendererOutput* Output, VkCommandBuffer Command)
                 RendererUiBatch* Batch = &Output->UiBatches[I];
                 RendererTexture* Texture = Batch->Texture ? Batch->Texture : Fallback;
 
-                // top-left rect -> fragment coordinates (y flips)
+                // the rect shares the fragment origin: no flip needed
                 Push[4] = (F32)Batch->Clip.X;
-                Push[5] = (F32)Output->Height - (F32)(Batch->Clip.Y + Batch->Clip.Height);
+                Push[5] = (F32)Batch->Clip.Y;
                 Push[6] = (F32)(Batch->Clip.X + Batch->Clip.Width);
-                Push[7] = (F32)Output->Height - (F32)Batch->Clip.Y;
+                Push[7] = (F32)(Batch->Clip.Y + Batch->Clip.Height);
                 ImageInfos[0].imageView = Texture->Image.View;
                 Writes[0].dstSet = Output->UiSets[Slot][I];
                 Vk.UpdateDescriptorSets(GlobalRenderer.Device, 1, Writes, 0, NULL);

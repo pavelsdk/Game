@@ -1,8 +1,8 @@
 #version 450
 
 // UI overlay fragment stage: the batch texture times the vertex color,
-// discarded outside the pushed clip rect (gl_FragCoord has a bottom-left
-// origin, the renderer converts the top-left rect before pushing).
+// discarded outside the pushed clip rect (gl_FragCoord has a top-left
+// origin, the same corner the Ui geometry is authored against).
 
 layout(push_constant) uniform PushData
 {

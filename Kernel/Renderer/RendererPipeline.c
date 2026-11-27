@@ -832,9 +832,11 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         ShaderVariantInfo Variant;
         VkPipelineVertexInputStateCreateInfo VertexInput;
         VkPipelineVertexInputStateCreateInfo ShadowVertexInput;
+        VkPipelineVertexInputStateCreateInfo ShadowTexturedVertexInput;
         VkVertexInputBindingDescription VertexBinding;
         VkVertexInputAttributeDescription VertexAttributes[3];
         VkVertexInputAttributeDescription ShadowVertexAttributes[1];
+        VkVertexInputAttributeDescription ShadowTexturedVertexAttributes[2];
         VkPipelineInputAssemblyStateCreateInfo InputAssembly;
         VkPipelineViewportStateCreateInfo ViewportState;
         VkPipelineRasterizationStateCreateInfo Rasterization;
@@ -885,6 +887,23 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         ShadowVertexInput.pVertexBindingDescriptions = &VertexBinding;
         ShadowVertexInput.vertexAttributeDescriptionCount = 1;
         ShadowVertexInput.pVertexAttributeDescriptions = ShadowVertexAttributes;
+        // the textured shadow stage consumes the position and the uv only:
+        // its own table keeps the unused normal out of the pipeline
+        memset(ShadowTexturedVertexAttributes, 0, sizeof(ShadowTexturedVertexAttributes));
+        ShadowTexturedVertexAttributes[0].location = 0;
+        ShadowTexturedVertexAttributes[0].binding = 0;
+        ShadowTexturedVertexAttributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        ShadowTexturedVertexAttributes[0].offset = 0;
+        ShadowTexturedVertexAttributes[1].location = 2;
+        ShadowTexturedVertexAttributes[1].binding = 0;
+        ShadowTexturedVertexAttributes[1].format = VK_FORMAT_R32G32_SFLOAT;
+        ShadowTexturedVertexAttributes[1].offset = sizeof(F32) * 6;
+        memset(&ShadowTexturedVertexInput, 0, sizeof(ShadowTexturedVertexInput));
+        ShadowTexturedVertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        ShadowTexturedVertexInput.vertexBindingDescriptionCount = 1;
+        ShadowTexturedVertexInput.pVertexBindingDescriptions = &VertexBinding;
+        ShadowTexturedVertexInput.vertexAttributeDescriptionCount = 2;
+        ShadowTexturedVertexInput.pVertexAttributeDescriptions = ShadowTexturedVertexAttributes;
         memset(&InputAssembly, 0, sizeof(InputAssembly));
         InputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
         InputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -971,7 +990,7 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 
                 if (!Shaders_GetVariantByIndex(ShaderShadow, I, &Variant)
                         || !RendererPipeline_CreateShadowPipeline(Output, &Variant,
-                                (Variant.Flags & ShaderFlagTextured) != 0 ? &VertexInput : &ShadowVertexInput,
+                                (Variant.Flags & ShaderFlagTextured) != 0 ? &ShadowTexturedVertexInput : &ShadowVertexInput,
                                 &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &DynamicState,
                                 &Output->ShadowPipelines[I]))
                 {

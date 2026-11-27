@@ -707,9 +707,9 @@ int main(int ArgCount, C8** Arguments)
         UiWindow_Destroy(Window);
         Asset_Shutdown();
         Map_Shutdown();
+        Renderer_Shutdown(); // stops the streaming workers first: the threading module owns their locks and join handles
         Threading_Shutdown();
         FileSystem_Shutdown();
-        Renderer_Shutdown(); // stops the streaming workers first
         Ui_Shutdown();
         Shaders_Shutdown();
         Crash_Shutdown();
