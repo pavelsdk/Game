@@ -846,3 +846,274 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
         }
         return true;
 }
+
+// Material table rewrite (Map_WriteMaterials): read the source whole, swap
+// the material table, carry every other table and the blob region over byte
+// for byte and rebase the mesh blob offsets.
+
+Bool MapFormat_WriteMaterials(STR SourcePath, STR DestinationPath, const MapMaterialDefinition* Materials, U32 Count)
+{
+        MemoryGp* Gp = MapInternal_Gp();
+        MapFileHeader Header;
+        MapFileHeader NewHeader;
+        MapFileMaterial* MaterialEntries = NULL;
+        void* FileData = NULL;
+        U8* Buffer;
+        ISize FileSize = 0;
+        ISize BufferSize;
+        U64 StringBytes;
+        U64 NewStringBytes;
+        U64 BlobBytes;
+        U64 BlobDelta;
+        U64 Write;
+        U32 NewStringCount;
+        U32 EmptyIndex;
+        U32 AppendIndex;
+        U32 I;
+        U32 E;
+        Bool Result;
+
+        if (Gp == NULL)
+        {
+                MapInternal_SetError("map module is not initialized");
+                return false;
+        }
+        if (!FileSystem_IsInitialized())
+        {
+                MapInternal_SetError("file system module is not initialized");
+                return false;
+        }
+        if (SourcePath == NULL || SourcePath[0] == '\0' || DestinationPath == NULL || DestinationPath[0] == '\0')
+        {
+                MapInternal_SetError("invalid path");
+                return false;
+        }
+        if (Materials == NULL && Count > 0)
+        {
+                MapInternal_SetError("invalid material list");
+                return false;
+        }
+        for (I = 0; I < Count; ++I)
+        {
+                const MapMaterialDefinition* Material = &Materials[I];
+
+                if (!MapFormatFinite(Material->BaseColor, 3)
+                        || !MapFormatFinite(&Material->Roughness, 1)
+                        || !MapFormatFinite(&Material->Metallic, 1)
+                        || !MapFormatFinite(&Material->Alpha, 1))
+                {
+                        MapInternal_SetError("material %u carries non-finite values", I);
+                        return false;
+                }
+        }
+        if (!FileSystem_ReadFile(Gp, SourcePath, &FileSize, &FileData, MemoryTagTemp) || FileData == NULL || FileSize < (ISize)sizeof(MapFileHeader))
+        {
+                MapInternal_SetError("'%s' is missing, unreadable or truncated", SourcePath);
+                if (FileData)
+                {
+                        MemoryGp_Free(Gp, FileData);
+                }
+                return false;
+        }
+        memcpy(&Header, FileData, sizeof(Header));
+        if (Header.Magic != MAP_FORMAT_MAGIC || Header.Version != MAP_FORMAT_VERSION || Header.Flags != 0
+                || !MapFormatTableFits(Header.StringTableOffset, Header.StringCount, 4, (U64)FileSize)
+                || !MapFormatTableFits(Header.MaterialTableOffset, Header.MaterialCount, sizeof(MapFileMaterial), (U64)FileSize)
+                || !MapFormatTableFits(Header.MeshTableOffset, Header.MeshCount, sizeof(MapFileMesh), (U64)FileSize)
+                || !MapFormatTableFits(Header.EntityTableOffset, Header.EntityCount, sizeof(MapFileEntity), (U64)FileSize)
+                || !MapFormatTableFits(Header.LightTableOffset, Header.LightCount, sizeof(MapFileLight), (U64)FileSize)
+                || !MapFormatTableFits(Header.TriggerTableOffset, Header.TriggerCount, sizeof(MapFileTrigger), (U64)FileSize)
+                || !MapFormatTableFits(Header.SpawnTableOffset, Header.SpawnCount, sizeof(MapFileSpawn), (U64)FileSize)
+                || !MapFormatTableFits(Header.PropertyTableOffset, Header.PropertyCount, sizeof(MapFileProperty), (U64)FileSize)
+                || Header.BlobRegionOffset > (U64)FileSize)
+        {
+                MapInternal_SetError("'%s' is not a valid %s map", SourcePath, MAP_EXTENSION);
+                MemoryGp_Free(Gp, FileData);
+                return false;
+        }
+        if (Count < Header.MaterialCount)
+        {
+                MapInternal_SetError("%u materials cannot replace the %u the meshes of '%s' reference",
+                        Count, Header.MaterialCount, SourcePath);
+                MemoryGp_Free(Gp, FileData);
+                return false;
+        }
+
+        /* Appended strings: every non-empty material name and texture path,
+        * plus one shared empty string for the absent slots (the loader reads
+        * an empty string as an absent texture). The count pass and the write
+        * pass below walk the same fields the same way. */
+        NewStringCount = 0;
+        NewStringBytes = 0;
+        for (I = 0; I < Count; ++I)
+        {
+                STR Fields[4];
+                U32 F;
+
+                Fields[0] = Materials[I].Name ? Materials[I].Name : "";
+                Fields[1] = Materials[I].Diffuse ? Materials[I].Diffuse : "";
+                Fields[2] = Materials[I].Normal ? Materials[I].Normal : "";
+                Fields[3] = Materials[I].RoughnessMetallic ? Materials[I].RoughnessMetallic : "";
+                for (F = 0; F < 4; ++F)
+                {
+                        if (Fields[F][0] != '\0')
+                        {
+                                ++NewStringCount;
+                                NewStringBytes += 4 + (U64)strlen(Fields[F]);
+                        }
+                }
+        }
+        ++NewStringCount; // the shared empty string
+        NewStringBytes += 4;
+        EmptyIndex = Header.StringCount + NewStringCount - 1;
+        AppendIndex = Header.StringCount;
+
+        MaterialEntries = (MapFileMaterial*)MemoryGp_Alloc(Gp, (ISize)Count * (ISize)sizeof(MapFileMaterial), MemoryTagTemp);
+        if (MaterialEntries == NULL)
+        {
+                MapInternal_SetError("material table allocation failed");
+                MemoryGp_Free(Gp, FileData);
+                return false;
+        }
+
+        // Layout pass mirroring MapFormat_Save.
+        StringBytes = Header.MaterialTableOffset - Header.StringTableOffset; // the source string table size
+        memset(&NewHeader, 0, sizeof(NewHeader));
+        NewHeader.Magic = MAP_FORMAT_MAGIC;
+        NewHeader.Version = MAP_FORMAT_VERSION;
+        NewHeader.StringCount = Header.StringCount + NewStringCount;
+        NewHeader.MaterialCount = Count;
+        NewHeader.MeshCount = Header.MeshCount;
+        NewHeader.EntityCount = Header.EntityCount;
+        NewHeader.LightCount = Header.LightCount;
+        NewHeader.TriggerCount = Header.TriggerCount;
+        NewHeader.SpawnCount = Header.SpawnCount;
+        NewHeader.PropertyCount = Header.PropertyCount;
+        NewHeader.StringTableOffset = sizeof(MapFileHeader);
+        NewHeader.MaterialTableOffset = MapFormatAlign(NewHeader.StringTableOffset + StringBytes + NewStringBytes, 8);
+        NewHeader.MeshTableOffset = NewHeader.MaterialTableOffset + (U64)Count * sizeof(MapFileMaterial);
+        NewHeader.EntityTableOffset = NewHeader.MeshTableOffset + (U64)Header.MeshCount * sizeof(MapFileMesh);
+        NewHeader.LightTableOffset = NewHeader.EntityTableOffset + (U64)Header.EntityCount * sizeof(MapFileEntity);
+        NewHeader.TriggerTableOffset = NewHeader.LightTableOffset + (U64)Header.LightCount * sizeof(MapFileLight);
+        NewHeader.SpawnTableOffset = NewHeader.TriggerTableOffset + (U64)Header.TriggerCount * sizeof(MapFileTrigger);
+        NewHeader.PropertyTableOffset = NewHeader.SpawnTableOffset + (U64)Header.SpawnCount * sizeof(MapFileSpawn);
+        NewHeader.BlobRegionOffset = MapFormatAlign(NewHeader.PropertyTableOffset + (U64)Header.PropertyCount * sizeof(MapFileProperty), 16);
+
+        BlobBytes = (U64)FileSize - Header.BlobRegionOffset;
+        BlobDelta = NewHeader.BlobRegionOffset - Header.BlobRegionOffset;
+        BufferSize = (ISize)(NewHeader.BlobRegionOffset + BlobBytes);
+        Buffer = (U8*)MemoryGp_Alloc(Gp, BufferSize, MemoryTagTemp);
+        if (Buffer == NULL)
+        {
+                MapInternal_SetError("map buffer allocation failed");
+                MemoryGp_Free(Gp, MaterialEntries);
+                MemoryGp_Free(Gp, FileData);
+                return false;
+        }
+        memset(Buffer, 0, (USize)BufferSize);
+
+        // Header, the source string table verbatim, then the appended strings.
+        memcpy(Buffer, &NewHeader, sizeof(NewHeader));
+        Write = NewHeader.StringTableOffset;
+        memcpy(Buffer + Write, (const U8*)FileData + Header.StringTableOffset, (USize)StringBytes);
+        Write += StringBytes;
+        for (I = 0; I < Count; ++I)
+        {
+                STR Fields[4];
+                U32 Indices[4];
+                U32 F;
+
+                Fields[0] = Materials[I].Name ? Materials[I].Name : "";
+                Fields[1] = Materials[I].Diffuse ? Materials[I].Diffuse : "";
+                Fields[2] = Materials[I].Normal ? Materials[I].Normal : "";
+                Fields[3] = Materials[I].RoughnessMetallic ? Materials[I].RoughnessMetallic : "";
+                for (F = 0; F < 4; ++F)
+                {
+                        if (Fields[F][0] == '\0')
+                        {
+                                Indices[F] = EmptyIndex;
+                        }
+                        else
+                        {
+                                U32 Length = (U32)strlen(Fields[F]);
+
+                                memcpy(Buffer + Write, &Length, sizeof(Length));
+                                Write += sizeof(Length);
+                                memcpy(Buffer + Write, Fields[F], Length);
+                                Write += Length;
+                                Indices[F] = AppendIndex;
+                                ++AppendIndex;
+                        }
+                }
+                memset(&MaterialEntries[I], 0, sizeof(MaterialEntries[I]));
+                MaterialEntries[I].Name = Indices[0];
+                MaterialEntries[I].Flags = Materials[I].Flags;
+                MaterialEntries[I].Diffuse = Indices[1];
+                MaterialEntries[I].Normal = Indices[2];
+                MaterialEntries[I].RoughnessMetallic = Indices[3];
+                MaterialEntries[I].BaseColor[0] = Materials[I].BaseColor[0];
+                MaterialEntries[I].BaseColor[1] = Materials[I].BaseColor[1];
+                MaterialEntries[I].BaseColor[2] = Materials[I].BaseColor[2];
+                MaterialEntries[I].Roughness = Materials[I].Roughness;
+                MaterialEntries[I].Metallic = Materials[I].Metallic;
+                MaterialEntries[I].Alpha = Materials[I].Alpha;
+        }
+        {
+                U32 Zero = 0;
+
+                memcpy(Buffer + Write, &Zero, sizeof(Zero)); // the shared empty string
+        }
+
+        // Material table, then the untouched tables (the mesh entries get
+        // their blob offsets rebased).
+        Write = NewHeader.MaterialTableOffset;
+        memcpy(Buffer + Write, MaterialEntries, (USize)Count * sizeof(MapFileMaterial));
+        Write = NewHeader.MeshTableOffset;
+        for (I = 0; I < Header.MeshCount; ++I)
+        {
+                MapFileMesh Entry;
+
+                memcpy(&Entry, (const U8*)FileData + Header.MeshTableOffset + (U64)I * sizeof(MapFileMesh), sizeof(Entry));
+                Entry.VertexOffset += BlobDelta;
+                Entry.IndexOffset += BlobDelta;
+                memcpy(Buffer + Write, &Entry, sizeof(Entry));
+                Write += sizeof(Entry);
+        }
+        for (E = 0; E < Header.EntityCount; ++E)
+        {
+                memcpy(Buffer + Write, (const U8*)FileData + Header.EntityTableOffset + (U64)E * sizeof(MapFileEntity), sizeof(MapFileEntity));
+                Write += sizeof(MapFileEntity);
+        }
+        for (E = 0; E < Header.LightCount; ++E)
+        {
+                memcpy(Buffer + Write, (const U8*)FileData + Header.LightTableOffset + (U64)E * sizeof(MapFileLight), sizeof(MapFileLight));
+                Write += sizeof(MapFileLight);
+        }
+        for (E = 0; E < Header.TriggerCount; ++E)
+        {
+                memcpy(Buffer + Write, (const U8*)FileData + Header.TriggerTableOffset + (U64)E * sizeof(MapFileTrigger), sizeof(MapFileTrigger));
+                Write += sizeof(MapFileTrigger);
+        }
+        for (E = 0; E < Header.SpawnCount; ++E)
+        {
+                memcpy(Buffer + Write, (const U8*)FileData + Header.SpawnTableOffset + (U64)E * sizeof(MapFileSpawn), sizeof(MapFileSpawn));
+                Write += sizeof(MapFileSpawn);
+        }
+        for (E = 0; E < Header.PropertyCount; ++E)
+        {
+                memcpy(Buffer + Write, (const U8*)FileData + Header.PropertyTableOffset + (U64)E * sizeof(MapFileProperty), sizeof(MapFileProperty));
+                Write += sizeof(MapFileProperty);
+        }
+        memcpy(Buffer + NewHeader.BlobRegionOffset, (const U8*)FileData + Header.BlobRegionOffset, (USize)BlobBytes);
+
+        Result = FileSystem_WriteFile(DestinationPath, Buffer, BufferSize);
+        MemoryGp_Free(Gp, Buffer);
+        MemoryGp_Free(Gp, MaterialEntries);
+        MemoryGp_Free(Gp, FileData);
+        if (!Result)
+        {
+                MapInternal_SetError("writing '%s' failed", DestinationPath);
+                return false;
+        }
+        return true;
+}

@@ -52,6 +52,9 @@
     <Filter Include="Asset">
       <UniqueIdentifier>{8D5E3C4B-7A29-4F60-8C1E-2A4A9D6F3B42}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Font">
+      <UniqueIdentifier>{7C4E9F1A-3B2D-4A58-9E6B-8D0F3A7C5E21}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Shaders">
       <UniqueIdentifier>{4D9B2F17-8E5A-4C63-B7D2-2E8A9F5C1B36}</UniqueIdentifier>
     </Filter>
@@ -92,6 +95,9 @@
     </ClInclude>
     <ClInclude Include="Asset\AssetInternal.h">
       <Filter>Asset</Filter>
+    </ClInclude>
+    <ClInclude Include="Font\Font.h">
+      <Filter>Font</Filter>
     </ClInclude>
     <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
       <Filter>ThirdParty\Stb</Filter>
@@ -861,6 +867,9 @@
     </ClCompile>
     <ClCompile Include="Asset\AssetGltf.c">
       <Filter>Asset</Filter>
+    </ClCompile>
+    <ClCompile Include="Font\Font.c">
+      <Filter>Font</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

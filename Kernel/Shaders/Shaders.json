@@ -45,6 +45,14 @@
                 "",
                 "Textured"
             ]
+        },
+        {
+            "Name": "Ui",
+            "Vertex": "Ui.vert",
+            "Fragment": "Ui.frag",
+            "Variants": [
+                ""
+            ]
         }
     ]
 }

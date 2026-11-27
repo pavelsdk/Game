@@ -356,6 +356,11 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap);
 * on a bad builder state, an invalid entity reference or an I/O error. */
 Bool MapFormat_Save(const MapBuilder* Builder, STR Path);
 
+/* Rewrite the material table of an existing .pmap (see Map_WriteMaterials in
+* Map.h). Every other table and the blob region are copied byte for byte,
+* only the mesh blob offsets are rebased. */
+Bool MapFormat_WriteMaterials(STR SourcePath, STR DestinationPath, const MapMaterialDefinition* Materials, U32 Count);
+
 // Loading (MapLoad.c)
 
 /* Create the renderer meshes of every map mesh (main thread) and release the

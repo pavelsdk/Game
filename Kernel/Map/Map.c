@@ -336,6 +336,19 @@ RendererMesh* Map_GetMeshHandle(const Map* MapData, U32 Mesh)
         return MapData->Meshes[Mesh].Handle;
 }
 
+/* Material index of one mesh, the link the material editor needs to apply
+ * live edits to the renderer meshes of a loaded world (Map_GetMeshHandle
+ * plus RendererMesh_SetMaterialParams). */
+Bool Map_GetMeshMaterial(const Map* MapData, U32 Mesh, U32* Out)
+{
+        if (MapData == NULL || Mesh >= MapData->MeshCount || Out == NULL)
+        {
+                return false;
+        }
+        *Out = MapData->Meshes[Mesh].Material;
+        return true;
+}
+
 U32 Map_GetEntityCount(const Map* MapData)
 {
         return MapData ? MapData->EntityCount : 0;
@@ -1520,4 +1533,9 @@ Cleanup:
 Bool MapBuilder_Save(const MapBuilder* Builder, STR Path)
 {
         return MapFormat_Save(Builder, Path);
+}
+
+Bool Map_WriteMaterials(STR SourcePath, STR DestinationPath, const MapMaterialDefinition* Materials, U32 Count)
+{
+        return MapFormat_WriteMaterials(SourcePath, DestinationPath, Materials, Count);
 }

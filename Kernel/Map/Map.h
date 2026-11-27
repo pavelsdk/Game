@@ -331,6 +331,11 @@ U32 Map_GetMeshCount(const Map* MapData);
 STR Map_GetMeshName(const Map* MapData, U32 Mesh); // NULL when out of range
 RendererMesh* Map_GetMeshHandle(const Map* MapData, U32 Mesh); // NULL before finalize or out of range
 
+/* Material index of one mesh (many meshes share a material the Source way);
+ * the link the material editor needs to apply live edits to the renderer
+ * meshes of a loaded world. Returns false for a NULL map or a bad index. */
+Bool Map_GetMeshMaterial(const Map* MapData, U32 Mesh, U32* Out);
+
 U32 Map_GetEntityCount(const Map* MapData);
 Bool Map_GetEntity(const Map* MapData, U32 Index, MapEntityInfo* Out);
 
@@ -479,3 +484,13 @@ Bool MapBuilder_AddClassEntity(MapBuilder* Builder, STR ClassName, STR Name, con
 * Returns false on a bad builder state, an invalid entity reference or an I/O
 * error. */
 Bool MapBuilder_Save(const MapBuilder* Builder, STR Path);
+
+/* Rewrite the material table of an existing .pmap: SourcePath is read whole,
+* validated and written to DestinationPath with every other table and the
+* whole vertex blob carried over byte for byte (the mesh table's blob offsets
+* are rebased). Count must cover every material index the meshes reference,
+* so at least as many as the source had; the definitions' names and texture
+* paths append to the string table. The editor's material save: patch, then
+* reload the world. Returns false for a missing or corrupt source, a short
+* material list or an I/O error (the reason lands in Map_GetLastError). */
+Bool Map_WriteMaterials(STR SourcePath, STR DestinationPath, const MapMaterialDefinition* Materials, U32 Count);

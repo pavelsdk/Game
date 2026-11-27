@@ -9,6 +9,10 @@ Proprietary modular game engine developed with a focus on performance, scalabili
 
 See LICENSE for more informations.
 
+# Applications
+- **Client** - the runtime viewer: loads a map or glTF scene (`.pmap`, `.gltf`, `.glb`) through the asset module and renders it with the clustered deferred renderer (`Client <asset path>`).
+- **Editor** - the authoring tool: asset browser, material editor, world outliner and a 3D preview viewport over the same kernel modules. Creates and manages the engine formats (maps, materials) and saves `.pmap` files through the map builder.
+
 # Coding Rules
 When interacting with, modifying, or extending the engine codebase, strictly follow these conventions:
 - Allman Coding Style: Always use Allman brace style. Opening braces must be placed on a new line.

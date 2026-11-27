@@ -309,6 +309,30 @@ typedef struct RendererDraw
         F32 Model[16];
 } RendererDraw;
 
+// One UI overlay batch of the current frame: a texture, a clip rect and a
+// vertex/index range of the frame staging. Calls of RendererOutput_DrawUiQuads
+// with the same texture and clip merge into the last batch.
+typedef struct RendererUiBatch
+{
+        RendererTexture* Texture; // NULL renders through the module white default
+        RendererUiRect Clip;
+        U32 VertexOffset; // into the frame staging arrays
+        U32 VertexCount;
+        U32 IndexOffset;
+        U32 IndexCount;
+} RendererUiBatch;
+
+// UI overlay batches per frame; each RendererOutput_DrawUiQuads call with a
+// new texture or clip consumes one. The overlay pass writes one descriptor
+// set per batch per frame slot, so this also bounds that pool.
+#define RENDERER_UI_MAX_BATCHES 64
+
+// Initial capacity (vertices, indices) of the per-frame-slot UI staging
+// buffers; they grow by doubling at record time, where the slot fence has
+// already been waited on and the old buffers are provably idle.
+#define RENDERER_UI_INITIAL_VERTICES 4096
+#define RENDERER_UI_INITIAL_INDICES 8192
+
 struct RendererMesh
 {
         RendererBuffer VertexBuffer;
@@ -378,6 +402,24 @@ struct RendererOutput
         RendererDraw* Draws;
         U32 DrawCount;
         U32 DrawCapacity;
+        RendererUiBatch* UiBatches; // growable batch table of the current frame
+        U32 UiBatchCount;
+        U32 UiBatchCapacity;
+        RendererUiVertex* UiVertices; // growable host staging of the current frame
+        U32 UiVertexCount;
+        U32 UiVertexCapacity;
+        U32* UiIndices;
+        U32 UiIndexCount;
+        U32 UiIndexCapacity;
+        RendererBuffer UiVertexBuffers[RENDERER_MAX_FRAMES]; // per frame slot, host visible and mapped
+        RendererBuffer UiIndexBuffers[RENDERER_MAX_FRAMES];
+        U32 UiVertexCapacityOnDevice[RENDERER_MAX_FRAMES]; // vertices the slot buffers hold
+        U32 UiIndexCapacityOnDevice[RENDERER_MAX_FRAMES];
+        VkPipeline UiPipeline; // screen-space overlay, rebuilt with the composition on a format change
+        VkPipelineLayout UiPipelineLayout;
+        VkDescriptorSetLayout UiSetLayout; // set 0 of the overlay: the batch texture
+        VkDescriptorPool UiDescriptorPool; // one set per (frame slot, batch)
+        VkDescriptorSet UiSets[RENDERER_MAX_FRAMES][RENDERER_UI_MAX_BATCHES];
         Bool FrameBegun;
         Bool Recreate; // swapchain out of date or suboptimal, rebuild at next begin
         Bool FrameValid; // BeginFrame succeeded, EndFrame may record
@@ -583,6 +625,21 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output);
  * failure; the previous pipeline stays valid then. */
 Bool RendererPipeline_RecreateCompositionPipeline(RendererOutput* Output, VkFormat ColorFormat);
 
+/* Create the UI overlay pipeline (screen-space quads, alpha blending, no
+ * depth) for ColorFormat into Out. Used by the static objects creation and
+ * the format-change recreate path next to the composition pipeline. */
+Bool RendererPipeline_CreateUiPipeline(RendererOutput* Output, VkFormat ColorFormat, VkPipeline* Out);
+
+/* Rebuild the UI overlay pipeline for a new swapchain format, the overlay
+ * sibling of RendererPipeline_RecreateCompositionPipeline. Returns false
+ * on failure; the previous pipeline stays valid then. */
+Bool RendererPipeline_RecreateUiPipeline(RendererOutput* Output, VkFormat ColorFormat);
+
+/* Destroy the UI overlay objects of an output (the per-slot staging buffers
+ * and the host staging arrays; the descriptor pool and layouts belong to the
+ * static objects). Called by RendererOutput_Destroy. */
+void RendererPipeline_DestroyUiObjects(RendererOutput* Output);
+
 // RendererCluster.c
 
 /* Allocate the cluster light list for the current output size (the cluster
@@ -602,6 +659,15 @@ Bool RendererFrame_Record(RendererOutput* Output);
 /* Record the swapchain transition and the composition into the frame's
  * composition command buffer. Returns false when recording fails. */
 Bool RendererFrame_RecordComposition(RendererOutput* Output);
+
+/* Record the UI overlay pass into the frame's composition command buffer,
+ * after the composition draw and inside its rendering scope: upload the
+ * staging into the slot's host-visible buffers (grown when needed, the slot
+ * fence was waited on in BeginFrame), write the batch descriptor sets and
+ * draw one indexed batch each. A frame without UI batches records nothing.
+ * Returns false when the staging buffers cannot be created (the overlay is
+ * skipped, the frame itself stays valid). */
+Bool RendererFrame_RecordUi(RendererOutput* Output, VkCommandBuffer Command);
 
 /* Submit the recorded frame (two batches: the main pass runs without the
  * acquire wait, the composition waits on it) and present the image. */

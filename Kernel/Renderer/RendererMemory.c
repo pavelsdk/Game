@@ -989,3 +989,19 @@ void RendererMesh_Destroy(RendererMesh* Mesh)
         }
         RendererMemory_DeferMesh(Mesh); // retired once the in-flight frames are done, no device stall
 }
+
+void RendererMesh_SetMaterialParams(RendererMesh* Mesh, const F32 BaseColor[3], F32 Roughness, F32 Metallic, F32 Alpha)
+{
+        if (Mesh == NULL || BaseColor == NULL)
+        {
+                return;
+        }
+        // the same clamps as RendererMesh_Create; the values are read when
+        // the next frame records its pushes, so any main thread call is safe
+        Mesh->BaseColor[0] = BaseColor[0] < 0.0f ? 1.0f : (BaseColor[0] > 1.0f ? 1.0f : BaseColor[0]);
+        Mesh->BaseColor[1] = BaseColor[1] < 0.0f ? 1.0f : (BaseColor[1] > 1.0f ? 1.0f : BaseColor[1]);
+        Mesh->BaseColor[2] = BaseColor[2] < 0.0f ? 1.0f : (BaseColor[2] > 1.0f ? 1.0f : BaseColor[2]);
+        Mesh->Roughness = Roughness < 0.0f ? 0.5f : (Roughness > 1.0f ? 1.0f : Roughness);
+        Mesh->Metallic = Metallic < 0.0f ? 0.0f : (Metallic > 1.0f ? 1.0f : Metallic);
+        Mesh->Alpha = Alpha < 0.0f ? 0.5f : (Alpha > 1.0f ? 1.0f : Alpha);
+}

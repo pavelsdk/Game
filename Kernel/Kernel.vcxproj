@@ -26,6 +26,7 @@
     <ClInclude Include="Map\Entities\MapEntities.h" />
     <ClInclude Include="Asset\Asset.h" />
     <ClInclude Include="Asset\AssetInternal.h" />
+    <ClInclude Include="Font\Font.h" />
     <ClInclude Include="Logging\Crash.h" />
     <ClInclude Include="Memory\Memory.h" />
     <ClInclude Include="Memory\MemoryInternal.h" />
@@ -275,6 +276,7 @@
     <ClCompile Include="Map\Entities\MapEntitiesBuiltIn.c" />
     <ClCompile Include="Asset\Asset.c" />
     <ClCompile Include="Asset\AssetGltf.c" />
+    <ClCompile Include="Font\Font.c" />
     <ClCompile Include="Renderer\RendererTexture.c" />
     <ClCompile Include="ThirdParty\Stb\StbImages.c" />
     <ClCompile Include="ThirdParty\Stb\StbResize.c" />

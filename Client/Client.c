@@ -14,11 +14,6 @@
 #include <string.h>
 #include <math.h>
 
-// Torches along both arcades and both floors, plus colored movers in the hall.
-#define CLIENT_TORCH_COUNT 36
-#define CLIENT_MOVER_COUNT 8
-#define CLIENT_LIGHT_COUNT (CLIENT_TORCH_COUNT + CLIENT_MOVER_COUNT)
-
 // Mouse look sensitivity, radians per pixel.
 #define CLIENT_MOUSE_SENSITIVITY 0.0022f
 
@@ -36,7 +31,8 @@ typedef struct ClientState
         F32 Min[3]; // world bounds of the loaded map
         F32 Max[3];
         F32 Diagonal; // world diagonal, scales speed, eye height and lights
-        RendererLight Lights[CLIENT_LIGHT_COUNT];
+        RendererLight Lights[RENDERER_MAX_LIGHTS]; // the map lights, collected every frame
+        U32 LightCount;
         RendererStats Stats;
         RendererStreamingStats StreamingStats;
         F64 LastSeconds; // 0 until the first frame
@@ -264,7 +260,6 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
         Bool KeyNow;
         F64 Now;
         F32 Delta;
-        U32 I;
 
         if (PollEvents)
         {
@@ -366,19 +361,11 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
         Environment.AmbientColor[2] = 0.055f;
         Environment.Exposure = 1.15f;
 
-        // the movers drift through the hall on a slow orbit (the torches stay put)
-        for (I = 0; I < CLIENT_MOVER_COUNT; ++I)
-        {
-                F32 Angle = (F32)(Now * 0.6f) + (F32)I / (F32)CLIENT_MOVER_COUNT * 6.2831853f;
-                F32 Radius = (State->Max[0] - State->Min[0] + State->Max[2] - State->Min[2]) * 0.125f;
-                RendererLight* Light = &State->Lights[CLIENT_TORCH_COUNT + I];
+        // the lights of the map itself: the file table plus the runtime
+        // instances the load pass created from the entity classes
+        State->LightCount = Map_CollectLights(State->World, State->Lights, RENDERER_MAX_LIGHTS);
 
-                Light->Position[0] = (State->Min[0] + State->Max[0]) * 0.5f + sinf(Angle) * Radius;
-                Light->Position[1] = State->Min[1] + (State->Max[1] - State->Min[1]) * 0.45f + sinf(Angle * 3.0f) * State->Diagonal * 0.02f;
-                Light->Position[2] = (State->Min[2] + State->Max[2]) * 0.5f + cosf(Angle) * Radius;
-        }
-
-        if (RendererOutput_BeginFrame(State->Output, &Camera, &Environment, State->Lights, CLIENT_LIGHT_COUNT))
+        if (RendererOutput_BeginFrame(State->Output, &Camera, &Environment, State->Lights, State->LightCount))
         {
                 Map_DrawFrustum(State->World, State->Output, &Camera);
                 if (!RendererOutput_EndFrame(State->Output))
@@ -419,57 +406,6 @@ static void ClientModalFrame(void* UserData)
         ClientFrame((ClientState*)UserData, false);
 }
 
-/* Warm torches along both arcades of the long axis on both floors, plus the
-* colored movers (positioned per frame). */
-
-static void ClientSetupLights(ClientState* State)
-{
-        F32 ExtentX = State->Max[0] - State->Min[0];
-        F32 ExtentZ = State->Max[2] - State->Min[2];
-        F32 Height = State->Max[1] - State->Min[1];
-        Bool AlongX = ExtentX >= ExtentZ;
-        F32 Length = AlongX ? ExtentX : ExtentZ;
-        F32 Width = AlongX ? ExtentZ : ExtentX;
-        F32 Radius = State->Diagonal * 0.12f;
-        F32 Intensity = State->Diagonal * 0.9f;
-        U32 I;
-
-        if (Radius < 1.0f)
-        {
-                Radius = 1.0f;
-        }
-        for (I = 0; I < CLIENT_TORCH_COUNT; ++I)
-        {
-                U32 Side = I / 18 % 2; // both sides of the hall
-                U32 Floor = I % 18 / 9; // ground arcade and upper gallery
-                U32 Step = I % 9;
-                F32 Along = Length * (0.1f + 0.8f * ((F32)Step + 0.5f) / 9.0f);
-                F32 Across = (Side ? 1.0f : -1.0f) * Width * 0.3f;
-                F32 Rise = Height * (Floor ? 0.62f : 0.22f);
-                RendererLight* Light = &State->Lights[I];
-
-                Light->Position[0] = AlongX ? State->Min[0] + Along : (State->Min[0] + State->Max[0]) * 0.5f + Across;
-                Light->Position[1] = State->Min[1] + Rise;
-                Light->Position[2] = AlongX ? (State->Min[2] + State->Max[2]) * 0.5f + Across : State->Min[2] + Along;
-                Light->Color[0] = 1.0f;
-                Light->Color[1] = 0.72f;
-                Light->Color[2] = 0.45f;
-                Light->Intensity = Intensity;
-                Light->Radius = Radius;
-        }
-        for (I = 0; I < CLIENT_MOVER_COUNT; ++I)
-        {
-                F32 Hue = (F32)I / (F32)CLIENT_MOVER_COUNT;
-                F32 Angle = Hue * 6.2831853f;
-                RendererLight* Light = &State->Lights[CLIENT_TORCH_COUNT + I];
-
-                Light->Color[0] = 0.5f + 0.5f * sinf(Angle);
-                Light->Color[1] = 0.5f + 0.5f * sinf(Angle + 2.0943951f);
-                Light->Color[2] = 0.5f + 0.5f * sinf(Angle + 4.1887902f);
-                Light->Intensity = Intensity * 0.7f;
-                Light->Radius = Radius;
-        }
-}
 
 int main(int ArgCount, C8** Arguments)
 {
@@ -615,9 +551,23 @@ int main(int ArgCount, C8** Arguments)
                 printf("texture streaming inactive: material textures load whole (decode on load)\n");
         }
 
-        // the sponza scene through the asset module: the first load imports it
-        // into the engine .pmap beside the source, later loads read that directly
-        AssetPath = ArgCount > 1 ? (STR)Arguments[1] : "main_sponza\\NewSponza_Main_glTF_003.gltf";
+        // the world through the asset module: the first load of an imported
+        // source builds the engine .pmap beside it, later loads read that
+        if (ArgCount < 2)
+        {
+                printf("usage: Client <map-or-gltf-path>\n");
+                Ui_Shutdown();
+                Asset_Shutdown();
+                Map_Shutdown();
+                Threading_Shutdown();
+                FileSystem_Shutdown();
+                Renderer_Shutdown();
+                Shaders_Shutdown();
+                Crash_Shutdown();
+                Memory_Shutdown();
+                return 1;
+        }
+        AssetPath = (STR)Arguments[1];
         if (!Asset_GetCachePath(AssetPath, CachePath, sizeof(CachePath)))
         {
                 printf("'%s' is not a supported asset (.pmap, .gltf)\n", AssetPath);
@@ -641,7 +591,6 @@ int main(int ArgCount, C8** Arguments)
         if (World == NULL)
         {
                 printf("asset load failed: %s\n", Asset_GetLastError());
-                printf("drop the main_sponza folder next to the executable\n");
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
@@ -720,7 +669,7 @@ int main(int ArgCount, C8** Arguments)
         {
                 State.Diagonal = 0.1f;
         }
-        // spawn in the center of the hall on the ground, looking down the long axis
+        // spawn in the center of the world on the ground, looking down the long axis
         ExtentX = State.Max[0] - State.Min[0];
         ExtentZ = State.Max[2] - State.Min[2];
         Eye = State.Diagonal * 0.028f;
@@ -735,7 +684,7 @@ int main(int ArgCount, C8** Arguments)
         State.Pitch = -0.06f;
         State.Running = true;
         State.Vsync = true;
-        ClientSetupLights(&State);
+        State.LightCount = Map_CollectLights(World, State.Lights, RENDERER_MAX_LIGHTS);
         printf("controls: click = mouse look, WASD = move, Shift = sprint, Space/E = up, Ctrl/Q = down\n");
         printf("F = fly / walk, V = vsync, ESC = release mouse, ESC again = quit\n");
 

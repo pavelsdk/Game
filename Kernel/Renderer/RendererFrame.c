@@ -302,6 +302,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         U32 OldWidth;
         U32 OldHeight;
         VkFormat OldFormat;
+        Bool FormatChanged;
         I32 WindowWidth = 0;
         I32 WindowHeight = 0;
         U32 I;
@@ -349,9 +350,14 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         Output->Width = (U32)WindowWidth;
         Output->Height = (U32)WindowHeight;
 
+        // a format change rebuilds both swapchain-consuming pipelines; the
+        // composition recreate updates PipelineFormat, so the check runs once
+        FormatChanged = Output->SwapchainFormat != Output->PipelineFormat;
         if (!RendererSwapchain_CreateTargets(Output, OldSwapchain)
-                || (Output->SwapchainFormat != Output->PipelineFormat
-                && !RendererPipeline_RecreateCompositionPipeline(Output, Output->SwapchainFormat)))
+                || (FormatChanged
+                && !RendererPipeline_RecreateCompositionPipeline(Output, Output->SwapchainFormat))
+                || (FormatChanged
+                && !RendererPipeline_RecreateUiPipeline(Output, Output->SwapchainFormat)))
         {
                 // Drop the half-created new objects and put the snapshot back.
                 RendererSwapchain_DestroyTargets(Output);
@@ -502,6 +508,9 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
                 Output->Recreate = true;
         }
         Output->DrawCount = 0;
+        Output->UiBatchCount = 0;
+        Output->UiVertexCount = 0;
+        Output->UiIndexCount = 0;
         Output->FrameBegun = true;
         Output->FrameValid = true;
         return true;
@@ -542,6 +551,136 @@ Bool RendererOutput_DrawMesh(RendererOutput* Output, const RendererMesh* Mesh, c
         Output->Draws[Output->DrawCount].Mesh = Mesh;
         memcpy(Output->Draws[Output->DrawCount].Model, Transform, sizeof(F32) * 16);
         ++Output->DrawCount;
+        return true;
+}
+
+// UI overlay staging of the current frame. Everything grows lazily in the
+// module gp; a call with the texture and clip of the last batch appends to
+// it, anything else opens a new one.
+
+Bool RendererOutput_DrawUiQuads(RendererOutput* Output, const RendererUiVertex* Vertices, U32 VertexCount, const U32* Indices, U32 IndexCount, RendererTexture* Texture, RendererUiRect Clip)
+{
+        RendererUiBatch* Batch;
+
+        if (!GlobalRenderer.Initialized || Output == NULL || !Output->FrameBegun || !Output->FrameValid
+                || Vertices == NULL || VertexCount == 0 || Indices == NULL || IndexCount == 0)
+        {
+                return false;
+        }
+        if (Output->UiBatchCount >= RENDERER_UI_MAX_BATCHES)
+        {
+                return false; // the batch table is a fixed per-slot descriptor budget
+        }
+        if (Clip.Width <= 0 || Clip.Height <= 0)
+        {
+                // a zero rect clips to the whole output
+                Clip.X = 0;
+                Clip.Y = 0;
+                Clip.Width = (I32)Output->Width;
+                Clip.Height = (I32)Output->Height;
+        }
+        if (Output->UiVertexCount + VertexCount < Output->UiVertexCount
+                || Output->UiIndexCount + IndexCount < Output->UiIndexCount)
+        {
+                return false; // the U32 staging cannot hold the batch
+        }
+        // grow the host staging (the batch table in small steps, the vertex
+        // and index arrays by doubling)
+        if (Output->UiBatchCapacity < Output->UiBatchCount + 1)
+        {
+                U32 NewCapacity = Output->UiBatchCapacity ? Output->UiBatchCapacity * 2 : 16;
+                RendererUiBatch* NewBatches;
+
+                if (NewCapacity > RENDERER_UI_MAX_BATCHES)
+                {
+                        NewCapacity = RENDERER_UI_MAX_BATCHES;
+                }
+                NewBatches = (RendererUiBatch*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(RendererUiBatch), MemoryTagRenderer);
+                if (NewBatches == NULL)
+                {
+                        return false;
+                }
+                if (Output->UiBatches && Output->UiBatchCount > 0)
+                {
+                        memcpy(NewBatches, Output->UiBatches, (USize)Output->UiBatchCount * sizeof(RendererUiBatch));
+                }
+                if (Output->UiBatches)
+                {
+                        MemoryGp_Free(GlobalRenderer.Gp, Output->UiBatches);
+                }
+                Output->UiBatches = NewBatches;
+                Output->UiBatchCapacity = NewCapacity;
+        }
+        if (Output->UiVertexCapacity < Output->UiVertexCount + VertexCount)
+        {
+                U32 NewCapacity = Output->UiVertexCapacity ? Output->UiVertexCapacity : RENDERER_UI_INITIAL_VERTICES;
+                RendererUiVertex* NewVertices;
+
+                while (NewCapacity < Output->UiVertexCount + VertexCount)
+                {
+                        NewCapacity *= 2;
+                }
+                NewVertices = (RendererUiVertex*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(RendererUiVertex), MemoryTagRenderer);
+                if (NewVertices == NULL)
+                {
+                        return false;
+                }
+                if (Output->UiVertices && Output->UiVertexCount > 0)
+                {
+                        memcpy(NewVertices, Output->UiVertices, (USize)Output->UiVertexCount * sizeof(RendererUiVertex));
+                }
+                if (Output->UiVertices)
+                {
+                        MemoryGp_Free(GlobalRenderer.Gp, Output->UiVertices);
+                }
+                Output->UiVertices = NewVertices;
+                Output->UiVertexCapacity = NewCapacity;
+        }
+        if (Output->UiIndexCapacity < Output->UiIndexCount + IndexCount)
+        {
+                U32 NewCapacity = Output->UiIndexCapacity ? Output->UiIndexCapacity : RENDERER_UI_INITIAL_INDICES;
+                U32* NewIndices;
+
+                while (NewCapacity < Output->UiIndexCount + IndexCount)
+                {
+                        NewCapacity *= 2;
+                }
+                NewIndices = (U32*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(U32), MemoryTagRenderer);
+                if (NewIndices == NULL)
+                {
+                        return false;
+                }
+                if (Output->UiIndices && Output->UiIndexCount > 0)
+                {
+                        memcpy(NewIndices, Output->UiIndices, (USize)Output->UiIndexCount * sizeof(U32));
+                }
+                if (Output->UiIndices)
+                {
+                        MemoryGp_Free(GlobalRenderer.Gp, Output->UiIndices);
+                }
+                Output->UiIndices = NewIndices;
+                Output->UiIndexCapacity = NewCapacity;
+        }
+        // consecutive calls with the same texture and clip merge
+        Batch = Output->UiBatchCount > 0 ? &Output->UiBatches[Output->UiBatchCount - 1] : NULL;
+        if (Batch == NULL || Batch->Texture != Texture || Batch->Clip.X != Clip.X || Batch->Clip.Y != Clip.Y
+                || Batch->Clip.Width != Clip.Width || Batch->Clip.Height != Clip.Height)
+        {
+                Batch = &Output->UiBatches[Output->UiBatchCount];
+                Batch->Texture = Texture;
+                Batch->Clip = Clip;
+                Batch->VertexOffset = Output->UiVertexCount;
+                Batch->VertexCount = 0;
+                Batch->IndexOffset = Output->UiIndexCount;
+                Batch->IndexCount = 0;
+                ++Output->UiBatchCount;
+        }
+        memcpy(Output->UiVertices + Output->UiVertexCount, Vertices, (USize)VertexCount * sizeof(RendererUiVertex));
+        memcpy(Output->UiIndices + Output->UiIndexCount, Indices, (USize)IndexCount * sizeof(U32));
+        Output->UiVertexCount += VertexCount;
+        Output->UiIndexCount += IndexCount;
+        Batch->VertexCount += VertexCount;
+        Batch->IndexCount += IndexCount;
         return true;
 }
 
@@ -1151,6 +1290,117 @@ Bool RendererFrame_Record(RendererOutput* Output)
         return Vk.EndCommandBuffer(Command) == VK_SUCCESS;
 }
 
+/* Grow (or create) one frame slot's UI staging buffers. The slot fence was
+* waited on in BeginFrame, so the old buffers are provably idle and can be
+* destroyed in place. Returns the mapped buffers or false on a Vulkan
+* failure, in which case the caller skips the overlay of this frame. */
+
+static Bool RendererFrame_GrowUiBuffers(RendererOutput* Output, U32 Slot, U32 VertexCapacity, U32 IndexCapacity)
+{
+        RendererBuffer* VertexBuffer = &Output->UiVertexBuffers[Slot];
+        RendererBuffer* IndexBuffer = &Output->UiIndexBuffers[Slot];
+        RendererBuffer NewVertexBuffer;
+        RendererBuffer NewIndexBuffer;
+
+        memset(&NewVertexBuffer, 0, sizeof(NewVertexBuffer));
+        memset(&NewIndexBuffer, 0, sizeof(NewIndexBuffer));
+        if (!RendererMemory_CreateBuffer(&NewVertexBuffer, (VkDeviceSize)VertexCapacity * sizeof(RendererUiVertex),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                || !RendererMemory_CreateBuffer(&NewIndexBuffer, (VkDeviceSize)IndexCapacity * sizeof(U32),
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        {
+                RendererMemory_DestroyBuffer(&NewIndexBuffer);
+                RendererMemory_DestroyBuffer(&NewVertexBuffer);
+                return false;
+        }
+        RendererMemory_DestroyBuffer(IndexBuffer);
+        RendererMemory_DestroyBuffer(VertexBuffer);
+        *VertexBuffer = NewVertexBuffer;
+        *IndexBuffer = NewIndexBuffer;
+        Output->UiVertexCapacityOnDevice[Slot] = VertexCapacity;
+        Output->UiIndexCapacityOnDevice[Slot] = IndexCapacity;
+        return true;
+}
+
+Bool RendererFrame_RecordUi(RendererOutput* Output, VkCommandBuffer Command)
+{
+        RendererTexture* Fallback = GlobalRenderer.WhiteTexture;
+        VkWriteDescriptorSet Writes[1];
+        VkDescriptorImageInfo ImageInfos[1];
+        F32 Push[8];
+        VkDeviceSize Offset = 0;
+        U32 Slot = Output->FrameIndex;
+        U32 I;
+
+        if (Output->UiBatchCount == 0)
+        {
+                return true;
+        }
+        if (Output->UiVertexCount > Output->UiVertexCapacityOnDevice[Slot]
+                || Output->UiIndexCount > Output->UiIndexCapacityOnDevice[Slot])
+        {
+                U32 VertexCapacity = Output->UiVertexCapacityOnDevice[Slot] ? Output->UiVertexCapacityOnDevice[Slot] : RENDERER_UI_INITIAL_VERTICES;
+                U32 IndexCapacity = Output->UiIndexCapacityOnDevice[Slot] ? Output->UiIndexCapacityOnDevice[Slot] : RENDERER_UI_INITIAL_INDICES;
+
+                while (VertexCapacity < Output->UiVertexCount)
+                {
+                        VertexCapacity *= 2;
+                }
+                while (IndexCapacity < Output->UiIndexCount)
+                {
+                        IndexCapacity *= 2;
+                }
+                if (!RendererFrame_GrowUiBuffers(Output, Slot, VertexCapacity, IndexCapacity))
+                {
+                        return false; // the overlay is skipped, the frame itself stays valid
+                }
+        }
+        if (Output->UiVertexBuffers[Slot].Mapped == NULL || Output->UiIndexBuffers[Slot].Mapped == NULL)
+        {
+                return false;
+        }
+        memcpy(Output->UiVertexBuffers[Slot].Mapped, Output->UiVertices, (USize)Output->UiVertexCount * sizeof(RendererUiVertex));
+        memcpy(Output->UiIndexBuffers[Slot].Mapped, Output->UiIndices, (USize)Output->UiIndexCount * sizeof(U32));
+
+        // the push block of the Ui shader: pixel -> NDC (y down), then the
+        // clip rect in fragment coordinates (origin bottom-left), per batch
+        memset(Push, 0, sizeof(Push));
+        Push[0] = 2.0f / (F32)Output->Width;
+        Push[1] = -2.0f / (F32)Output->Height;
+        Push[2] = -1.0f;
+        Push[3] = 1.0f;
+        Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->UiPipeline);
+        Vk.CmdBindVertexBuffers(Command, 0, 1, &Output->UiVertexBuffers[Slot].Buffer, &Offset);
+        Vk.CmdBindIndexBuffer(Command, Output->UiIndexBuffers[Slot].Buffer, 0, VK_INDEX_TYPE_UINT32);
+        memset(Writes, 0, sizeof(Writes));
+        memset(ImageInfos, 0, sizeof(ImageInfos));
+        Writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        Writes[0].dstBinding = 0;
+        Writes[0].descriptorCount = 1;
+        Writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        Writes[0].pImageInfo = ImageInfos;
+        ImageInfos[0].sampler = Output->LinearSampler;
+        ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        for (I = 0; I < Output->UiBatchCount; ++I)
+        {
+                RendererUiBatch* Batch = &Output->UiBatches[I];
+                RendererTexture* Texture = Batch->Texture ? Batch->Texture : Fallback;
+
+                // top-left rect -> fragment coordinates (y flips)
+                Push[4] = (F32)Batch->Clip.X;
+                Push[5] = (F32)Output->Height - (F32)(Batch->Clip.Y + Batch->Clip.Height);
+                Push[6] = (F32)(Batch->Clip.X + Batch->Clip.Width);
+                Push[7] = (F32)Output->Height - (F32)Batch->Clip.Y;
+                ImageInfos[0].imageView = Texture->Image.View;
+                Writes[0].dstSet = Output->UiSets[Slot][I];
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 1, Writes, 0, NULL);
+                Vk.CmdPushConstants(Command, Output->UiPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 8, Push);
+                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->UiPipelineLayout, 0, 1, &Output->UiSets[Slot][I], 0, NULL);
+                Vk.CmdDrawIndexed(Command, Batch->IndexCount, 1, Batch->IndexOffset, (I32)Batch->VertexOffset, 0);
+        }
+        return true;
+}
+
 Bool RendererFrame_RecordComposition(RendererOutput* Output)
 {
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
@@ -1237,6 +1487,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipeline);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipelineLayout, 0, 1, &Output->CompositionSet, 0, NULL);
         Vk.CmdDraw(Command, 3, 1, 0, 0);
+        RendererFrame_RecordUi(Output, Command); // a recording failure skips the overlay, the frame stays valid
         Vk.CmdEndRendering(Command);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {

@@ -40,8 +40,7 @@
                         extensions are AssetFormatUnknown.
         - Imported sources are built once and cached as engine assets beside the
                         source: same directory, same base name, MAP_EXTENSION
-                        ("NewSponza_Main_glTF_003.gltf" becomes
-                        "NewSponza_Main_glTF_003.pmap"). Asset_GetCachePath reports
+                        ("scene.gltf" becomes "scene.pmap"). Asset_GetCachePath reports
                         that path. A load reuses the cache whenever it exists;
                         delete the .pmap to reimport an edited source. The first
                         load of a heavy source is the import (read, convert, write),

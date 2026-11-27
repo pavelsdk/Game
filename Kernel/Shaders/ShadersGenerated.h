@@ -20,7 +20,8 @@ enum
 	ShaderLighting = 2,
 	ShaderComposition = 3,
 	ShaderShadow = 4,
-	ShaderCount = 5
+	ShaderUi = 5,
+	ShaderCount = 6
 };
 
 // Largest variant count of a single shader.

@@ -280,6 +280,14 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params);
 // Destroy the buffers and return the object. NULL-safe.
 void RendererMesh_Destroy(RendererMesh* Mesh);
 
+/* Update the material values the mesh pushes per draw (BaseColor, Roughness,
+* Metallic, Alpha), so live edits of a loaded world show without re-uploading
+* geometry. The values clamp exactly like RendererMesh_Create; the texture
+* bindings and flags stay (change those through a rebuild). Safe any time on
+* the main thread: the values are read when the next frame is recorded.
+* NULL-safe. */
+void RendererMesh_SetMaterialParams(RendererMesh* Mesh, const F32 BaseColor[3], F32 Roughness, F32 Metallic, F32 Alpha);
+
 // Textures (sampled material images, 8 bit RGBA)
 
 /* One texture to upload. Pixels is Width * Height tightly packed RGBA8
@@ -441,6 +449,43 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
 * NULL arguments, before BeginFrame, or when the draw list cannot grow (the
 * draw is skipped). */
 Bool RendererOutput_DrawMesh(RendererOutput* Output, const RendererMesh* Mesh, const F32 Transform[16]);
+
+// UI overlay (screen-space quads composed over the rendered frame)
+
+/* Clip rect of one UI batch: a top-left rect in pixel coordinates. A zero
+* width or height clips to the whole output. */
+typedef struct RendererUiRect
+{
+        I32 X;
+        I32 Y;
+        I32 Width;
+        I32 Height;
+} RendererUiRect;
+
+/* One UI quad vertex: Position in pixels from the top-left of the output,
+* Uv in texture space (0..1), Color packed 0xAABBGGRR (the R byte is the
+* lowest) with straight alpha. 20 bytes. */
+typedef struct RendererUiVertex
+{
+        F32 Position[2];
+        F32 Uv[2];
+        U32 Color;
+} RendererUiVertex;
+
+/* Pack 0..255 channel values into a RendererUiVertex color. */
+#define RENDERER_UI_COLOR(Red, Green, Blue, Alpha) ((U32)(Red) | ((U32)(Green) << 8) | ((U32)(Blue) << 16) | ((U32)(Alpha) << 24))
+
+/* Append one batch of UI quads to the current frame (between BeginFrame and
+* EndFrame): the vertices and indices are copied into the frame's staging,
+* Texture is sampled as uploaded (the module's white 1x1 default when NULL,
+* so plain color quads need no texture) and Clip bounds the batch (a zero
+* rect clips to the whole output). Consecutive calls with the same texture
+* and clip merge into one batch. The overlay renders after the tone-mapped
+* composition with straight-alpha blending, in submission order, so opaque
+* panels first, then thumbnails, then text and icons layer correctly.
+* Returns false before a valid frame, on a bad input, or when the frame's
+* batch table is full (the batch is skipped). */
+Bool RendererOutput_DrawUiQuads(RendererOutput* Output, const RendererUiVertex* Vertices, U32 VertexCount, const U32* Indices, U32 IndexCount, RendererTexture* Texture, RendererUiRect Clip);
 
 /* Record the frame (G-buffer, light binning, lighting, composition), submit it
 * and present. Returns false on a NULL output or a submit/present failure the
