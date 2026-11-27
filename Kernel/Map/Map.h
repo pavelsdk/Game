@@ -51,7 +51,8 @@
                         mesh maps to exactly one map material. A material carries
                         three optional texture paths (diffuse, normal, packed
                         roughness-metallic); the finalize uploads them (decoded
-                        with stb_image, deduplicated by path across the whole map)
+                        with stb_image, deduplicated by path across the whole
+                        map, edges above MAP_TEXTURE_MAX_DIMENSION downscaled)
                         into renderer textures the meshes bind: the textured
                         G-buffer variant samples them with the flat factors on
                         top, missing slots shade by factor alone. A texture
@@ -122,6 +123,14 @@
 * whole map images (the .pmap file image, the builder mesh copies, the
 * serialized save buffer), which the default 64 MiB gp arena cannot serve. */
 #define MAP_GP_LARGE_ARENA_BYTES ((ISize)1024 * 1024 * 1024)
+
+/* Longest texture edge accepted at load: larger images are downscaled with a
+* box filter (sRGB aware for base color) before the upload. One 4096 RGBA8
+* image with its mip chain costs ~85 MiB of device memory, so a 4K PBR set
+* (three maps per material) alone can exhaust a 4..6 GiB budget. */
+#ifndef MAP_TEXTURE_MAX_DIMENSION
+#define MAP_TEXTURE_MAX_DIMENSION 2048
+#endif
 
 /* Engine material flags, stored beside the ShaderFlag* bits in the Flags
 * field of a material (the renderer masks Flags down to the shader bits it

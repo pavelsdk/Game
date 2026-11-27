@@ -7,6 +7,7 @@
 #include "MapInternal.h"
 
 #include "../ThirdParty/Stb/stb_image.h"
+#include "../ThirdParty/Stb/stb_image_resize2.h"
 
 static void MapLoad_DestroyTextures(Map* MapData)
 {
@@ -147,6 +148,37 @@ static RendererTexture* MapLoad_LoadTexture(MapLoadTexture* Cache, U32* Count, S
         {
                 MapInternal_SetError("texture '%s' could not be decoded (missing or unsupported image)", Path);
                 return NULL;
+        }
+        if (Width > MAP_TEXTURE_MAX_DIMENSION || Height > MAP_TEXTURE_MAX_DIMENSION)
+        {
+                // a 4K set uploads as ~85 MiB per image with its mip chain,
+                // so oversized edges are downscaled before the upload (sRGB
+                // color is filtered in linear, data textures as stored)
+                int LongEdge = Width > Height ? Width : Height;
+                int OutWidth = (int)((F32)Width * (F32)MAP_TEXTURE_MAX_DIMENSION / (F32)LongEdge);
+                int OutHeight = (int)((F32)Height * (F32)MAP_TEXTURE_MAX_DIMENSION / (F32)LongEdge);
+                U8* Resized;
+
+                if (OutWidth < 1)
+                {
+                        OutWidth = 1;
+                }
+                if (OutHeight < 1)
+                {
+                        OutHeight = 1;
+                }
+                Resized = Srgb
+                        ? stbir_resize_uint8_srgb(Pixels, Width, Height, 0, NULL, OutWidth, OutHeight, 0, STBIR_RGBA)
+                        : stbir_resize_uint8_linear(Pixels, Width, Height, 0, NULL, OutWidth, OutHeight, 0, STBIR_4CHANNEL);
+                stbi_image_free(Pixels);
+                if (Resized == NULL)
+                {
+                        MapInternal_SetError("texture '%s' could not be downscaled for the load", Path);
+                        return NULL;
+                }
+                Pixels = Resized;
+                Width = OutWidth;
+                Height = OutHeight;
         }
         memset(&Params, 0, sizeof(Params));
         Params.Pixels = Pixels;

@@ -45,6 +45,7 @@ typedef struct ClientState
         F32 Pitch;
         Bool Fly; // F: fly instead of walking on the raycast ground
         Bool Captured; // the mouse is captured for look
+        F32 SpeedScale; // wheel scaled movement speed multiplier
         Bool EscKeyDown; // ESC is edge detected: release first, quit on the next press
         Bool Vsync;
         Bool VKeyDown;
@@ -124,15 +125,34 @@ static void ClientReleaseMouse(ClientState* State)
         ClipCursor(NULL);
 }
 
-// Window events: a lost focus releases the capture (alt tab, other windows).
+// Window events: a lost focus releases the capture (alt tab, other windows),
+// the wheel scales the movement speed of the free fly / walk camera.
 
 static void ClientEvent(const UiEvent* Event)
 {
         ClientState* State = (ClientState*)Event->UserData;
 
-        if (State != NULL && Event->Type == UiEventWindowBlur)
+        if (State == NULL)
+        {
+                return;
+        }
+        if (Event->Type == UiEventWindowBlur)
         {
                 ClientReleaseMouse(State);
+        }
+        else if (Event->Type == UiEventMouseWheel)
+        {
+                F32 Scale = State->SpeedScale * (Event->WheelDelta > 0 ? 1.25f : 0.8f);
+
+                if (Scale < 0.25f)
+                {
+                        Scale = 0.25f;
+                }
+                if (Scale > 16.0f)
+                {
+                        Scale = 16.0f;
+                }
+                State->SpeedScale = Scale;
         }
 }
 
@@ -208,7 +228,7 @@ static void ClientMove(ClientState* State, F32 Delta)
                 Wish[2] /= WishLength;
         }
         Sprint = Ui_IsKeyDown(0x10); // Shift
-        Speed = State->Diagonal * (Sprint ? 0.22f : 0.055f);
+        Speed = State->Diagonal * (Sprint ? 0.22f : 0.055f) * State->SpeedScale;
         Blend = Delta * 8.0f;
         if (Blend > 1.0f)
         {
@@ -242,13 +262,17 @@ static void ClientMove(ClientState* State, F32 Delta)
                         State->Position[1] += (Hit.Point[1] + Eye - State->Position[1]) * Rise;
                 }
         }
-        Margin = State->Diagonal * 0.25f;
-        State->Position[0] = State->Position[0] < State->Min[0] - Margin ? State->Min[0] - Margin : State->Position[0];
-        State->Position[0] = State->Position[0] > State->Max[0] + Margin ? State->Max[0] + Margin : State->Position[0];
-        State->Position[1] = State->Position[1] < State->Min[1] - 0.5f ? State->Min[1] - 0.5f : State->Position[1];
-        State->Position[1] = State->Position[1] > State->Max[1] + Margin ? State->Max[1] + Margin : State->Position[1];
-        State->Position[2] = State->Position[2] < State->Min[2] - Margin ? State->Min[2] - Margin : State->Position[2];
-        State->Position[2] = State->Position[2] > State->Max[2] + Margin ? State->Max[2] + Margin : State->Position[2];
+        // walking stays inside the world bounds, flying is free
+        if (!State->Fly)
+        {
+                Margin = State->Diagonal * 0.25f;
+                State->Position[0] = State->Position[0] < State->Min[0] - Margin ? State->Min[0] - Margin : State->Position[0];
+                State->Position[0] = State->Position[0] > State->Max[0] + Margin ? State->Max[0] + Margin : State->Position[0];
+                State->Position[1] = State->Position[1] < State->Min[1] - 0.5f ? State->Min[1] - 0.5f : State->Position[1];
+                State->Position[1] = State->Position[1] > State->Max[1] + Margin ? State->Max[1] + Margin : State->Position[1];
+                State->Position[2] = State->Position[2] < State->Min[2] - Margin ? State->Min[2] - Margin : State->Position[2];
+                State->Position[2] = State->Position[2] > State->Max[2] + Margin ? State->Max[2] + Margin : State->Position[2];
+        }
 }
 
 /* One frame: input, camera, lights, draw and stats. PollEvents is false
@@ -354,16 +378,16 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
         Camera.NearZ = State->Diagonal * 0.001f > 0.02f ? State->Diagonal * 0.001f : 0.02f;
         Camera.FarZ = State->Diagonal * 2.5f;
 
-        Environment.SunDirection[0] = 0.35f;
-        Environment.SunDirection[1] = -0.82f;
-        Environment.SunDirection[2] = 0.4f;
-        Environment.SunColor[0] = 0.1f;
-        Environment.SunColor[1] = 0.09f;
-        Environment.SunColor[2] = 0.08f;
-        Environment.AmbientColor[0] = 0.05f;
-        Environment.AmbientColor[1] = 0.05f;
-        Environment.AmbientColor[2] = 0.055f;
-        Environment.Exposure = 1.15f;
+        Environment.SunDirection[0] = 0.38f;
+        Environment.SunDirection[1] = -0.72f;
+        Environment.SunDirection[2] = 0.44f;
+        Environment.SunColor[0] = 2.2f;
+        Environment.SunColor[1] = 1.9f;
+        Environment.SunColor[2] = 1.5f;
+        Environment.AmbientColor[0] = 0.26f;
+        Environment.AmbientColor[1] = 0.28f;
+        Environment.AmbientColor[2] = 0.34f;
+        Environment.Exposure = 1.0f;
 
         // the movers drift through the hall on a slow orbit (the torches stay put)
         for (I = 0; I < CLIENT_MOVER_COUNT; ++I)
@@ -422,7 +446,7 @@ static void ClientSetupLights(ClientState* State)
         Bool AlongX = ExtentX >= ExtentZ;
         F32 Length = AlongX ? ExtentX : ExtentZ;
         F32 Width = AlongX ? ExtentZ : ExtentX;
-        F32 Radius = State->Diagonal * 0.12f;
+        F32 Radius = State->Diagonal * 0.18f;
         F32 Intensity = State->Diagonal * 0.9f;
         U32 I;
 
@@ -636,6 +660,26 @@ int main(int ArgCount, C8** Arguments)
         Map_GetBounds(World, WorldMin, WorldMax);
         printf("world bounds [%.1f %.1f %.1f] .. [%.1f %.1f %.1f]\n",
                 WorldMin[0], WorldMin[1], WorldMin[2], WorldMax[0], WorldMax[1], WorldMax[2]);
+        {
+                // an untextured material shades flat, so report how many bind one
+                U32 Total = Map_GetMaterialCount(World);
+                U32 Textured = 0;
+                U32 Mi;
+
+                for (Mi = 0; Mi < Total; ++Mi)
+                {
+                        MapMaterialInfo Material;
+
+                        if (Map_GetMaterial(World, Mi, &Material)
+                                && (Material.DiffuseTexture != NULL || Material.NormalTexture != NULL
+                                        || Material.RoughnessMetallicTexture != NULL))
+                        {
+                                ++Textured;
+                        }
+                }
+                printf("materials: %u of %u bind textures (edges above %d are downscaled at load)\n",
+                        Textured, Total, MAP_TEXTURE_MAX_DIMENSION);
+        }
 
         memset(&WindowParams, 0, sizeof(WindowParams));
         WindowParams.Title = "Phosphor - Clustered Deferred Renderer";
@@ -712,9 +756,11 @@ int main(int ArgCount, C8** Arguments)
         State.Pitch = -0.06f;
         State.Running = true;
         State.Vsync = true;
+        State.Fly = true; // start as a free fly camera, F drops onto the ground
+        State.SpeedScale = 1.0f;
         ClientSetupLights(&State);
         printf("controls: click = mouse look, WASD = move, Shift = sprint, Space/E = up, Ctrl/Q = down\n");
-        printf("F = fly / walk, V = vsync, ESC = release mouse, ESC again = quit\n");
+        printf("wheel = speed, F = fly / walk, V = vsync, ESC = release mouse, ESC again = quit\n");
 
         UiWindow_SetEventCallback(Window, ClientEvent);
         UiWindow_SetUserData(Window, &State);
