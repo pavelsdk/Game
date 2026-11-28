@@ -8,3 +8,9 @@
 /.vs
 /.vs/Game.slnx
 *.db
+/x64
+/x64/Release
+*.exe
+/Editor/x64
+/x64
+/Client/x64
