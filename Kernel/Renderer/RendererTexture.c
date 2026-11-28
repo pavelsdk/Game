@@ -99,6 +99,10 @@ static Bool RendererTextureUpload(RendererTexture* Texture, const void* Pixels)
                 return false; // a single row wider than the staging buffer
         }
         RowsPerPass = GlobalRenderer.UploadStagingSize / RowBytes;
+        if (RowsPerPass == 0)
+        {
+                return false; // guarded by the RowBytes check above; belt and braces
+        }
         while (Row < Texture->Height)
         {
                 VkCommandBuffer Command = GlobalRenderer.UploadCommand;
@@ -459,6 +463,30 @@ void RendererTexture_Destroy(RendererTexture* Texture)
                 return;
         }
         RendererMemory_DeferTexture(Texture); // retired once the in-flight frames are done, no device stall
+}
+
+void RendererTexture_GetSize(const RendererTexture* Texture, U32* Width, U32* Height)
+{
+        if (Width != NULL)
+        {
+                *Width = 0;
+        }
+        if (Height != NULL)
+        {
+                *Height = 0;
+        }
+        if (Texture == NULL)
+        {
+                return;
+        }
+        if (Width != NULL)
+        {
+                *Width = Texture->Width;
+        }
+        if (Height != NULL)
+        {
+                *Height = Texture->Height;
+        }
 }
 
 // Material descriptor sets

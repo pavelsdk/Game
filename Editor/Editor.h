@@ -60,6 +60,8 @@ typedef struct EditorState
         F32 Height;
         EditorUi Ui;
         EditorWorld World;
+        AssetJob* WorldJob; // the load / import in flight (NULL when idle)
+        C8 WorldJobPath[EDITOR_MAX_PATH]; // what it is loading, for the status line
         F32 LastSeconds; // 0 until the first frame
         Bool ShowAssets; // View menu toggles
         Bool ShowInspector;
@@ -77,9 +79,11 @@ void EditorFrame(EditorState* State, Bool PollEvents);
 
 /* World management (EditorViewport.c). */
 
-/* Open Path (.pmap or .gltf through the asset module) in the viewport,
- * replacing whatever was open. Returns false on a failed load (the world
- * state stays untouched and Status carries the reason). */
+/* Start opening Path (.pmap or .gltf): the load / import runs on its own
+ * thread and lands a few frames later (EditorViewport_PollOpen swaps it in).
+ * Replaces any load still in flight. Returns false when the job could not
+ * even start (the world state stays untouched and Status carries the
+ * reason); the caller has nothing else to do either way. */
 Bool EditorWorld_Open(EditorState* State, STR Path);
 
 /* Reload the current world from its engine path (after a material patch). */
@@ -96,9 +100,14 @@ void EditorWorld_CollectLights(EditorState* State);
 /* EditorViewport.c: the 3D preview (orbit camera, picking) and its strip. */
 void EditorViewport_Panel(EditorState* State, EditorRect Bounds);
 
-/* EditorViewport.c: the render state of the frame (camera from the orbit
- * state, the environment and the world draw). Called from EditorFrame. */
-void EditorViewport_Camera(RendererCamera* Camera, F32 Width, F32 Height);
+/* EditorViewport.c: swap in the finished world of a pending EditorWorld_Open
+ * (a no-op when nothing is loading). Called once per frame. */
+void EditorViewport_PollOpen(EditorState* State);
+
+/* EditorViewport.c: the render state of the frame: the orbit camera with the
+ * projection center shifted so the target sits in the middle of the visible
+ * Viewport rect, the environment and the world draw. */
+void EditorViewport_Camera(RendererCamera* Camera, EditorRect Viewport, F32 WindowWidth, F32 WindowHeight);
 void EditorViewport_Environment(RendererEnvironment* Environment);
 void EditorViewport_DrawWorld(EditorState* State, RendererCamera* Camera);
 
@@ -112,6 +121,10 @@ void EditorAssets_Shutdown(void);
 /* EditorAssets.c: the full path of the file selected in the browser (""
  * when none); the material editor's texture picker reads it. */
 STR EditorAssets_SelectedPath(void);
+
+/* EditorAssets.c: the working directory at startup. The browser's selected
+ * paths live under it, and stored map paths are made relative to it. */
+STR EditorAssets_BasePath(void);
 
 /* EditorMap.c: outliner plus the selected entity inspector. */
 void EditorMap_OutlinerPanel(EditorState* State, EditorRect Bounds);

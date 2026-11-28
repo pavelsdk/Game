@@ -149,7 +149,10 @@ static Bool FontBake(Font* FontData, U32 Side)
                 PackRanges[R].array_of_unicode_codepoints = NULL;
                 PackRanges[R].num_chars = (int)Count;
                 PackRanges[R].chardata_for_range = FontData->Ranges[R].Chars;
-                PackRanges[R].font_size = FontData->PixelHeight;
+                // STBTT_POINT_SIZE maps the em to the pixel size; a positive
+                // size would map the ascent-descent span instead (about 30%
+                // smaller for Poppins, whose span is 1.4 em)
+                PackRanges[R].font_size = STBTT_POINT_SIZE(FontData->PixelHeight);
         }
         // an empty range list still bakes (a font without glyphs measures text)
         if (!stbtt_PackFontRanges(&Pack, FontData->Data, 0, PackRanges, (int)FontData->RangeCount))
@@ -186,6 +189,11 @@ static Bool FontBake(Font* FontData, U32 Side)
         TextureParams.Height = Side;
         TextureParams.Srgb = false;
         TextureParams.Mipmaps = false;
+        if (FontData->Atlas != NULL)
+        {
+                RendererTexture_Destroy(FontData->Atlas); // a previous bake's texture must not leak on the retry
+                FontData->Atlas = NULL;
+        }
         FontData->Atlas = RendererTexture_Create(&TextureParams);
         MemoryGp_Free(GlobalFont.Gp, Pixels);
         MemoryGp_Free(GlobalFont.Gp, Coverage);
@@ -240,7 +248,7 @@ Font* Font_LoadMemory(const void* Data, ISize Size, F32 PixelHeight, const FontG
         }
         FontData->PixelHeight = PixelHeight;
         {
-                F32 Scale = stbtt_ScaleForPixelHeight(&FontData->Info, PixelHeight);
+                F32 Scale = stbtt_ScaleForMappingEmToPixels(&FontData->Info, PixelHeight);
                 int Ascent = 0;
                 int Descent = 0;
                 int LineGap = 0;

@@ -22,6 +22,7 @@ typedef struct EditorCamera
         Bool Panning;
         F32 LastX;
         F32 LastY;
+        F32 Moved; // pixels accumulated by the current drag (a click picks)
 } EditorCamera;
 
 static EditorCamera GlobalCamera;
@@ -76,19 +77,51 @@ static void EditorWorldSetup(EditorState* State, Map* MapData, STR SourcePath)
 
 Bool EditorWorld_Open(EditorState* State, STR Path)
 {
-        Map* MapData = Asset_Load(Path);
+        U32 Format = Asset_GetFormat(Path);
 
-        if (MapData == NULL)
+        if (Format == AssetFormatUnknown)
+        {
+                snprintf(State->Status, sizeof(State->Status), "'%s' is not a supported asset", Path);
+                return false;
+        }
+        if (State->WorldJob != NULL)
+        {
+                AssetJob_Discard(State->WorldJob); // a load still in flight is replaced
+                State->WorldJob = NULL;
+        }
+        State->WorldJob = Asset_LoadAsync(Path);
+        if (State->WorldJob == NULL)
         {
                 snprintf(State->Status, sizeof(State->Status), "load failed: %s", Asset_GetLastError());
                 return false;
+        }
+        snprintf(State->WorldJobPath, sizeof(State->WorldJobPath), "%s", Path);
+        snprintf(State->Status, sizeof(State->Status), "loading '%s'...", FileSystem_PathFileName(Path));
+        return true;
+}
+
+/* Swap the finished world of a pending open into the editor state. */
+
+void EditorViewport_PollOpen(EditorState* State)
+{
+        Map* MapData;
+
+        if (State->WorldJob == NULL || !AssetJob_IsComplete(State->WorldJob))
+        {
+                return;
+        }
+        MapData = AssetJob_Finalize(State->WorldJob);
+        State->WorldJob = NULL;
+        if (MapData == NULL)
+        {
+                snprintf(State->Status, sizeof(State->Status), "load failed: %s", Asset_GetLastError());
+                return;
         }
         if (State->World.MapData != NULL)
         {
                 Map_Destroy(State->World.MapData);
         }
-        EditorWorldSetup(State, MapData, Path);
-        return true;
+        EditorWorldSetup(State, MapData, State->WorldJobPath);
 }
 
 Bool EditorWorld_Reload(EditorState* State)
@@ -139,7 +172,7 @@ static void EditorCameraEye(F32 Eye[3])
 
 /* Build the camera of the frame from the orbit state. */
 
-static void EditorCameraBuild(RendererCamera* Camera, F32 Aspect)
+static void EditorCameraBuild(RendererCamera* Camera)
 {
         F32 Eye[3];
 
@@ -154,21 +187,34 @@ static void EditorCameraBuild(RendererCamera* Camera, F32 Aspect)
         Camera->FovYRadians = 1.04719755f;
         Camera->NearZ = 0.02f;
         Camera->FarZ = GlobalCamera.Distance * 6.0f + 100.0f;
-        (void)Aspect;
+        if (Camera->FarZ < 200.0f)
+        {
+                Camera->FarZ = 200.0f; // a closed-in camera still sees the far half of a huge world
+        }
 }
 
-/* Called from EditorFrame: the camera render state of the viewport. */
+/* NDC offset that moves the projection center onto the middle of the
+ * visible viewport: the world still renders across the whole window, but
+ * the orbit target stops hiding behind the side panels. */
 
-void EditorViewport_Camera(RendererCamera* Camera, F32 Width, F32 Height)
+static void EditorCameraOffset(F32 Offset[2], EditorRect Viewport, F32 WindowWidth, F32 WindowHeight)
 {
-        if (Width > 0.0f && Height > 0.0f)
+        if (WindowWidth <= 0.0f || WindowHeight <= 0.0f)
         {
-                EditorCameraBuild(Camera, Width / Height);
+                Offset[0] = 0.0f;
+                Offset[1] = 0.0f;
+                return;
         }
-        else
-        {
-                EditorCameraBuild(Camera, 16.0f / 9.0f);
-        }
+        Offset[0] = (Viewport.X + Viewport.Width * 0.5f) * 2.0f / WindowWidth - 1.0f;
+        Offset[1] = (Viewport.Y + Viewport.Height * 0.5f) * 2.0f / WindowHeight - 1.0f;
+}
+
+/* Called from EditorFrame: the camera render state of the frame. */
+
+void EditorViewport_Camera(RendererCamera* Camera, EditorRect Viewport, F32 WindowWidth, F32 WindowHeight)
+{
+        EditorCameraBuild(Camera);
+        EditorCameraOffset(Camera->CenterOffset, Viewport, WindowWidth, WindowHeight);
 }
 
 /* World draw of the frame: the open map through the frustum culling pass. */
@@ -203,6 +249,9 @@ void EditorViewport_Environment(RendererEnvironment* Environment)
 static void EditorViewportPick(EditorState* State, EditorRect Bounds, F32 Px, F32 Py)
 {
         RendererCamera Camera;
+        I32 WindowWidth = 0;
+        I32 WindowHeight = 0;
+        F32 Offset[2];
         F32 Eye[3];
         F32 Forward[3];
         F32 Right[3];
@@ -217,7 +266,17 @@ static void EditorViewportPick(EditorState* State, EditorRect Bounds, F32 Px, F3
         {
                 return;
         }
-        EditorCameraBuild(&Camera, Bounds.Width / Bounds.Height);
+        // the ray must match the renderer's projection exactly: the full
+        // window aspect (the world draws across it) plus the projection
+        // center offset the frame camera uses, or every click lands in the
+        // wrong place as soon as a panel is open
+        UiWindow_GetFramebufferSize(State->Window, &WindowWidth, &WindowHeight);
+        if (WindowWidth <= 0 || WindowHeight <= 0)
+        {
+                return;
+        }
+        EditorCameraBuild(&Camera);
+        EditorCameraOffset(Offset, Bounds, (F32)WindowWidth, (F32)WindowHeight);
         EditorCameraEye(Eye);
         Forward[0] = GlobalCamera.Target[0] - Eye[0];
         Forward[1] = GlobalCamera.Target[1] - Eye[1];
@@ -226,9 +285,10 @@ static void EditorViewportPick(EditorState* State, EditorRect Bounds, F32 Px, F3
         Forward[0] /= Length;
         Forward[1] /= Length;
         Forward[2] /= Length;
-        Right[0] = Forward[2];
+        // the renderer's screen right: cross(Forward, world up) = (-Fz, 0, Fx)
+        Right[0] = -Forward[2];
         Right[1] = 0.0f;
-        Right[2] = -Forward[0]; // cross(Forward, UpWorld)
+        Right[2] = Forward[0];
         Length = sqrtf(Right[0] * Right[0] + Right[2] * Right[2]);
         if (Length < 0.000001f)
         {
@@ -238,15 +298,17 @@ static void EditorViewportPick(EditorState* State, EditorRect Bounds, F32 Px, F3
         Right[2] /= Length;
         Up[0] = Right[1] * Forward[2] - Right[2] * Forward[1];
         Up[1] = Right[2] * Forward[0] - Right[0] * Forward[2];
-        Up[2] = Right[0] * Forward[1] - Right[1] * Forward[0]; // cross(Right, Forward)
+        Up[2] = Right[0] * Forward[1] - Right[1] * Forward[0]; // cross(Right, Forward) = screen up
         HalfH = tanf(Camera.FovYRadians * 0.5f);
-        HalfW = HalfH * (Bounds.Width / Bounds.Height);
-        Direction[0] = Forward[0] + Right[0] * (((Px - Bounds.X) / Bounds.Width) * 2.0f - 1.0f) * HalfW
-                + Up[0] * (1.0f - ((Py - Bounds.Y) / Bounds.Height) * 2.0f) * HalfH;
-        Direction[1] = Forward[1] + Right[1] * (((Px - Bounds.X) / Bounds.Width) * 2.0f - 1.0f) * HalfW
-                + Up[1] * (1.0f - ((Py - Bounds.Y) / Bounds.Height) * 2.0f) * HalfH;
-        Direction[2] = Forward[2] + Right[2] * (((Px - Bounds.X) / Bounds.Width) * 2.0f - 1.0f) * HalfW
-                + Up[2] * (1.0f - ((Py - Bounds.Y) / Bounds.Height) * 2.0f) * HalfH;
+        HalfW = HalfH * ((F32)WindowWidth / (F32)WindowHeight);
+        {
+                F32 Nx = Px / (F32)WindowWidth * 2.0f - 1.0f - Offset[0];
+                F32 Ny = 1.0f - Py / (F32)WindowHeight * 2.0f + Offset[1];
+
+                Direction[0] = Forward[0] + Right[0] * Nx * HalfW + Up[0] * Ny * HalfH;
+                Direction[1] = Forward[1] + Right[1] * Nx * HalfW + Up[1] * Ny * HalfH;
+                Direction[2] = Forward[2] + Right[2] * Nx * HalfW + Up[2] * Ny * HalfH;
+        }
         if (Map_Raycast(State->World.MapData, Eye, Direction, Camera.FarZ, &Hit))
         {
                 State->World.SelectedEntity = Hit.Entity;
@@ -265,7 +327,8 @@ void EditorViewport_Panel(EditorState* State, EditorRect Bounds)
         EditorRect Strip;
         C8 Text[160];
 
-        EditorUi_Rect(Ui, Bounds, Ui->Theme.Viewport);
+        // no background quad: the viewport area shows the rendered world (the
+        // strip and the empty-world hints draw on top of the composition)
 
         // the strip: world name, reload / close, the camera hint
         Strip = EditorRectCutTop(&Bounds, EDITOR_UI_TOOLBAR_HEIGHT - 6.0f);
@@ -294,6 +357,8 @@ void EditorViewport_Panel(EditorState* State, EditorRect Bounds)
                                 GlobalCamera.Target[1] = (State->World.Min[1] + State->World.Max[1]) * 0.5f;
                                 GlobalCamera.Target[2] = (State->World.Min[2] + State->World.Max[2]) * 0.5f;
                                 GlobalCamera.Distance = State->World.Diagonal * 1.15f;
+                                GlobalCamera.Yaw = 0.72f; // reframe to the opening view, not just the distance
+                                GlobalCamera.Pitch = 0.46f;
                         }
                 }
                 if (State->World.MapData != NULL)
@@ -312,10 +377,10 @@ void EditorViewport_Panel(EditorState* State, EditorRect Bounds)
         // or middle, zoom with the wheel, click picks entities
         {
                 Bool Over = EditorRectContains(Bounds, Ui->Input.MouseX, Ui->Input.MouseY);
-                Bool Pressed = Ui->Input.MousePressed[0];
-                Bool Released = Ui->Input.MouseReleased[0];
+                Bool Pressed = Ui->Input.MousePressed[0] || Ui->Input.MousePressed[1] || Ui->Input.MousePressed[2];
+                Bool Released = Ui->Input.MouseReleased[0] || Ui->Input.MouseReleased[1] || Ui->Input.MouseReleased[2];
 
-                if (Over && Ui->Input.Wheel != 0.0f && !GlobalCamera.Dragging)
+                if (Over && Ui->Input.Wheel != 0.0f && !GlobalCamera.Dragging && !Ui->Input.MouseDown[1] && !Ui->Input.MouseDown[2])
                 {
                         F32 Scale = 1.0f - Ui->Input.Wheel * 0.12f;
 
@@ -332,11 +397,14 @@ void EditorViewport_Panel(EditorState* State, EditorRect Bounds)
                 }
                 if (Over && Pressed && Ui->Active == 0)
                 {
-                        GlobalCamera.Dragging = true;
+                        GlobalCamera.Dragging = true; // any button starts the drag, the right and middle ones pan
                         GlobalCamera.Panning = Ui->Input.MouseDown[1] || Ui->Input.MouseDown[2];
                         GlobalCamera.LastX = Ui->Input.MouseX;
                         GlobalCamera.LastY = Ui->Input.MouseY;
+                        GlobalCamera.Moved = 0.0f;
                         Ui->Input.MousePressed[0] = false;
+                        Ui->Input.MousePressed[1] = false;
+                        Ui->Input.MousePressed[2] = false;
                         Ui->Active = 0x7137;
                         Ui->HotNext = 0x7137;
                 }
@@ -347,6 +415,7 @@ void EditorViewport_Panel(EditorState* State, EditorRect Bounds)
 
                         GlobalCamera.LastX = Ui->Input.MouseX;
                         GlobalCamera.LastY = Ui->Input.MouseY;
+                        GlobalCamera.Moved += fabsf(DX) + fabsf(DY);
                         if (GlobalCamera.Panning)
                         {
                                 F32 CosPitch = cosf(GlobalCamera.Pitch);
@@ -373,19 +442,23 @@ void EditorViewport_Panel(EditorState* State, EditorRect Bounds)
                 if (Released && GlobalCamera.Dragging)
                 {
                         GlobalCamera.Dragging = false;
+                        if (Ui->Active == 0x7137)
+                        {
+                                Ui->Active = 0; // release the capture: every other widget works again
+                        }
                         // a click (no drag) picks the entity under the cursor
-                        if (fabsf(Ui->Input.MouseX - GlobalCamera.LastX) < 1.0f)
+                        if (GlobalCamera.Moved < 1.0f)
                         {
                                 EditorViewportPick(State, Bounds, Ui->Input.MouseX, Ui->Input.MouseY);
                         }
                 }
-                if (State->World.MapData == NULL)
+                if (State->World.MapData == NULL && Bounds.Width > 320.0f && Bounds.Height > 120.0f)
                 {
                         F32 Width = EditorUi_TextWidth(Ui, "drag = orbit - right drag = pan - wheel = zoom", Ui->Fonts.Body);
                         F32 X = Bounds.X + (Bounds.Width - Width) * 0.5f;
                         F32 Y = Bounds.Y + Bounds.Height * 0.5f - 20.0f;
 
-                        EditorUi_Icon(Ui, Bounds.X + Bounds.Width * 0.5f - 24.0f, Y - 56.0f, 48.0f, EDITOR_ICON_GLOBE, Ui->Theme.TextFaint);
+                        EditorUi_Icon(Ui, Bounds.X + Bounds.Width * 0.5f - 24.0f, Y - 64.0f, 48.0f, EDITOR_ICON_GLOBE, Ui->Theme.TextFaint);
                         EditorUi_Text(Ui, X, Y, "drag = orbit - right drag = pan - wheel = zoom", Ui->Fonts.Body, Ui->Theme.TextMuted);
                         EditorUi_Text(Ui, X, Y + 20.0f, "click = select entity - open a map from the asset browser", Ui->Fonts.Body, Ui->Theme.TextMuted);
                 }

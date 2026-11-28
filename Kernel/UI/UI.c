@@ -20,6 +20,7 @@
 
 typedef UINT(*UiGetDpiForWindowFn)(HWND Handle);
 typedef HRESULT(*UiGetDpiForMonitorFn)(HMONITOR Handle, U32 Type, U32* DpiX, U32* DpiY);
+typedef BOOL(*UiAdjustRectForDpiFn)(LPRECT Rect, DWORD Style, BOOL Menu, DWORD ExStyle, UINT Dpi);
 
 typedef struct UiState
 {
@@ -29,6 +30,7 @@ typedef struct UiState
         volatile long Quit;
         UiGetDpiForWindowFn GetDpiForWindow;
         UiGetDpiForMonitorFn GetDpiForMonitor;
+        UiAdjustRectForDpiFn AdjustWindowRectExForDpi;
         HMODULE Shcore;
         HCURSOR Cursors[UiCursorCount];
         HMONITOR Monitors[UI_MAX_MONITORS];
@@ -218,6 +220,43 @@ static Bool UiResolveMonitor(const UiWindow* Window, I32 Monitor, UiMonitor* Out
 
 static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPARAM LParam);
 
+/* Grow a client rect to a window rect under the DPI of the window (or of the
+ * monitor it will appear on before it exists); per-monitor v2 needs the ForDpi
+ * variant or the decoration is computed at the wrong scale. */
+
+static void UiAdjustRect(HWND Handle, DWORD Style, DWORD ExStyle, RECT* Rect)
+{
+        U32 Dpi = UI_DEFAULT_DPI;
+
+        if (Handle != NULL && GlobalUi.GetDpiForWindow != NULL)
+        {
+                Dpi = GlobalUi.GetDpiForWindow(Handle);
+        }
+        else
+        {
+                UiMonitor Monitor;
+                POINT TopLeft;
+
+                TopLeft.x = Rect->left;
+                TopLeft.y = Rect->top;
+                if (MonitorFromPoint(TopLeft, MONITOR_DEFAULTTONEAREST) != NULL
+                        && UiFillMonitor(MonitorFromPoint(TopLeft, MONITOR_DEFAULTTONEAREST), &Monitor))
+                {
+                        Dpi = Monitor.DpiX;
+                }
+                else if (UiPrimaryMonitor(&Monitor))
+                {
+                        Dpi = Monitor.DpiX;
+                }
+        }
+        if (GlobalUi.AdjustWindowRectExForDpi != NULL)
+        {
+                GlobalUi.AdjustWindowRectExForDpi(Rect, Style, FALSE, ExStyle, Dpi);
+                return;
+        }
+        AdjustWindowRectEx(Rect, Style, FALSE, ExStyle);
+}
+
 static Bool UiEnsureClass()
 {
         WNDCLASSEXW Wc;
@@ -287,6 +326,7 @@ Bool Ui_Initialize(const UiParams* Params)
         if (User32 != NULL)
         {
                 GlobalUi.GetDpiForWindow = (UiGetDpiForWindowFn)(UPointer)GetProcAddress(User32, "GetDpiForWindow");
+                GlobalUi.AdjustWindowRectExForDpi = (UiAdjustRectForDpiFn)(UPointer)GetProcAddress(User32, "AdjustWindowRectExForDpi");
         }
         Shcore = LoadLibraryA("shcore.dll");
         if (Shcore != NULL)
@@ -302,6 +342,9 @@ Bool Ui_Initialize(const UiParams* Params)
                 }
         }
         GlobalUi.Quit = 0;
+        GlobalUi.FrameCallback = NULL; // a stale callback from a previous session must not fire
+        GlobalUi.FrameCallbackData = NULL;
+        GlobalUi.InFrameCallback = 0;
         GlobalUi.Initialized = 1;
         return true;
 }
@@ -319,6 +362,7 @@ void Ui_Shutdown()
         GlobalUi.Quit = 0;
         GlobalUi.GetDpiForWindow = NULL;
         GlobalUi.GetDpiForMonitor = NULL;
+        GlobalUi.AdjustWindowRectExForDpi = NULL;
         if (GlobalUi.Shcore != NULL)
         {
                 FreeLibrary(GlobalUi.Shcore);
@@ -462,6 +506,10 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                 UiSendSimple(Window, UiEventWindowFocus);
                 return 0;
         case WM_KILLFOCUS:
+                if (GetCapture() == Handle)
+                {
+                        ReleaseCapture(); // a lost focus also ends any drag: the up never arrives
+                }
                 UiSendSimple(Window, UiEventWindowBlur);
                 return 0;
         case WM_ENTERSIZEMOVE:
@@ -480,6 +528,9 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                         GlobalUi.FrameCallback(GlobalUi.FrameCallbackData);
                         GlobalUi.InFrameCallback = 0;
                 }
+                return 0;
+        case WM_DISPLAYCHANGE:
+                UiRefreshMonitors(); // hotplug / resolution change invalidates the cached list
                 return 0;
         case WM_DPICHANGED:
                 Rect = (RECT*)LParam;
@@ -527,6 +578,14 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                 {
                         Window->PendingSurrogate = 0;
                 }
+                if (Code < 0x20 && Code != 0x0D && Code != 0x08 && Code != 0x09)
+                {
+                        return 0; // control codes (Ctrl+letter) are shortcuts, not text
+                }
+                if (Code == 0x7F)
+                {
+                        return 0;
+                }
                 memset(&Event, 0, sizeof(Event));
                 Event.Key = Code;
                 UiSend(Window, UiEventCharacter, &Event);
@@ -538,42 +597,68 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                 UiSend(Window, UiEventMouseMove, &Event);
                 return 0;
         case WM_LBUTTONDOWN:
+                SetCapture(Handle); // drags keep their up event even outside the window
                 UiSendMouseButton(Window, UiEventMouseDown, VK_LBUTTON, LParam);
                 return 0;
         case WM_LBUTTONUP:
+                if (GetCapture() == Handle)
+                {
+                        ReleaseCapture();
+                }
                 UiSendMouseButton(Window, UiEventMouseUp, VK_LBUTTON, LParam);
                 return 0;
         case WM_LBUTTONDBLCLK:
+                // CS_DBLCLKS replaces the second press message, so this is a
+                // press too: the down state and the edge must both fire
+                UiSendMouseButton(Window, UiEventMouseDown, VK_LBUTTON, LParam);
                 UiSendMouseButton(Window, UiEventMouseDoubleClick, VK_LBUTTON, LParam);
                 return 0;
         case WM_RBUTTONDOWN:
+                SetCapture(Handle);
                 UiSendMouseButton(Window, UiEventMouseDown, VK_RBUTTON, LParam);
                 return 0;
         case WM_RBUTTONUP:
+                if (GetCapture() == Handle)
+                {
+                        ReleaseCapture();
+                }
                 UiSendMouseButton(Window, UiEventMouseUp, VK_RBUTTON, LParam);
                 return 0;
         case WM_RBUTTONDBLCLK:
+                UiSendMouseButton(Window, UiEventMouseDown, VK_RBUTTON, LParam);
                 UiSendMouseButton(Window, UiEventMouseDoubleClick, VK_RBUTTON, LParam);
                 return 0;
         case WM_MBUTTONDOWN:
+                SetCapture(Handle);
                 UiSendMouseButton(Window, UiEventMouseDown, VK_MBUTTON, LParam);
                 return 0;
         case WM_MBUTTONUP:
+                if (GetCapture() == Handle)
+                {
+                        ReleaseCapture();
+                }
                 UiSendMouseButton(Window, UiEventMouseUp, VK_MBUTTON, LParam);
                 return 0;
         case WM_MBUTTONDBLCLK:
+                UiSendMouseButton(Window, UiEventMouseDown, VK_MBUTTON, LParam);
                 UiSendMouseButton(Window, UiEventMouseDoubleClick, VK_MBUTTON, LParam);
                 return 0;
         case WM_XBUTTONDOWN:
+                SetCapture(Handle);
                 Key = (GET_XBUTTON_WPARAM(WParam) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2;
                 UiSendMouseButton(Window, UiEventMouseDown, Key, LParam);
                 return TRUE;
         case WM_XBUTTONUP:
+                if (GetCapture() == Handle)
+                {
+                        ReleaseCapture();
+                }
                 Key = (GET_XBUTTON_WPARAM(WParam) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2;
                 UiSendMouseButton(Window, UiEventMouseUp, Key, LParam);
                 return TRUE;
         case WM_XBUTTONDBLCLK:
                 Key = (GET_XBUTTON_WPARAM(WParam) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2;
+                UiSendMouseButton(Window, UiEventMouseDown, Key, LParam);
                 UiSendMouseButton(Window, UiEventMouseDoubleClick, Key, LParam);
                 return TRUE;
         case WM_MOUSEWHEEL:
@@ -601,6 +686,7 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                         }
                         return TRUE;
                 }
+                return DefWindowProcW(Handle, Message, WParam, LParam);
                 break;
         case WM_GETMINMAXINFO:
         {
@@ -616,7 +702,7 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                         Track.top = 0;
                         Track.right = Window->MinWidth;
                         Track.bottom = Window->MinHeight;
-                        AdjustWindowRectEx(&Track, Style, FALSE, ExStyle);
+                        UiAdjustRect(Handle, Style, ExStyle, &Track);
                         if (Window->MinWidth > 0)
                         {
                                 Info->ptMinTrackSize.x = Track.right - Track.left;
@@ -631,7 +717,7 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
         case WM_DROPFILES:
         {
                 HDROP Drop = (HDROP)WParam;
-                UINT Count = DragQueryFileA(Drop, 0xFFFFFFFF, NULL, 0);
+                UINT Count = DragQueryFileW(Drop, 0xFFFFFFFF, NULL, 0);
                 UINT I;
                 ISize Total = 0;
                 STR* Files = NULL;
@@ -642,7 +728,7 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
                         Files = (STR*)MemoryGp_Alloc(GlobalUi.Gp, (ISize)sizeof(STR) * (ISize)Count, MemoryTagEngine);
                         for (I = 0; I < Count; I++)
                         {
-                                Total += (ISize)DragQueryFileA(Drop, I, NULL, 0) + 1;
+                                Total += (ISize)DragQueryFileW(Drop, I, NULL, 0) * 3 + 1; // wide to UTF-8 can triple
                         }
                         if (Total > 0)
                         {
@@ -655,11 +741,22 @@ static LRESULT CALLBACK UiWndProc(HWND Handle, UINT Message, WPARAM WParam, LPAR
 
                         for (I = 0; I < Count; I++)
                         {
-                                UINT Length = DragQueryFileA(Drop, I, NULL, 0);
+                                WCHAR Wide[1024];
+                                UINT Length = DragQueryFileW(Drop, I, Wide, (UINT)(sizeof(Wide) / sizeof(Wide[0])));
+                                int Bytes = 0;
 
+                                if (Length > (UINT)(sizeof(Wide) / sizeof(Wide[0])) - 1)
+                                {
+                                        Length = (UINT)(sizeof(Wide) / sizeof(Wide[0])) - 1; // a truncated path stays NUL-terminated
+                                }
+                                Wide[Length] = L'\0';
                                 Files[I] = Cursor;
-                                DragQueryFileA(Drop, I, Cursor, Length + 1);
-                                Cursor += Length + 1;
+                                Cursor[0] = '\0'; // an undecodable drop reads as empty, the rest still lands
+                                Bytes = WideCharToMultiByte(CP_UTF8, 0, Wide, -1, Cursor, (int)(Total - (Cursor - Buffer)), NULL, NULL);
+                                if (Bytes > 0)
+                                {
+                                        Cursor += Bytes;
+                                }
                         }
                         memset(&Event, 0, sizeof(Event));
                         Event.FileCount = Count;
@@ -785,8 +882,16 @@ UiWindow* UiWindow_Create(const UiWindowParams* Params)
         }
         X = Params->X;
         Y = Params->Y;
+        if (X == UI_WINDOW_DEFAULT)
+        {
+                X = 0;
+        }
+        if (Y == UI_WINDOW_DEFAULT)
+        {
+                Y = 0;
+        }
         UseDefaultPosition = false;
-        if (X == UI_WINDOW_DEFAULT && Y == UI_WINDOW_DEFAULT)
+        if ((Params->X == UI_WINDOW_DEFAULT) && (Params->Y == UI_WINDOW_DEFAULT))
         {
                 if (Style & WS_POPUP)
                 {
@@ -802,9 +907,11 @@ UiWindow* UiWindow_Create(const UiWindowParams* Params)
         Rect.top = 0;
         Rect.right = Params->Width;
         Rect.bottom = Params->Height;
-        AdjustWindowRectEx(&Rect, Style, FALSE, ExStyle);
+        Rect.left = UseDefaultPosition ? 0 : X; // the monitor lookup below wants the future position
+        Rect.top = UseDefaultPosition ? 0 : Y;
+        UiAdjustRect(NULL, Style, ExStyle, &Rect);
         Handle = UiCreateWindowHandle(ExStyle, Style,
-                UseDefaultPosition ? CW_USEDEFAULT : (int)(Rect.left + X), UseDefaultPosition ? 0 : (int)(Rect.top + Y),
+                UseDefaultPosition ? CW_USEDEFAULT : (int)Rect.left, UseDefaultPosition ? 0 : (int)Rect.top,
                 (int)(Rect.right - Rect.left), (int)(Rect.bottom - Rect.top), Params, Window);
         if (Handle == NULL)
         {
@@ -837,6 +944,7 @@ Bool UiWindow_Destroy(UiWindow* Window)
         {
                 DestroyWindow(Window->Handle);
         }
+        Window->ShouldClose = false;
         return MemoryGp_Free(GlobalUi.Gp, Window);
 }
 
@@ -879,11 +987,18 @@ void* UiWindow_GetUserData(const UiWindow* Window)
 
 void UiWindow_SetTitle(UiWindow* Window, STR Title)
 {
+        WCHAR Wide[256];
+        int Length;
+
         if (Window == NULL || Window->Handle == NULL || Title == NULL)
         {
                 return;
         }
-        SetWindowTextA(Window->Handle, Title);
+        Length = MultiByteToWideChar(CP_UTF8, 0, Title, -1, Wide, (int)(sizeof(Wide) / sizeof(Wide[0])));
+        if (Length > 0)
+        {
+                SetWindowTextW(Window->Handle, Wide);
+        }
 }
 
 void UiWindow_Show(UiWindow* Window)
@@ -953,12 +1068,12 @@ void UiWindow_SetPosition(UiWindow* Window, I32 X, I32 Y)
         }
         Style = (DWORD)GetWindowLongPtrA(Window->Handle, GWL_STYLE);
         ExStyle = (DWORD)GetWindowLongPtrA(Window->Handle, GWL_EXSTYLE);
-        Rect.left = 0;
-        Rect.top = 0;
+        Rect.left = X;
+        Rect.top = Y;
         Rect.right = 1;
         Rect.bottom = 1;
-        AdjustWindowRectEx(&Rect, Style, FALSE, ExStyle);
-        SetWindowPos(Window->Handle, NULL, X + Rect.left, Y + Rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        UiAdjustRect(Window->Handle, Style, ExStyle, &Rect);
+        SetWindowPos(Window->Handle, NULL, Rect.left, Rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
 void UiWindow_GetPosition(const UiWindow* Window, I32* X, I32* Y)
@@ -1008,7 +1123,7 @@ void UiWindow_SetSize(UiWindow* Window, I32 Width, I32 Height)
         Rect.top = 0;
         Rect.right = Width;
         Rect.bottom = Height;
-        AdjustWindowRectEx(&Rect, Style, FALSE, ExStyle);
+        UiAdjustRect(Window->Handle, Style, ExStyle, &Rect);
         SetWindowPos(Window->Handle, NULL, 0, 0, Rect.right - Rect.left, Rect.bottom - Rect.top, SWP_NOMOVE | SWP_NOZORDER);
 }
 

@@ -38,7 +38,8 @@ typedef struct EditorRect
         F32 Height;
 } EditorRect;
 
-// One 0xAABBGGRR color (RENDERER_UI_COLOR packs the same layout).
+// One 0xAABBGGRR color (RENDERER_UI_COLOR packs the same layout), rgb in
+// display space: the Ui shader linearizes it for the sRGB attachment.
 typedef U32 EditorColor;
 
 // Pack a color written as 0xRRGGBB plus an 0..255 alpha into the overlay
@@ -80,7 +81,10 @@ typedef struct EditorTheme
         EditorColor SwatchBorder;
 } EditorTheme;
 
-// Input state of one frame (edges computed in EditorUi_BeginFrame).
+// Input state of one frame. The down states are reconciled from the OS poll
+// in BeginFrame; the press / release / repeat edges and the characters come
+// from the window events and live exactly until the next Flush, so a click
+// that lands entirely between two frames still registers.
 
 typedef struct EditorUiInput
 {
@@ -91,7 +95,6 @@ typedef struct EditorUiInput
         F32 PrevMouseX;
         F32 PrevMouseY;
         Bool MouseDown[3]; // left, right, middle
-        Bool WasMouseDown[3];
         Bool MousePressed[3];
         Bool MouseReleased[3];
         Bool MouseDouble[3];
@@ -127,6 +130,7 @@ typedef struct EditorFonts
         Font* Heading; // Poppins SemiBold 13
         Font* Icons; // Remix Icon 15
         Font* IconsLarge; // Remix Icon 18
+        Font* IconsHero; // Remix Icon 40 (empty-state art)
 } EditorFonts;
 
 typedef struct EditorUi
@@ -141,6 +145,10 @@ typedef struct EditorUi
         U32 Active;
         U32 HotNext;
         U32 NextId;
+        // id scope stack of this frame: rows push their index so equal labels
+        // in different rows stay distinct and ids survive scrolling
+        U32 IdStack[16];
+        U32 IdDepth;
         // layered quad lists, flushed in order: solids, images, text, icons
         EditorQuad* Solids;
         U32 SolidCount;
@@ -160,6 +168,8 @@ typedef struct EditorUi
         U32 ClipDepth;
         // the focused text input of this frame (0 = none)
         U32 Focused;
+        // small gp the text input pastes the clipboard through
+        MemoryGp* ClipboardGp;
         // the tooltip requested this frame (drawn by the flush, on top)
         C8 Tooltip[96];
         F32 TooltipX;
@@ -207,9 +217,15 @@ EditorRect EditorRectCutBottom(EditorRect* Rect, F32 Height);
 EditorRect EditorRectCutLeft(EditorRect* Rect, F32 Width);
 EditorRect EditorRectCutRight(EditorRect* Rect, F32 Width);
 
-/* Widget ids: hash of the label plus the row seed, so equal labels in
- * different rows stay distinct. */
+/* Widget ids: hash of the label, the row seed and the enclosing id scope
+ * (see EditorUi_PushId), so equal labels in different rows stay distinct. */
 U32 EditorUiId(EditorUi* Ui, STR Label, U32 Seed);
+
+/* Push / pop an id scope: everything drawn between the pair hashes the seed
+ * into its ids. List code pushes the row index so ids survive scrolling and
+ * equal labels stay distinct. Pairs must balance within a frame. */
+void EditorUi_PushId(EditorUi* Ui, U32 Seed);
+void EditorUi_PopId(EditorUi* Ui);
 
 // Drawing (all clip against Ui->Clip)
 
@@ -217,9 +233,23 @@ void EditorUi_Rect(EditorUi* Ui, EditorRect Rect, EditorColor Color);
 void EditorUi_RectOutline(EditorUi* Ui, EditorRect Rect, EditorColor Color, F32 Thickness);
 void EditorUi_HLine(EditorUi* Ui, F32 X, F32 Y, F32 Width, EditorColor Color);
 void EditorUi_VLine(EditorUi* Ui, F32 X, F32 Y, F32 Height, EditorColor Color);
+
+/* Top Y of a vertically centered line: the font's real line height, so the
+ * em-to-pixel mapping of Font.c lands the text where it looks centered. */
+F32 EditorUi_TextY(EditorRect Bounds, const Font* FontData);
+
 void EditorUi_Text(EditorUi* Ui, F32 X, F32 Y, STR Text, Font* FontData, EditorColor Color);
 void EditorUi_TextRight(EditorUi* Ui, EditorRect Bounds, STR Text, Font* FontData, EditorColor Color);
+
+/* Truncated to the bounds with a trailing ellipsis; the Tail variant keeps
+ * the end of the string, for paths where the last component matters. */
 void EditorUi_TextClipped(EditorUi* Ui, EditorRect Bounds, STR Text, Font* FontData, EditorColor Color);
+void EditorUi_TextClippedTail(EditorUi* Ui, EditorRect Bounds, STR Text, Font* FontData, EditorColor Color);
+
+/* Pack linear 0..1 channels into a displayable swatch color (the sRGB
+ * encoding of the value). */
+U32 EditorUi_SwatchColor(const F32 Linear[3]);
+
 void EditorUi_Icon(EditorUi* Ui, F32 X, F32 Y, F32 Size, U32 Codepoint, EditorColor Color);
 void EditorUi_Image(EditorUi* Ui, EditorRect Rect, RendererTexture* Texture, EditorColor Tint);
 F32 EditorUi_TextWidth(EditorUi* Ui, STR Text, Font* FontData);
@@ -243,15 +273,17 @@ Bool EditorUi_Tab(EditorUi* Ui, EditorRect Rect, STR Label, Bool Selected);
 /* Checkbox with a trailing label. Returns true on the toggle click. */
 Bool EditorUi_Checkbox(EditorUi* Ui, EditorRect Rect, STR Label, Bool* Value);
 
-/* Horizontal drag slider (0..1 across Rect) with the value printed on top.
- * Returns true when the value changed this frame. */
+/* Horizontal drag slider (Min..Max across Rect) with the value at the right
+ * end. The stored value is never clamped, only the drawn bar follows the
+ * range. Returns true when the value changed this frame. */
 Bool EditorUi_Slider(EditorUi* Ui, EditorRect Rect, STR Label, F32* Value, F32 Min, F32 Max);
 
 /* R/G/B sliders plus a swatch. Returns true when the color changed. */
 Bool EditorUi_ColorEdit(EditorUi* Ui, EditorRect Rect, STR Label, F32 Color[3]);
 
 /* Single line text input. Returns true when the text changed (typed or
- * edited); Enter clears the focus. Focus follows the click. */
+ * edited); Enter or Esc clears the focus, a click toggles it, Ctrl+C / X / V
+ * work on the whole field and long text scrolls under the caret. */
 Bool EditorUi_TextInput(EditorUi* Ui, EditorRect Rect, C8* Buffer, U32 Capacity);
 
 /* Selectable list row. Returns true on the click (the selection itself is
@@ -271,9 +303,10 @@ Bool EditorUi_Header(EditorUi* Ui, EditorRect Rect, STR Label, U32 Icon, Bool* O
  * full pixel height the region shows. */
 F32 EditorUi_Scrollbar(EditorUi* Ui, EditorRect Rect, F32 Scroll, F32 ContentHeight);
 
-/* A scroll region: pushes the clip rect, eats the wheel over Bounds and
- * returns the scroll offset the content should draw at (positive scrolls
- * the content up). Call EditorUi_EndScroll when the region content ends. */
+/* A scroll region: pushes the clip rect (intersected with the enclosing
+ * one), eats the wheel over Bounds and returns the scroll offset the content
+ * should draw at (positive scrolls the content up). Call EditorUi_EndScroll
+ * when the region content ends. */
 F32 EditorUi_BeginScroll(EditorUi* Ui, EditorRect Bounds, F32* Scroll, F32 ContentHeight);
 void EditorUi_EndScroll(EditorUi* Ui);
 

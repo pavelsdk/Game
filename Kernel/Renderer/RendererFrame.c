@@ -168,6 +168,12 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
 
         RendererMathLookAt(Uniform->View, Camera->Position, Camera->Target, Up);
         RendererMathPerspective(Uniform->Proj, Camera->FovYRadians, (F32)Output->Width / (F32)Output->Height, Camera->NearZ, Camera->FarZ);
+        // a shifted projection center: the view axis projects onto
+        // +CenterOffset instead of the NDC origin (m[8] = -Ox, m[9] = -Oy of
+        // the standard perspective matrix), so the editor can keep the orbit
+        // target in the middle of the visible viewport
+        Uniform->Proj[8] = -Camera->CenterOffset[0];
+        Uniform->Proj[9] = -Camera->CenterOffset[1];
         // ViewProj must be Proj * View: GBuffer.vert evaluates
         // ViewProj * Model * pos, so the view transform has to be applied to
         // world space first and the projection last. The previous
@@ -661,7 +667,9 @@ Bool RendererOutput_DrawUiQuads(RendererOutput* Output, const RendererUiVertex* 
                 Output->UiIndices = NewIndices;
                 Output->UiIndexCapacity = NewCapacity;
         }
-        // consecutive calls with the same texture and clip merge
+        // consecutive calls with the same texture and clip merge; the
+        // incoming indices are zero-based per call, so a merge rebases them
+        // onto the vertices the batch already holds
         Batch = Output->UiBatchCount > 0 ? &Output->UiBatches[Output->UiBatchCount - 1] : NULL;
         if (Batch == NULL || Batch->Texture != Texture || Batch->Clip.X != Clip.X || Batch->Clip.Y != Clip.Y
                 || Batch->Clip.Width != Clip.Width || Batch->Clip.Height != Clip.Height)
@@ -675,8 +683,16 @@ Bool RendererOutput_DrawUiQuads(RendererOutput* Output, const RendererUiVertex* 
                 Batch->IndexCount = 0;
                 ++Output->UiBatchCount;
         }
-        memcpy(Output->UiVertices + Output->UiVertexCount, Vertices, (USize)VertexCount * sizeof(RendererUiVertex));
-        memcpy(Output->UiIndices + Output->UiIndexCount, Indices, (USize)IndexCount * sizeof(U32));
+        {
+                U32 Base = Output->UiVertexCount - Batch->VertexOffset;
+                U32 K;
+
+                memcpy(Output->UiVertices + Output->UiVertexCount, Vertices, (USize)VertexCount * sizeof(RendererUiVertex));
+                for (K = 0; K < IndexCount; ++K)
+                {
+                        Output->UiIndices[Output->UiIndexCount + K] = Indices[K] + Base;
+                }
+        }
         Output->UiVertexCount += VertexCount;
         Output->UiIndexCount += IndexCount;
         Batch->VertexCount += VertexCount;

@@ -284,9 +284,9 @@ static const C8* RendererCore_CachePath()
                 return RendererCachePath;
         }
         ExePath[0] = '\0';
-        if (GetModuleFileNameA(NULL, ExePath, sizeof(ExePath)) == 0)
+        if (GetModuleFileNameA(NULL, ExePath, sizeof(ExePath)) == 0 || strlen(ExePath) + 1 >= sizeof(ExePath))
         {
-                return RENDERER_CACHE_FILE; // resolution failed: fall back to the working directory
+                return RENDERER_CACHE_FILE; // resolution failed or truncated: fall back to the working directory
         }
         while (ExePath[Length] != '\0')
         {

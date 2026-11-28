@@ -12,7 +12,7 @@ layout(push_constant) uniform PushData
 
 layout(location = 0) in vec2 InPosition; // pixels, top-left origin
 layout(location = 1) in vec2 InUv;
-layout(location = 2) in vec4 InColor; // straight alpha, UNORM bytes
+layout(location = 2) in vec4 InColor; // straight alpha, display-space rgb bytes
 
 layout(location = 0) out vec2 OutUv;
 layout(location = 1) out vec4 OutColor;

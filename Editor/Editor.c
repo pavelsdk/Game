@@ -38,6 +38,21 @@ static void EditorEvent(const UiEvent* Event)
                 State->Running = false;
                 return;
         }
+        if (Event->Type == UiEventFilesDrop && Event->Files != NULL && Event->FileCount > 0)
+        {
+                // open the first supported dropped file (maps and gltf scenes)
+                U32 I;
+
+                for (I = 0; I < Event->FileCount; ++I)
+                {
+                        if (Asset_GetFormat(Event->Files[I]) != AssetFormatUnknown)
+                        {
+                                EditorWorld_Open(State, Event->Files[I]);
+                                break;
+                        }
+                }
+                return;
+        }
         EditorUi_Event(&State->Ui, Event);
 }
 
@@ -52,12 +67,17 @@ static U32 EditorMenuBarMenu(EditorState* State, EditorRect Rect, STR Label, con
         static U32 Open = EDITOR_NO_SELECTION; // the open menu of this bar
         U32 Id = EditorUiId(Ui, Label, 0x4E8);
         Bool Hover = EditorRectContains(Rect, Ui->Input.MouseX, Ui->Input.MouseY);
-
         if (Ui->Input.MousePressed[0])
         {
                 if (Hover)
                 {
                         Open = Open == Id ? EDITOR_NO_SELECTION : Id;
+                        Ui->Input.MousePressed[0] = false;
+                }
+                else if (Open == Id && Ui->DropdownOpen && !EditorRectContains(Ui->DropdownBounds, Ui->Input.MouseX, Ui->Input.MouseY))
+                {
+                        Open = EDITOR_NO_SELECTION; // a click outside the open list closes it
+                        Ui->DropdownOpen = false;
                         Ui->Input.MousePressed[0] = false;
                 }
                 else if (Open != EDITOR_NO_SELECTION && !Ui->DropdownOpen)
@@ -69,6 +89,10 @@ static U32 EditorMenuBarMenu(EditorState* State, EditorRect Rect, STR Label, con
         if (Open != EDITOR_NO_SELECTION && Hover && Open != Id)
         {
                 Open = Id; // hover switches between the open menus
+        }
+        if (Open == Id && !Ui->DropdownOpen)
+        {
+                Open = EDITOR_NO_SELECTION; // Esc (or anything else) closed the popup: stay closed, do not republish it next frame
         }
         if (Open != Id && Ui->DropdownActive == Id)
         {
@@ -82,6 +106,14 @@ static U32 EditorMenuBarMenu(EditorState* State, EditorRect Rect, STR Label, con
                 List.Y += Rect.Height;
                 List.Width = 190.0f;
                 List.Height = EDITOR_UI_ROW_HEIGHT * (F32)Count + 4.0f;
+                if (List.Y + List.Height > Ui->Height)
+                {
+                        List.Y = Rect.Y - List.Height; // flip above the menu header
+                        if (List.Y < 0.0f)
+                        {
+                                List.Y = 0.0f;
+                        }
+                }
                 Ui->DropdownBounds = List;
                 Ui->DropdownItems = Items;
                 Ui->DropdownCount = Count;
@@ -106,8 +138,14 @@ static U32 EditorMenuBarMenu(EditorState* State, EditorRect Rect, STR Label, con
                 }
         }
         EditorUi_Rect(Ui, Rect, Open == Id ? Ui->Theme.PanelOverlay : (Hover ? Ui->Theme.RowHover : Ui->Theme.Window));
-        EditorUi_Text(Ui, Rect.X + 12.0f, Rect.Y + (Rect.Height - 13.0f) * 0.5f, Label, Ui->Fonts.Heading, Ui->Theme.Text);
+        EditorUi_Text(Ui, Rect.X + 12.0f, EditorUi_TextY(Rect, Ui->Fonts.Heading), Label, Ui->Fonts.Heading, Ui->Theme.Text);
         return EDITOR_NO_SELECTION;
+}
+
+/* The header of one menu item: the width follows the label so nothing clips. */
+static F32 EditorMenuHeaderWidth(EditorUi* Ui, STR Label)
+{
+        return EditorUi_TextWidth(Ui, Label, Ui->Fonts.Heading) + 24.0f;
 }
 
 static void EditorMenuBar(EditorState* State, EditorRect Rect)
@@ -124,7 +162,7 @@ static void EditorMenuBar(EditorState* State, EditorRect Rect)
 
                 Menu.X = Rect.X + 4.0f;
                 Menu.Y = Rect.Y + 2.0f;
-                Menu.Width = 56.0f;
+                Menu.Width = EditorMenuHeaderWidth(Ui, "File");
                 Menu.Height = Rect.Height - 4.0f;
                 switch (EditorMenuBarMenu(State, Menu, "File", FileItems, 3))
                 {
@@ -141,7 +179,8 @@ static void EditorMenuBar(EditorState* State, EditorRect Rect)
                         default:
                                 break;
                 }
-                Menu.X += 58.0f;
+                Menu.X += Menu.Width + 2.0f;
+                Menu.Width = EditorMenuHeaderWidth(Ui, "View");
                 switch (EditorMenuBarMenu(State, Menu, "View", ViewItems, 2))
                 {
                         case 0:
@@ -153,12 +192,12 @@ static void EditorMenuBar(EditorState* State, EditorRect Rect)
                         default:
                                 break;
                 }
-                Menu.X += 58.0f;
+                Menu.X += Menu.Width + 2.0f;
+                Menu.Width = EditorMenuHeaderWidth(Ui, "Help");
                 switch (EditorMenuBarMenu(State, Menu, "Help", HelpItems, 1))
                 {
                         case 0:
-                                snprintf(State->Status, sizeof(State->Status),
-                                        "Phosphor Editor - kernel %s - clustered deferred renderer with PhosphorGI", Kernel_GetVersion());
+                                snprintf(State->Status, sizeof(State->Status), "Phosphor Editor - kernel %s - clustered deferred renderer with PhosphorGI", Kernel_GetVersion());
                                 break;
                         default:
                                 break;
@@ -194,9 +233,6 @@ static void EditorToolbar(EditorState* State, EditorRect Rect)
 
                         if (EditorUi_ToggleButton(Ui, Button, EDITOR_ICON_LAYERS, "World outliner", &Tab))
                         {
-                        }
-                        if (Tab)
-                        {
                                 GlobalRightTab = EditorTabWorld;
                         }
                 }
@@ -205,9 +241,6 @@ static void EditorToolbar(EditorState* State, EditorRect Rect)
                         Bool Tab = GlobalRightTab == EditorTabMaterials;
                         if (EditorUi_ToggleButton(Ui, Button, EDITOR_ICON_PALETTE, "Material editor", &Tab))
                         {
-                        }
-                        if (Tab)
-                        {
                                 GlobalRightTab = EditorTabMaterials;
                         }
                 }
@@ -215,9 +248,6 @@ static void EditorToolbar(EditorState* State, EditorRect Rect)
                 {
                         Bool Tab = GlobalRightTab == EditorTabMap;
                         if (EditorUi_ToggleButton(Ui, Button, EDITOR_ICON_MAP, "Map document", &Tab))
-                        {
-                        }
-                        if (Tab)
                         {
                                 GlobalRightTab = EditorTabMap;
                         }
@@ -231,26 +261,48 @@ static void EditorStatusBar(EditorState* State, EditorRect Rect)
         RendererStats Stats;
         RendererStreamingStats Streaming;
         C8 Text[96];
+        Bool HaveStats;
 
         EditorUi_Rect(Ui, Rect, Ui->Theme.Panel);
         EditorUi_HLine(Ui, Rect.X, Rect.Y, Rect.Width, Ui->Theme.Border);
         EditorUi_Icon(Ui, Rect.X + 8.0f, Rect.Y + (Rect.Height - 15.0f) * 0.5f, 15.0f, EDITOR_ICON_INFO, Ui->Theme.Accent);
-        EditorUi_TextClipped(Ui, EditorRectShrink(Rect, 6.0f), State->Status, Ui->Fonts.BodySmall, Ui->Theme.TextMuted);
-        if (RendererOutput_GetStats(State->Output, &Stats))
+        HaveStats = RendererOutput_GetStats(State->Output, &Stats);
+        memset(&Streaming, 0, sizeof(Streaming));
+        if (HaveStats)
         {
                 Renderer_GetStreamingStats(&Streaming);
-                snprintf(Text, sizeof(Text), "%u fps   %u draws   %u lights   %.0f MiB textures",
-                        (U32)(Stats.SmoothedCpuFrameMs > 0.01f ? 1000.0f / Stats.SmoothedCpuFrameMs : 0.0f),
-                        Stats.DrawCalls, Stats.LightCount, (F64)Streaming.DeviceBytes / 1048576.0);
+        }
+        snprintf(Text, sizeof(Text), "%u fps   %u draws   %u lights   %.0f MiB textures",
+                (U32)(HaveStats && Stats.SmoothedCpuFrameMs > 0.01f ? 1000.0f / Stats.SmoothedCpuFrameMs : 0.0f),
+                HaveStats ? Stats.DrawCalls : 0, HaveStats ? Stats.LightCount : 0,
+                HaveStats ? (F64)Streaming.DeviceBytes / 1048576.0 : 0.0);
+        if (HaveStats)
+        {
                 EditorUi_TextRight(Ui, Rect, Text, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
+        }
+        {
+                // clip the status message against the right block so they never overlap
+                EditorRect Left = EditorRectShrink(Rect, 6.0f);
+                F32 RightEdge = HaveStats ? Rect.X + Rect.Width - 6.0f - EditorUi_TextWidth(Ui, Text, Ui->Fonts.BodySmall) - 12.0f
+                        : Rect.X + Rect.Width - 6.0f;
+
+                if (Left.X + Left.Width > RightEdge)
+                {
+                        Left.Width = RightEdge - Left.X;
+                }
+                if (Left.Width > 24.0f)
+                {
+                        EditorUi_TextClipped(Ui, Left, State->Status, Ui->Fonts.BodySmall, Ui->Theme.TextMuted);
+                }
         }
 }
 
 // The layout splitters
 
-/* Draggable vertical splitter at X: returns the new position. */
+/* Draggable vertical splitter at X: returns the new position. Id keys the
+ * drag to this splitter (the address of the caller's stored width, stable). */
 
-static F32 EditorSplitter(EditorState* State, F32 X, F32 Y, F32 Height, F32 Min, F32 Max)
+static F32 EditorSplitter(EditorState* State, F32 X, F32 Y, F32 Height, F32 Min, F32 Max, U32 Id)
 {
         EditorUi* Ui = &State->Ui;
         EditorRect Rect;
@@ -261,10 +313,10 @@ static F32 EditorSplitter(EditorState* State, F32 X, F32 Y, F32 Height, F32 Min,
         Rect.Height = Height;
         if (Ui->Input.MousePressed[0] && EditorRectContains(Rect, Ui->Input.MouseX, Ui->Input.MouseY) && Ui->Active == 0)
         {
-                Ui->Active = (U32)(UPointer)(USize)&X ^ 0x5F1A;
+                Ui->Active = Id;
                 Ui->Input.MousePressed[0] = false;
         }
-        if (Ui->Active == ((U32)(UPointer)(USize)&X ^ 0x5F1A) && Ui->Input.MouseDown[0])
+        if (Ui->Active == Id && Ui->Input.MouseDown[0])
         {
                 X = Ui->Input.MouseX;
                 if (X < Min)
@@ -276,12 +328,12 @@ static F32 EditorSplitter(EditorState* State, F32 X, F32 Y, F32 Height, F32 Min,
                         X = Max;
                 }
         }
-        else if (Ui->Active == ((U32)(UPointer)(USize)&X ^ 0x5F1A))
+        else if (Ui->Active == Id)
         {
                 Ui->Active = 0;
         }
         EditorUi_Rect(Ui, Rect, EditorRectContains(Rect, Ui->Input.MouseX, Ui->Input.MouseY)
-                || Ui->Active == ((U32)(UPointer)(USize)&X ^ 0x5F1A) ? Ui->Theme.AccentDim : Ui->Theme.Panel);
+                || Ui->Active == Id ? Ui->Theme.AccentDim : Ui->Theme.Panel);
         return X;
 }
 
@@ -306,6 +358,14 @@ void EditorFrame(EditorState* State, Bool PollEvents)
                 State->Running = false;
         }
         UiWindow_GetFramebufferSize(State->Window, &WindowWidth, &WindowHeight);
+        if (WindowWidth <= 0 || WindowHeight <= 0)
+        {
+                // minimized: nothing renders, sleep until the next message
+                // instead of busy-spinning through empty frames
+                Ui_WaitEvents(UI_WAIT_INFINITE);
+                return;
+        }
+        EditorViewport_PollOpen(State); // the pending world load, when it finished
         EditorUi_BeginFrame(Ui, (F32)WindowWidth, (F32)WindowHeight);
 
         // the layout: menu, toolbar, panels around the viewport, status bar
@@ -320,6 +380,9 @@ void EditorFrame(EditorState* State, Bool PollEvents)
                 EditorUi_Rect(Ui, Bounds, Ui->Theme.Window);
                 EditorMenuBar(State, EditorRectCutTop(&Bounds, EDITOR_UI_MENU_HEIGHT));
                 EditorToolbar(State, EditorRectCutTop(&Bounds, EDITOR_UI_TOOLBAR_HEIGHT));
+                // the status bar is claimed before the panels so they never
+                // reach under it
+                EditorStatusBar(State, EditorRectCutBottom(&Bounds, EDITOR_UI_STATUS_HEIGHT));
 
                 // left panel and its splitter
                 if (State->ShowAssets)
@@ -328,8 +391,7 @@ void EditorFrame(EditorState* State, Bool PollEvents)
                         F32 X;
 
                         Panel.Width = State->LeftPanelWidth;
-                        X = EditorSplitter(State, Panel.X + Panel.Width, Bounds.Y, Bounds.Height,
-                                EDITOR_UI_PANEL_MIN_WIDTH, Bounds.Width * 0.5f);
+                        X = EditorSplitter(State, Panel.X + Panel.Width, Bounds.Y, Bounds.Height, EDITOR_UI_PANEL_MIN_WIDTH, Bounds.Width * 0.5f, 0x5F1A01);
                         State->LeftPanelWidth = X - Panel.X;
                         Panel.Width = State->LeftPanelWidth;
                         EditorAssets_Panel(State, Panel);
@@ -345,8 +407,7 @@ void EditorFrame(EditorState* State, Bool PollEvents)
 
                         Panel.X = Bounds.X + Bounds.Width - State->RightPanelWidth;
                         Panel.Width = State->RightPanelWidth;
-                        X = EditorSplitter(State, Panel.X, Bounds.Y, Bounds.Height,
-                                Bounds.X + EDITOR_UI_PANEL_MIN_WIDTH, Bounds.X + Bounds.Width - EDITOR_UI_PANEL_MIN_WIDTH);
+                        X = EditorSplitter(State, Panel.X, Bounds.Y, Bounds.Height, Bounds.X + EDITOR_UI_PANEL_MIN_WIDTH, Bounds.X + Bounds.Width - EDITOR_UI_PANEL_MIN_WIDTH, 0x5F1A02);
                         State->RightPanelWidth = Bounds.X + Bounds.Width - X;
                         Panel.X = Bounds.X + Bounds.Width - State->RightPanelWidth;
                         Panel.Width = State->RightPanelWidth;
@@ -387,14 +448,15 @@ void EditorFrame(EditorState* State, Bool PollEvents)
                         Bounds.Width -= State->RightPanelWidth + EDITOR_UI_SPLITTER_WIDTH;
                 }
 
-                EditorStatusBar(State, EditorRectCutBottom(&Bounds, EDITOR_UI_STATUS_HEIGHT));
                 EditorViewport_Panel(State, Bounds);
-                Viewport = Bounds; // the camera aspect follows the viewport area
+                Viewport = Bounds; // the visible world area: the camera centers the orbit target on it
         }
 
-        // the render side: camera from the orbit state, the world draw, then
-        // the UI overlay on top of the composed frame
-        EditorViewport_Camera(&Camera, Viewport.Width, Viewport.Height);
+        // the render side: camera from the orbit state (the projection center
+        // shifted so the orbit target sits in the middle of the visible
+        // viewport), the world draw, then the UI overlay on top of the
+        // composed frame
+        EditorViewport_Camera(&Camera, Viewport, (F32)WindowWidth, (F32)WindowHeight);
         EditorViewport_Environment(&Environment);
         Valid = RendererOutput_BeginFrame(State->Output, &Camera, &Environment, State->World.Lights, State->World.LightCount);
         if (Valid)
@@ -573,8 +635,12 @@ int main(int ArgCount, C8** Arguments)
 
         memset(&WindowParams, 0, sizeof(WindowParams));
         WindowParams.Title = "Phosphor Editor";
+        WindowParams.X = UI_WINDOW_DEFAULT; // OS placed: a hard 0,0 client origin puts the title bar off screen
+        WindowParams.Y = UI_WINDOW_DEFAULT;
         WindowParams.Width = 1680;
         WindowParams.Height = 980;
+        WindowParams.MinWidth = 940; // keep the three panel columns usable while sizing
+        WindowParams.MinHeight = 560;
         WindowParams.Monitor = -1;
         WindowParams.Flags = UiWindowFlagResizable | UiWindowFlagMaximizeButton | UiWindowFlagMinimizeButton | UiWindowFlagAcceptFiles;
         Window = UiWindow_Create(&WindowParams);
@@ -582,7 +648,7 @@ int main(int ArgCount, C8** Arguments)
         {
                 printf("window creation failed\n");
                 Font_Shutdown();
-                Renderer_Shutdown();
+                Renderer_Shutdown(); // joins the streaming workers before Threading goes away
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
@@ -633,7 +699,7 @@ int main(int ArgCount, C8** Arguments)
                 RendererOutput_Destroy(Output);
                 UiWindow_Destroy(Window);
                 Font_Shutdown();
-                Renderer_Shutdown();
+                Renderer_Shutdown(); // joins the streaming workers before Threading goes away
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
@@ -661,6 +727,11 @@ int main(int ArgCount, C8** Arguments)
 
         Ui_SetFrameCallback(NULL, NULL);
         Crash_Mark("editor shutdown");
+        if (State.WorldJob != NULL)
+        {
+                AssetJob_Discard(State.WorldJob); // a load still in flight must not outlive the modules
+                State.WorldJob = NULL;
+        }
         EditorMap_ShutdownDocument(&State);
         EditorMaterial_Shutdown();
         EditorAssets_Shutdown();

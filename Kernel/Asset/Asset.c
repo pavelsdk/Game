@@ -211,6 +211,25 @@ Bool Asset_GetCachePath(STR Path, C8* Out, U32 Cap)
 
 // Loading
 
+/* True when the engine cache of a glTF source is missing or older than the
+ * source itself, so the importer must run again. */
+
+static Bool AssetCacheStale(STR Path, STR CachePath)
+{
+        U64 SourceTime = 0;
+        U64 CacheTime = 0;
+
+        if (!FileSystem_GetLastWriteTime(Path, &SourceTime))
+        {
+                return true; // an unreadable source reimports and reports the real error there
+        }
+        if (!FileSystem_GetLastWriteTime(CachePath, &CacheTime))
+        {
+                return true; // no cache yet
+        }
+        return SourceTime > CacheTime;
+}
+
 Map* Asset_Load(STR Path)
 {
         C8 CachePath[ASSET_MAX_STRING];
@@ -241,7 +260,7 @@ Map* Asset_Load(STR Path)
                 AssetInternal_SetError("'%s' has no valid cache path", Path);
                 return NULL;
         }
-        if (!FileSystem_Exists(CachePath))
+        if (AssetCacheStale(Path, CachePath))
         {
                 C8 Error[ASSET_MAX_STRING];
 
@@ -264,7 +283,7 @@ static void AssetImportWorker(void* UserData)
         AssetJob* Job = (AssetJob*)UserData;
 
         Threading_SetCurrentThreadName("asset import");
-        if (!FileSystem_Exists(Job->CachePath) && !AssetGltfImport(Job->Path, Job->Error, sizeof(Job->Error)))
+        if (AssetCacheStale(Job->Path, Job->CachePath) && !AssetGltfImport(Job->Path, Job->Error, sizeof(Job->Error)))
         {
                 if (Job->Error[0] == '\0')
                 {

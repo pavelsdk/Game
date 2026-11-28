@@ -292,7 +292,7 @@ static Bool AssetGltfNumber(struct json_value_s* Value, F64* Out)
                 return false;
         }
         *Out = strtod(Number->number, NULL);
-        return true;
+        return isfinite(*Out); // NaN / inf coordinates poison every transform
 }
 
 /* Element Index of an integer array value (a node index list); -1 when the
@@ -1593,6 +1593,11 @@ static Bool AssetGltfWalkNode(AssetGltfContext* Import, U32 Index, const F32 Par
                         AssetGltfError(Import, "node %u child %u is not a number", Index, I);
                         return false;
                 }
+                if (AssetGltfArrayAt(Import->Nodes, (U32)Child) == NULL)
+                {
+                        AssetGltfError(Import, "node %u child %lld is out of range", Index, (long long)Child);
+                        return false;
+                }
                 if (!AssetGltfWalkNode(Import, (U32)Child, World, Depth + 1))
                 {
                         return false;
@@ -1632,6 +1637,11 @@ static Bool AssetGltfWalkScene(AssetGltfContext* Import)
         if (Scenes != NULL && SceneIndex >= 0)
         {
                 Scene = AssetGltfArrayAt(Scenes, (U32)SceneIndex);
+                if (Scene == NULL)
+                {
+                        AssetGltfError(Import, "scene index %lld is out of range", (long long)SceneIndex);
+                        return false;
+                }
         }
         if (Scene != NULL)
         {
@@ -1700,12 +1710,12 @@ Bool AssetGltfImport(STR Path, C8* Error, ISize ErrorCap)
         AssetGltfContext Import;
         struct json_parse_result_s Result;
         struct json_value_s* Buffers;
-        MapBuilder* Builder;
+        MapBuilder* Builder = NULL; // every goto Cleanup path must see a NULL builder
         C8 CachePath[ASSET_MAX_STRING];
         const C8* Version;
         ISize Last = -1;
         ISize I;
-        Bool Ok;
+        Bool Ok = false;
 
         if (Error != NULL && ErrorCap > 0)
         {
@@ -1740,8 +1750,11 @@ Bool AssetGltfImport(STR Path, C8* Error, ISize ErrorCap)
         {
                 memcpy(Import.Directory, Path, (USize)Last + 1);
         }
-        Builder = NULL;
-        Ok = false;
+        else if (Last >= 0)
+        {
+                AssetGltfError(&Import, "'%s' directory part is too long", Path);
+                goto Cleanup;
+        }
         if (!FileSystem_ReadFile(AssetInternal_Gp(), Path, &Import.JsonSize, (void**)&Import.Json, MemoryTagAssets)
                 || Import.Json == NULL || Import.JsonSize <= 0)
         {

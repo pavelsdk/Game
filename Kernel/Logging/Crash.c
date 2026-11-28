@@ -781,6 +781,7 @@ static LONG WINAPI CrashUnhandledFilter(EXCEPTION_POINTERS* Exception)
 	__except (EXCEPTION_EXECUTE_HANDLER)
 	{
 	}
+	GlobalCrash.InHandler = 0; // a later second fault still gets a log
 	return EXCEPTION_EXECUTE_HANDLER;
 }
 

@@ -7,7 +7,7 @@
 #include "Editor.h"
 #include "EditorIcons.h"
 
-#include <windows.h> // GetCurrentDirectoryA of the browser root
+#include <windows.h> // GetCurrentDirectoryW of the browser root
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +25,7 @@ typedef struct EditorAssetEntry
 // Browser state (the editor is a singleton application).
 typedef struct EditorAssets
 {
+        C8 Base[EDITOR_MAX_PATH]; // the working directory at startup, paths are stored relative to it
         C8 Root[EDITOR_MAX_PATH]; // the browsed directory
         C8* Entries; // EditorAssetEntry table, malloc'ed
         U32 EntryCount;
@@ -33,7 +34,7 @@ typedef struct EditorAssets
         U32 Selected; // index into Entries, EDITOR_NO_SELECTION when none
         C8 SelectedPath[EDITOR_MAX_PATH];
         RendererTexture* Preview; // streamed preview of the selected image
-        C8 PreviewPath[EDITOR_MAX_PATH];
+        C8 PreviewPath[EDITOR_MAX_PATH]; // the requested path, success or not: no per-frame retries
 } EditorAssets;
 
 static EditorAssets GlobalAssets;
@@ -72,29 +73,41 @@ static U32 EditorAssetsIcon(STR Name, Bool Directory)
         return EDITOR_ICON_FILE;
 }
 
-/* Scan Root into the entry table (directories first, then files). */
+/* Full path of one entry into Out. */
+
+static void EditorAssetsPath(C8* Out, U32 Cap, STR Name);
+
+/* Scan Root into the entry table (directories first, then files). The
+ * previous selection is kept when the row is still there after the scan. */
 
 static void EditorAssetsScan(EditorState* State)
 {
         FileSystemIter* Iter;
         FileSystemEntry Entry;
+        C8 KeepPath[EDITOR_MAX_PATH];
         U32 I;
         U32 J;
 
         (void)State;
+        snprintf(KeepPath, sizeof(KeepPath), "%s", GlobalAssets.SelectedPath);
         GlobalAssets.EntryCount = 0;
         Iter = FileSystem_Begin(GlobalAssets.Root);
         if (Iter == NULL)
         {
+                GlobalAssets.Selected = EDITOR_NO_SELECTION;
+                GlobalAssets.SelectedPath[0] = '\0';
                 return;
         }
         while (FileSystem_Next(Iter, &Entry))
         {
+                if (Entry.Name[0] == '.')
+                {
+                        continue; // hidden entries are skipped before the table grows for them
+                }
                 if (GlobalAssets.EntryCount >= GlobalAssets.EntryCapacity)
                 {
                         U32 NewCapacity = GlobalAssets.EntryCapacity ? GlobalAssets.EntryCapacity * 2 : 128;
-                        EditorAssetEntry* NewEntries = (EditorAssetEntry*)realloc(GlobalAssets.Entries,
-                                (USize)NewCapacity * sizeof(EditorAssetEntry));
+                        EditorAssetEntry* NewEntries = (EditorAssetEntry*)realloc(GlobalAssets.Entries, (USize)NewCapacity * sizeof(EditorAssetEntry));
 
                         if (NewEntries == NULL)
                         {
@@ -102,10 +115,6 @@ static void EditorAssetsScan(EditorState* State)
                         }
                         GlobalAssets.Entries = (C8*)NewEntries;
                         GlobalAssets.EntryCapacity = NewCapacity;
-                }
-                if (Entry.Name[0] == '.')
-                {
-                        continue;
                 }
                 {
                         EditorAssetEntry* Row = (EditorAssetEntry*)(GlobalAssets.Entries)
@@ -119,7 +128,7 @@ static void EditorAssetsScan(EditorState* State)
                 }
         }
         FileSystem_End(Iter);
-        // directories first, both groups by name (insertion sort, lists are small)
+        // directories first, both groups by name, case-insensitive (insertion sort, lists are small)
         for (I = 1; I < GlobalAssets.EntryCount; ++I)
         {
                 EditorAssetEntry Key;
@@ -127,7 +136,7 @@ static void EditorAssetsScan(EditorState* State)
 
                 Key = Rows[I];
                 J = I;
-                while (J > 0 && ((Rows[J - 1].Directory == Key.Directory && strcmp(Rows[J - 1].Name, Key.Name) > 0)
+                while (J > 0 && ((Rows[J - 1].Directory == Key.Directory && _stricmp(Rows[J - 1].Name, Key.Name) > 0)
                         || (!Rows[J - 1].Directory && Key.Directory)))
                 {
                         Rows[J] = Rows[J - 1];
@@ -137,6 +146,22 @@ static void EditorAssetsScan(EditorState* State)
         }
         GlobalAssets.Selected = EDITOR_NO_SELECTION;
         GlobalAssets.SelectedPath[0] = '\0';
+        if (KeepPath[0] != '\0')
+        {
+                for (I = 0; I < GlobalAssets.EntryCount; ++I)
+                {
+                        EditorAssetEntry* Row = (EditorAssetEntry*)(GlobalAssets.Entries) + I;
+                        C8 Path[EDITOR_MAX_PATH];
+
+                        EditorAssetsPath(Path, sizeof(Path), Row->Name);
+                        if (strcmp(Path, KeepPath) == 0)
+                        {
+                                GlobalAssets.Selected = I;
+                                snprintf(GlobalAssets.SelectedPath, sizeof(GlobalAssets.SelectedPath), "%s", KeepPath);
+                                break;
+                        }
+                }
+        }
 }
 
 /* Full path of one entry into Out. */
@@ -154,14 +179,69 @@ static void EditorAssetsDropPreview(void)
         {
                 RendererStreaming_ReleaseTexture(GlobalAssets.Preview);
                 GlobalAssets.Preview = NULL;
-                GlobalAssets.PreviewPath[0] = '\0';
         }
+        GlobalAssets.PreviewPath[0] = '\0';
+}
+
+/* One level up from Root: stays put on drive roots and UNC share roots. */
+
+static void EditorAssetsUp(void)
+{
+        STR Name = FileSystem_PathFileName(GlobalAssets.Root);
+        U32 Length;
+        U32 Separators;
+        U32 I;
+        C8 Parent[EDITOR_MAX_PATH];
+
+        if (Name == NULL || Name == GlobalAssets.Root)
+        {
+                return; // no separator: nothing above
+        }
+        Length = (U32)(UPointer)(USize)(Name - GlobalAssets.Root);
+        if (Length > 1 && (GlobalAssets.Root[Length - 1] == '\\' || GlobalAssets.Root[Length - 1] == '/'))
+        {
+                --Length; // drop the trailing separator
+        }
+        if (Length == 2 && GlobalAssets.Root[1] == ':')
+        {
+                return; // a drive root has no parent
+        }
+        // a UNC path must keep \\server\share
+        Separators = 0;
+        for (I = 0; I < Length; ++I)
+        {
+                if (GlobalAssets.Root[I] == '\\' || GlobalAssets.Root[I] == '/')
+                {
+                        ++Separators;
+                }
+        }
+        if (GlobalAssets.Root[0] == '\\' && GlobalAssets.Root[1] == '\\' && Separators <= 3)
+        {
+                return; // still inside \\server\share
+        }
+        if (Length == 0 || (Length == 1 && (GlobalAssets.Root[0] == '\\' || GlobalAssets.Root[0] == '/')))
+        {
+                return; // degenerate: stay put
+        }
+        memcpy(Parent, GlobalAssets.Root, Length);
+        Parent[Length] = '\0';
+        snprintf(GlobalAssets.Root, sizeof(GlobalAssets.Root), "%s", Parent);
+        EditorAssetsDropPreview();
+        EditorAssetsScan(NULL);
 }
 
 void EditorAssets_Initialize(EditorState* State)
 {
+        WCHAR WideRoot[EDITOR_MAX_PATH];
+        int Length;
+
         memset(&GlobalAssets, 0, sizeof(GlobalAssets));
-        GetCurrentDirectoryA(sizeof(GlobalAssets.Root), GlobalAssets.Root);
+        Length = GetCurrentDirectoryW((int)(sizeof(WideRoot) / sizeof(WideRoot[0])), WideRoot);
+        if (Length > 0 && WideCharToMultiByte(CP_UTF8, 0, WideRoot, -1, GlobalAssets.Root, sizeof(GlobalAssets.Root), NULL, NULL) < 1)
+        {
+                GlobalAssets.Root[0] = '\0';
+        }
+        snprintf(GlobalAssets.Base, sizeof(GlobalAssets.Base), "%s", GlobalAssets.Root);
         EditorAssetsScan(State);
 }
 
@@ -180,6 +260,11 @@ void EditorAssets_Shutdown(void)
 STR EditorAssets_SelectedPath(void)
 {
         return GlobalAssets.SelectedPath;
+}
+
+STR EditorAssets_BasePath(void)
+{
+        return GlobalAssets.Base;
 }
 
 /* Open one entry: maps load into the viewport, directories descend. */
@@ -227,7 +312,8 @@ void EditorAssets_Panel(EditorState* State, EditorRect Bounds)
 
         EditorUi_Rect(Ui, Bounds, Ui->Theme.Panel);
 
-        // the header: up button, refresh, the current directory
+        // the header: up button, refresh, the current directory (the tail of
+        // the path stays visible, that is the folder being browsed)
         Header = EditorRectCutTop(&Bounds, EDITOR_UI_TOOLBAR_HEIGHT - 4.0f);
         {
                 EditorRect Row = EditorRectShrink(Header, 5.0f);
@@ -236,26 +322,7 @@ void EditorAssets_Panel(EditorState* State, EditorRect Bounds)
                 Button = EditorRectCutLeft(&Row, 26.0f);
                 if (EditorUi_IconButton(Ui, Button, EDITOR_ICON_ARROWLEFT, "Up one folder"))
                 {
-                        STR Name = FileSystem_PathFileName(GlobalAssets.Root);
-
-                        if (Name != NULL && Name != GlobalAssets.Root)
-                        {
-                                C8 Parent[EDITOR_MAX_PATH];
-                                U32 Length = (U32)(UPointer)(USize)(Name - GlobalAssets.Root);
-
-                                if (Length > 1 && GlobalAssets.Root[Length - 1] == '\\')
-                                {
-                                        --Length; // drop the trailing separator
-                                }
-                                if (Length > 0)
-                                {
-                                        memcpy(Parent, GlobalAssets.Root, Length);
-                                        Parent[Length] = '\0';
-                                        snprintf(GlobalAssets.Root, sizeof(GlobalAssets.Root), "%s", Parent);
-                                        EditorAssetsDropPreview();
-                                        EditorAssetsScan(State);
-                                }
-                        }
+                        EditorAssetsUp();
                 }
                 Button = EditorRectCutLeft(&Row, 26.0f);
                 if (EditorUi_IconButton(Ui, Button, EDITOR_ICON_REFRESH, "Rescan folder"))
@@ -263,34 +330,40 @@ void EditorAssets_Panel(EditorState* State, EditorRect Bounds)
                         EditorAssetsDropPreview();
                         EditorAssetsScan(State);
                 }
-                EditorUi_TextClipped(Ui, Row, GlobalAssets.Root, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
+                EditorUi_TextClippedTail(Ui, Row, GlobalAssets.Root, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
         }
 
-        // the preview strip of the selected image
+        // the preview strip of the selected image, at the image's own aspect
         if (GlobalAssets.Preview != NULL)
         {
-            Preview = EditorRectCutBottom(&Bounds, 150.0f);
-            EditorUi_Rect(Ui, Preview, Ui->Theme.PanelRaised);
-            EditorUi_HLine(Ui, Preview.X, Preview.Y, Preview.Width, Ui->Theme.Border);
-            {
-                EditorRect Image = EditorRectShrink(Preview, 8.0f);
-                EditorRect Info;
-                F32 Aspect = (F32)1.0f; // the streamed texture refines its own aspect
-                F32 W = Image.Height * Aspect;
-                EditorRect Box;
+                U32 TextureWidth = 0;
+                U32 TextureHeight = 0;
 
-                if (W > Image.Width)
+                Preview = EditorRectCutBottom(&Bounds, 150.0f);
+                EditorUi_Rect(Ui, Preview, Ui->Theme.PanelRaised);
+                EditorUi_HLine(Ui, Preview.X, Preview.Y, Preview.Width, Ui->Theme.Border);
+                RendererTexture_GetSize(GlobalAssets.Preview, &TextureWidth, &TextureHeight);
                 {
-                        W = Image.Width;
+                        EditorRect Image = EditorRectShrink(Preview, 8.0f);
+                        EditorRect Info;
+                        F32 Aspect = TextureWidth > 0 && TextureHeight > 0 ? (F32)TextureWidth / (F32)TextureHeight : 1.0f;
+                        F32 W = Image.Height * Aspect;
+                        EditorRect Box;
+
+                        if (W > Image.Width)
+                        {
+                                W = Image.Width;
+                        }
+                        Box.X = Image.X + (Image.Width - W) * 0.5f;
+                        Box.Y = Image.Y;
+                        Box.Width = W;
+                        Box.Height = Image.Height;
+                        EditorUi_Image(Ui, Box, GlobalAssets.Preview, EDITOR_COLOR(0xFFFFFF, 0xFF));
+                        Info = Box;
+                        Info.Y = Box.Y + Box.Height - 14.0f; // the caption strip under the image, not over it
+                        Info.Height = 14.0f;
+                        EditorUi_TextClippedTail(Ui, Info, GlobalAssets.PreviewPath, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
                 }
-                Box.X = Image.X + (Image.Width - W) * 0.5f;
-                Box.Y = Image.Y;
-                Box.Width = W;
-                Box.Height = Image.Height;
-                EditorUi_Image(Ui, Box, GlobalAssets.Preview, EDITOR_COLOR(0xFFFFFF, 0xFF));
-                Info = Box;
-                EditorUi_TextClipped(Ui, Info, GlobalAssets.PreviewPath, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
-            }
         }
 
         // the file list
@@ -298,79 +371,90 @@ void EditorAssets_Panel(EditorState* State, EditorRect Bounds)
         ContentHeight = (F32)GlobalAssets.EntryCount * EDITOR_UI_ROW_HEIGHT + 8.0f;
         Scroll = EditorUi_BeginScroll(Ui, List, &GlobalAssets.Scroll, ContentHeight);
         {
-            U32 I;
-            F32 Y = List.Y + 4.0f - Scroll;
+                U32 I;
+                F32 Y = List.Y + 4.0f - Scroll;
 
-            for (I = 0; I < GlobalAssets.EntryCount; ++I)
-            {
-                EditorRect Row;
-
-                if (Y > List.Y + List.Height || Y + EDITOR_UI_ROW_HEIGHT < List.Y)
+                for (I = 0; I < GlobalAssets.EntryCount; ++I)
                 {
+                        EditorRect Row;
+
+                        if (Y > List.Y + List.Height || Y + EDITOR_UI_ROW_HEIGHT < List.Y)
+                        {
+                                Y += EDITOR_UI_ROW_HEIGHT;
+                                continue; // culled outside the scroll clip
+                        }
+                        Row.X = List.X + 2.0f;
+                        Row.Y = Y;
+                        Row.Width = List.Width - 4.0f - (ContentHeight > List.Height ? EDITOR_UI_SCROLL_WIDTH : 0.0f);
+                        Row.Height = EDITOR_UI_ROW_HEIGHT;
+                        if (!Rows[I].Directory)
+                        {
+                                C8 Size[32];
+
+                                if (Rows[I].Size > 1024 * 1024)
+                                {
+                                        snprintf(Size, sizeof(Size), "%.1f MB", (F64)Rows[I].Size / (1024.0 * 1024.0));
+                                }
+                                else if (Rows[I].Size > 1024)
+                                {
+                                        snprintf(Size, sizeof(Size), "%.1f KB", (F64)Rows[I].Size / 1024.0);
+                                }
+                                else
+                                {
+                                        snprintf(Size, sizeof(Size), "%d B", (int)Rows[I].Size);
+                                }
+                                EditorUi_TextRight(Ui, Row, Size, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
+                                Row.Width -= EditorUi_TextWidth(Ui, Size, Ui->Fonts.BodySmall) + 12.0f; // the name clips against the size column
+                        }
+                        EditorUi_PushId(Ui, I); // rows keep their identity while the list scrolls
+                        if (EditorUi_Selectable(Ui, Row, Rows[I].Name, Rows[I].Icon, 0, GlobalAssets.Selected == I))
+                        {
+                                GlobalAssets.Selected = I;
+                                EditorAssetsPath(GlobalAssets.SelectedPath, sizeof(GlobalAssets.SelectedPath), Rows[I].Name);
+                        }
+                        if (GlobalAssets.Selected == I && Ui->Input.MouseDouble[0] && EditorRectContains(Row, Ui->Input.MouseX, Ui->Input.MouseY))
+                        {
+                                EditorAssetsOpen(State, I); // folders descend, maps and gltf scenes open
+                                Ui->Input.MouseDouble[0] = false;
+                        }
+                        EditorUi_PopId(Ui);
                         Y += EDITOR_UI_ROW_HEIGHT;
-                        continue; // culled outside the scroll clip
                 }
-                Row.X = List.X + 2.0f;
-                Row.Y = Y;
-                Row.Width = List.Width - 4.0f - (ContentHeight > List.Height ? EDITOR_UI_SCROLL_WIDTH : 0.0f);
-                Row.Height = EDITOR_UI_ROW_HEIGHT;
-                if (EditorUi_Selectable(Ui, Row, Rows[I].Name, Rows[I].Icon, 0, GlobalAssets.Selected == I))
+                if (GlobalAssets.EntryCount == 0)
                 {
-                        GlobalAssets.Selected = I;
-                        EditorAssetsPath(GlobalAssets.SelectedPath, sizeof(GlobalAssets.SelectedPath), Rows[I].Name);
+                        EditorUi_Text(Ui, List.X + 10.0f, List.Y + 10.0f, "empty folder", Ui->Fonts.Body, Ui->Theme.TextFaint);
                 }
-                if (GlobalAssets.Selected == I && Ui->Input.MouseDouble[0] && EditorRectContains(Row, Ui->Input.MouseX, Ui->Input.MouseY))
-                {
-                        EditorAssetsOpen(State, I);
-                        Ui->Input.MouseDouble[0] = false;
-                }
-                if (!Rows[I].Directory)
-                {
-                        C8 Size[32];
-
-                        if (Rows[I].Size > 1024 * 1024)
-                        {
-                                snprintf(Size, sizeof(Size), "%.1f MB", (F64)Rows[I].Size / (1024.0 * 1024.0));
-                        }
-                        else if (Rows[I].Size > 1024)
-                        {
-                                snprintf(Size, sizeof(Size), "%.1f KB", (F64)Rows[I].Size / 1024.0);
-                        }
-                        else
-                        {
-                                snprintf(Size, sizeof(Size), "%d B", (int)Rows[I].Size);
-                        }
-                        EditorUi_TextRight(Ui, Row, Size, Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
-                }
-                Y += EDITOR_UI_ROW_HEIGHT;
-            }
-            if (GlobalAssets.EntryCount == 0)
-            {
-                EditorUi_Text(Ui, List.X + 10.0f, List.Y + 10.0f, "empty folder", Ui->Fonts.Body, Ui->Theme.TextFaint);
-            }
         }
         EditorUi_EndScroll(Ui);
 
-        // the selected image streams as the preview (requested once per pick)
+        // the selected image streams as the preview, requested once per pick
         if (GlobalAssets.SelectedPath[0] != '\0')
         {
                 STR Extension = FileSystem_PathExtension(GlobalAssets.SelectedPath);
 
                 if (Extension != NULL && (strcmp(Extension, "png") == 0 || strcmp(Extension, "jpg") == 0
-                        || strcmp(Extension, "jpeg") == 0 || strcmp(Extension, "tga") == 0 || strcmp(Extension, "bmp") == 0)
-                        && strcmp(GlobalAssets.PreviewPath, GlobalAssets.SelectedPath) != 0)
+                        || strcmp(Extension, "jpeg") == 0 || strcmp(Extension, "tga") == 0 || strcmp(Extension, "bmp") == 0))
                 {
-                        RendererTexture* Texture = RendererStreaming_RequestTexture(GlobalAssets.SelectedPath, true, false);
-
-                        if (Texture != NULL)
+                        if (strcmp(GlobalAssets.PreviewPath, GlobalAssets.SelectedPath) != 0)
                         {
-                                if (Texture != GlobalAssets.Preview)
+                                RendererTexture* Texture = RendererStreaming_RequestTexture(GlobalAssets.SelectedPath, true, false);
+
+                                if (Texture != NULL && Texture != GlobalAssets.Preview)
                                 {
                                         EditorAssetsDropPreview();
                                         GlobalAssets.Preview = Texture;
                                 }
+                                // recorded either way: a failed request must not retry every frame
                                 snprintf(GlobalAssets.PreviewPath, sizeof(GlobalAssets.PreviewPath), "%s", GlobalAssets.SelectedPath);
                         }
                 }
+                else
+                {
+                        EditorAssetsDropPreview(); // a folder or a non-image selection shows no stale preview
+                }
+        }
+        else
+        {
+                EditorAssetsDropPreview();
         }
 }

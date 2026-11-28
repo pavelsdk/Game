@@ -1399,7 +1399,7 @@ U32 Map_CollectLights(const Map* MapData, RendererLight* Out, U32 Cap)
                 }
                 ++Count;
         }
-        return MapData->LightCount + MapData->DynamicLightCount;
+        return Count; // the copied count: callers feed it straight into RendererOutput_BeginFrame
 }
 
 // Load pass: group ids and classname instances (main thread, after the upload)

@@ -139,6 +139,14 @@ void MapInternal_TransformBounds(const F32 Transform[16], const RendererVertex* 
 {
         U32 I;
 
+        if (Vertices == NULL || VertexCount == 0)
+        {
+                Min[0] = Max[0] = Transform[12];
+                Min[1] = Max[1] = Transform[13];
+                Min[2] = Max[2] = Transform[14];
+                return;
+        }
+
         Min[0] = Max[0] = Transform[0] * Vertices[0].Position[0] + Transform[4] * Vertices[0].Position[1] + Transform[8] * Vertices[0].Position[2] + Transform[12];
         Min[1] = Max[1] = Transform[1] * Vertices[0].Position[0] + Transform[5] * Vertices[0].Position[1] + Transform[9] * Vertices[0].Position[2] + Transform[13];
         Min[2] = Max[2] = Transform[2] * Vertices[0].Position[0] + Transform[6] * Vertices[0].Position[1] + Transform[10] * Vertices[0].Position[2] + Transform[14];
@@ -701,6 +709,8 @@ static void MapFrustumPlanes(const RendererCamera* Camera, F32 Aspect, F32 Plane
                 memset(Proj, 0, sizeof(Proj));
                 Proj[0] = 1.0f / (Aspect * TanHalf);
                 Proj[5] = -1.0f / TanHalf;
+                Proj[8] = -Camera->CenterOffset[0]; // the projection center shift, see RendererFrame_WriteUniforms
+                Proj[9] = -Camera->CenterOffset[1];
                 Proj[10] = Camera->FarZ / (Camera->NearZ - Camera->FarZ);
                 Proj[11] = -1.0f;
                 Proj[14] = Camera->FarZ * Camera->NearZ / (Camera->NearZ - Camera->FarZ);
@@ -1279,7 +1289,8 @@ Bool MapBuilder_AddEntity(MapBuilder* Builder, const MapEntityDefinition* Params
         U32 PropertyFirst;
         U32 I;
 
-        if (Builder == NULL || Params == NULL || Params->Mesh >= Builder->MeshCount)
+        if (Builder == NULL || Params == NULL || Params->Mesh >= Builder->MeshCount
+                || (Params->Properties == NULL && Params->PropertyCount != 0))
         {
                 return false;
         }

@@ -106,6 +106,8 @@ void Threading_Shutdown()
         MemoryGp_Destroy(GlobalThreading.Gp);
         GlobalThreading.Gp = NULL;
         GlobalThreading.SetDescription = NULL;
+        GlobalThreading.WaitOnAddress = NULL;
+        GlobalThreading.WakeByAddressAll = NULL;
         GlobalThreading.Initialized = 0;
 }
 
@@ -221,7 +223,7 @@ Bool ThreadingThread_Join(ThreadingThread* Thread, U32 Milliseconds)
         }
         if (WaitForSingleObject(Thread->Handle, Milliseconds) != WAIT_OBJECT_0)
         {
-                return false;
+                return false; // timed out: the handle and the object stay alive for a retry
         }
         CloseHandle(Thread->Handle);
         return MemoryGp_Free(GlobalThreading.Gp, Thread);

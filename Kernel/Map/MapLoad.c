@@ -228,7 +228,10 @@ static Bool MapLoad_UploadTextures(Map* MapData)
         memset(Used, 0, (USize)MapData->MaterialCount * sizeof(Bool));
         for (M = 0; M < MapData->MeshCount; ++M)
         {
-                Used[MapData->Meshes[M].Material] = true;
+                if (MapData->Meshes[M].Material < MapData->MaterialCount)
+                {
+                        Used[MapData->Meshes[M].Material] = true;
+                }
         }
         for (M = 0; M < MapData->MaterialCount; ++M)
         {

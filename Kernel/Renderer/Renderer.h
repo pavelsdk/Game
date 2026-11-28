@@ -314,6 +314,10 @@ RendererTexture* RendererTexture_Create(const RendererTextureParams* Params);
 * map module guarantees it by destroying its meshes first. NULL-safe. */
 void RendererTexture_Destroy(RendererTexture* Texture);
 
+/* Pixel dimensions of the texture (0,0 for a NULL texture); a streamed
+* texture reports the size it currently shows, placeholder or refined. */
+void RendererTexture_GetSize(const RendererTexture* Texture, U32* Width, U32* Height);
+
 // Texture streaming (the id Tech-style multi-memory system; see Notes)
 
 typedef struct RendererStreamingParams
@@ -382,7 +386,11 @@ void Renderer_GetStreamingStats(RendererStreamingStats* Out);
 // Per-frame values
 
 /* Right-handed camera looking from Position to Target (Y+ up when the
-* direction is vertical), FovY in radians, Vulkan NDC (depth 0..1). */
+* direction is vertical), FovY in radians, Vulkan NDC (depth 0..1).
+* CenterOffset shifts the projection center in NDC (x right, y down, the
+* Vulkan corners): 0,0 keeps the view axis on the window center. The editor
+* sets it so the orbit target sits in the middle of the visible viewport
+* while the world keeps rendering across the whole window. */
 typedef struct RendererCamera
 {
         F32 Position[3];
@@ -390,6 +398,7 @@ typedef struct RendererCamera
         F32 FovYRadians;
         F32 NearZ; // > 0, also drives the cluster depth split
         F32 FarZ; // > NearZ
+        F32 CenterOffset[2]; // NDC shift of the projection center, 0,0 = centered
 } RendererCamera;
 
 /* Point light in world space. Color is linear, Intensity scales it, Radius is
@@ -464,7 +473,8 @@ typedef struct RendererUiRect
 
 /* One UI quad vertex: Position in pixels from the top-left of the output,
 * Uv in texture space (0..1), Color packed 0xAABBGGRR (the R byte is the
-* lowest) with straight alpha. 20 bytes. */
+* lowest) with straight alpha and display-space rgb (the Ui shader
+* linearizes it for the sRGB swapchain). 20 bytes. */
 typedef struct RendererUiVertex
 {
         F32 Position[2];
@@ -480,9 +490,12 @@ typedef struct RendererUiVertex
 * Texture is sampled as uploaded (the module's white 1x1 default when NULL,
 * so plain color quads need no texture) and Clip bounds the batch (a zero
 * rect clips to the whole output). Consecutive calls with the same texture
-* and clip merge into one batch. The overlay renders after the tone-mapped
-* composition with straight-alpha blending, in submission order, so opaque
-* panels first, then thumbnails, then text and icons layer correctly.
+* and clip merge into one batch; the incoming indices are rebased onto the
+* vertices already in it, so a caller may always pass zero-based indices.
+* The overlay renders after the tone-mapped composition with straight-alpha
+* blending, in submission order, so opaque panels first, then thumbnails,
+* then text and icons layer correctly. The swapchain is sRGB, so the color
+* bytes must hold linear values (the hardware encodes on write).
 * Returns false before a valid frame, on a bad input, or when the frame's
 * batch table is full (the batch is skipped). */
 Bool RendererOutput_DrawUiQuads(RendererOutput* Output, const RendererUiVertex* Vertices, U32 VertexCount, const U32* Indices, U32 IndexCount, RendererTexture* Texture, RendererUiRect Clip);

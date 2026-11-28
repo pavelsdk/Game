@@ -64,7 +64,9 @@ vec3 PerturbNormal(vec3 Normal, vec3 ViewPosition, vec2 Uv, vec3 MapNormal)
 
 void main()
 {
-        vec3 Normal = normalize(InNormal);
+        vec3 Normal = InNormal;
+        float NormalLength = length(Normal);
+        Normal = NormalLength > 0.0000001 ? Normal / NormalLength : vec3(0.0, 0.0, 1.0); // a zero vertex normal must not encode NaN
         vec3 Albedo = vec3(Push.Params[0], Push.Params[1], Push.Params[2]);
         vec2 RoughnessMetallic = vec2(Push.Params[3], Push.Params[4]);
         float Cutoff = Push.Params[5];

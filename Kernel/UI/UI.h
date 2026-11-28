@@ -3,61 +3,17 @@
 /*
         Central Ui Module
 
-        Rules
-        ================================================================================
-        - Call Memory_Initialize() first, then Ui_Initialize(), from the main
-                        thread. Ui_Shutdown() before Memory_Shutdown().
-        - The whole module is main thread only: create windows, pump events and
-                        call every other function from the thread that initialized it (the
-                        Win32 rule for windows and message queues). Only the IsKeyDown /
-                        IsMouseDown / GetMousePosition / SetCursorVisible helpers read
-                        plain OS state and are safe from any thread.
-        - OS windows are never destroyed behind the caller's back: the WM_CLOSE
-                        path (title bar, taskbar, Alt+F4) only flags the window and emits
-                        UiEventWindowClose. Destroying the OS window is always explicit
-                        through UiWindow_Destroy.
-        - Window objects live in one internal gp; UiWindow_Destroy returns them.
-                        Destroying the module with windows alive leaks them to the memory
-                        module's shutdown report.
-        - Events are dispatched from Ui_PollEvents / Ui_WaitEvents, from window
-                        functions that send messages (SetSize, SetFullscreen, ...) and from
-                        inside Ui_ShowMessage (its nested OS loop); callbacks must assume
-                        re-entry.
-        - Failures never crash the process: functions return NULL / false / 0.
-                        This module is silent; errors are not routed through the memory
-                        module's report sink.
-
-        Notes
-        ================================================================================
-        - Window size and position are client area values in pixels (the swapchain
-                        size); the OS decoration is added on top internally. The framebuffer
-                        size is the client size; WM_ERASEBKGND is suppressed so nothing but
-                        the engine ever paints.
-        - DPI awareness is requested at initialization (per-monitor v2, falling
-                        back to whatever the OS allows). WM_DPICHANGED resizes the window to
-                        the OS suggested rect and reports the new dpi; UiWindow_GetDpi
-                        returns 96 where the OS cannot report one.
-        - Key events carry Win32 virtual-key codes; UiEventCharacter carries
-                        UTF-32 codepoints assembled from UTF-16 WM_CHAR pairs. Mouse events
-                        carry VK_LBUTTON .. VK_XBUTTON2 in the same Key field. Wheel deltas
-                        are raw OS deltas (multiples of WHEEL_DELTA, usually 120).
-        - File drop paths are ANSI, allocated from the module allocator and valid
-                        only inside the callback; they are gone when it returns.
-        - The clipboard is ANSI CF_TEXT; Ui_GetClipboardText allocates from the
-                        caller's gp with the given tag and is freed with MemoryGp_Free.
-        - Monitors are enumerated on demand; at most UI_MAX_MONITORS are kept and
-                        the rest are ignored. Ui_GetMonitorCount refreshes the cache,
-                        Ui_GetMonitor and UiWindow_GetMonitor read it.
-        - Every window class uses CS_OWNDC, which suits continuous Vulkan
-                        presentation. The class is registered Unicode (RegisterClassExW), so
-                        WM_CHAR delivers UTF-16 and the surrogate assembly in
-                        UiEventCharacter is reachable. UiWindow_GetHandle exposes the raw
-                        HWND for anything this module does not cover.
-
-        Build
-        ================================================================================
-        - Part of the Kernel project (Kernel\Ui\Ui.c); include Ui.h and link
-                        Kernel.lib / import Kernel.dll.
+        Call Memory_Initialize() first, then Ui_Initialize(), from the main
+        thread; Ui_Shutdown() before Memory_Shutdown(). The whole module is
+        main thread only (the Win32 rule for windows and message queues);
+        only the IsKeyDown / IsMouseDown / GetMousePosition /
+        SetCursorVisible helpers read plain OS state and are safe from any
+        thread. OS windows are never destroyed behind the caller's back: the
+        WM_CLOSE path only flags the window and emits UiEventWindowClose.
+        Events are dispatched from Ui_PollEvents / Ui_WaitEvents, from
+        window functions that send messages and inside Ui_ShowMessage (its
+        nested OS loop); callbacks must assume re-entry. Failures never
+        crash the process: functions return NULL / false / 0.
 */
 
 #include "../Memory/Memory.h"
@@ -83,41 +39,40 @@ typedef struct UiParams
 } UiParams;
 
 /* Request DPI awareness (per-monitor v2 down to plain aware) and create the
-* module's internal gp allocator. Returns false when the memory module is not
-* initialized or the allocator cannot be created. Calling it again while
-* initialized returns true without touching the state. */
+ * module's internal gp allocator. Returns false when the memory module is
+ * not initialized or the allocator cannot be created. Calling it again
+ * while initialized returns true without touching the state. */
 Bool Ui_Initialize(const UiParams* Params);
 
 /* Destroy the internal allocator (every window must be destroyed by now;
-* survivors surface in the memory module's shutdown report). Safe to call
-* twice. */
+ * survivors surface in the memory module's shutdown report). Safe to call
+ * twice. */
 void Ui_Shutdown();
 
 Bool Ui_IsInitialized();
 
-/* True after any WM_QUIT arrived through the pump (external PostQuitMessage
-* or PostThreadMessage). Ui_WaitEvents(UI_WAIT_INFINITE) also unblocks when
-* this turns true; check it in the frame loop next to UiWindow_ShouldClose. */
+/* True after any WM_QUIT arrived through the pump. Ui_WaitEvents with
+ * UI_WAIT_INFINITE also unblocks when this turns true; check it in the
+ * frame loop next to UiWindow_ShouldClose. */
 Bool Ui_ShouldQuit();
 
 // Message pump
 
 /* Dispatch every pending message of the calling thread and return when the
-* queue is empty (the per-frame call of a game loop). */
+ * queue is empty (the per-frame call of a game loop). */
 void Ui_PollEvents();
 
 /* Block up to Milliseconds (UI_WAIT_INFINITE waits forever) for a message,
-* dispatch it and every other pending message, then return. */
+ * dispatch it and every other pending message, then return. */
 void Ui_WaitEvents(U32 Milliseconds);
 
 /* Frame callback of the modal loop: while a window is dragged by its title
-* bar or resized by its border, Windows runs a hidden modal message loop and
-* Ui_PollEvents does not return until the drag ends. The module arms a timer
-* for the duration and calls Callback roughly every 15 milliseconds from that
-* loop, so rendering (and everything else that belongs to a frame) continues
-* while the window is being moved or sized. The callback runs on the thread
-* that pumps the messages, it is never entered recursively, and it must not
-* call Ui_WaitEvents. Passing NULL clears it. */
+ * bar or resized by its border, Windows runs a hidden modal message loop
+ * and Ui_PollEvents does not return until the drag ends. The module arms a
+ * timer for the duration and calls Callback roughly every 15 milliseconds,
+ * so rendering continues while the window is being moved or sized. The
+ * callback runs on the thread that pumps the messages, it is never entered
+ * recursively, and it must not call Ui_WaitEvents. Passing NULL clears it. */
 typedef void (*UiFrameFn)(void* UserData);
 
 void Ui_SetFrameCallback(UiFrameFn Callback, void* UserData);
@@ -126,7 +81,7 @@ void Ui_SetFrameCallback(UiFrameFn Callback, void* UserData);
 
 enum
 {
-        UiEventWindowClose = 0, // WM_CLOSE arrived; the OS window is not destroyed, see Rules
+        UiEventWindowClose = 0, // WM_CLOSE arrived; the OS window is not destroyed, see the header rules
         UiEventWindowResize = 1, // new client size (also fires on minimize / restore)
         UiEventWindowMove = 2, // new client top-left in screen coordinates
         UiEventWindowFocus = 3,
@@ -142,7 +97,7 @@ enum
         UiEventMouseDown = 13, // Key holds VK_LBUTTON .. VK_XBUTTON2
         UiEventMouseUp = 14,
         UiEventMouseWheel = 15, // WheelDelta is a raw OS delta, X/Y are client coordinates
-        UiEventMouseDoubleClick = 16,
+        UiEventMouseDoubleClick = 16, // the second press of a double click; a MouseDown is sent before it
         UiEventFilesDrop = 17 // Files / FileCount valid only inside the callback
 };
 
@@ -160,7 +115,7 @@ typedef struct UiEvent
         I32 WheelDelta; // mouse wheel: raw OS delta, a multiple of WHEEL_DELTA
         Bool Repeat; // key down: the message is an autorepeat of a held key
         U32 FileCount; // files drop: number of paths
-        STR* Files; // files drop: ANSI paths, freed when the callback returns
+        STR* Files; // files drop: UTF-8 paths, freed when the callback returns
 } UiEvent;
 
 typedef void (*UiEventFn)(const UiEvent* Event);
@@ -197,26 +152,25 @@ typedef struct UiWindowParams
 } UiWindowParams;
 
 /* Create a window with the given client size and show it (unless
-* UiWindowFlagHidden). Returns NULL before initialization, for a NULL Params,
-* for a non-positive size, or when the OS window or the module allocation
-* fails. */
+ * UiWindowFlagHidden). The decoration is computed DPI aware. Returns NULL
+ * before initialization, for a NULL Params, a non-positive size, or when
+ * the OS window or the module allocation fails. */
 UiWindow* UiWindow_Create(const UiWindowParams* Params);
 
 /* Destroy the OS window and return the module allocation. NULL-safe, returns
-* false for a NULL window. */
+ * false for a NULL window. */
 Bool UiWindow_Destroy(UiWindow* Window);
 
 // True after WM_CLOSE arrived (title bar, taskbar, Alt+F4 or RequestClose).
 Bool UiWindow_ShouldClose(const UiWindow* Window);
 
 /* Send WM_CLOSE: flags the window and emits UiEventWindowClose without
-* destroying anything. */
+ * destroying anything. */
 void UiWindow_RequestClose(UiWindow* Window);
 
 void UiWindow_SetEventCallback(UiWindow* Window, UiEventFn EventFn);
 void UiWindow_SetUserData(UiWindow* Window, void* UserData);
 void* UiWindow_GetUserData(const UiWindow* Window);
-
 void UiWindow_SetTitle(UiWindow* Window, STR Title);
 
 void UiWindow_Show(UiWindow* Window);
@@ -242,13 +196,13 @@ void UiWindow_GetSize(const UiWindow* Window, I32* Width, I32* Height);
 void UiWindow_GetFramebufferSize(const UiWindow* Window, I32* Width, I32* Height);
 
 /* Switch to borderless fullscreen on the given monitor (-1 -> the monitor the
-* window is on). The windowed placement is remembered for ExitFullscreen.
-* Returns false for a NULL window, a bad monitor, or when already fullscreen
-* without changing anything (true: switched or already fullscreen). */
+ * window is on). The windowed placement is remembered for ExitFullscreen.
+ * Returns false for a NULL window, a bad monitor, or when already fullscreen
+ * without changing anything (true: switched or already fullscreen). */
 Bool UiWindow_SetFullscreen(UiWindow* Window, I32 Monitor);
 
 /* Return to the remembered windowed placement. Returns false for a NULL
-* window or when not fullscreen (true: left fullscreen or already windowed). */
+ * window or when not fullscreen (true: left fullscreen or already windowed). */
 Bool UiWindow_ExitFullscreen(UiWindow* Window);
 
 Bool UiWindow_IsFullscreen(const UiWindow* Window);
@@ -278,18 +232,18 @@ enum
 };
 
 /* Set the cursor shown over the client area (UiCursorHidden hides it). The
-* shape applies from the next WM_SETCURSOR, so typically immediately. */
+ * shape applies from the next WM_SETCURSOR, so typically immediately. */
 void UiWindow_SetCursor(UiWindow* Window, U32 Cursor);
 
 /* Current dpi of the window (96 where the OS cannot report one, 0 for a NULL
-* window). */
+ * window). */
 U32 UiWindow_GetDpi(const UiWindow* Window);
 
 /* Monitor the window is mostly on; false for a NULL window. */
 Bool UiWindow_GetMonitor(const UiWindow* Window, UiMonitor* Out);
 
 /* Raw HWND behind the window, for direct Win32 use (the module keeps owning
-* it). NULL for a NULL window. */
+ * it). NULL for a NULL window. */
 void* UiWindow_GetHandle(const UiWindow* Window);
 
 // Monitors
@@ -311,13 +265,13 @@ struct UiMonitor
 U32 Ui_GetMonitorCount();
 
 /* Fill Out with monitor Index of the cached enumeration; false when the index
-* is out of range (the cache refreshes itself when still empty). */
+ * is out of range (the cache refreshes itself when still empty). */
 Bool Ui_GetMonitor(I32 Index, UiMonitor* Out);
 
 /* Keyboard and mouse (plain OS state, no initialization required). Both key
-* and button queries are gated on the calling thread owning the keyboard
-* focus: keys typed into other applications (the browser, the debugger) are
-* ignored, so the poll must run on the thread that pumps the messages. */
+ * and button queries are gated on the calling thread owning the keyboard
+ * focus: keys typed into other applications are ignored, so the poll must
+ * run on the thread that pumps the messages. */
 
 // True while the virtual key is held (GetAsyncKeyState, focus gated).
 Bool Ui_IsKeyDown(U32 VirtualKey);
@@ -330,26 +284,26 @@ Bool Ui_IsMouseDown(U32 VirtualKey);
 void Ui_GetMousePosition(I32* X, I32* Y);
 
 /* Cursor position in the window's client coordinates; false for a NULL
-* window (or one whose OS window is gone). */
+ * window (or one whose OS window is gone). */
 Bool UiWindow_GetMousePosition(const UiWindow* Window, I32* X, I32* Y);
 
 // Move the cursor to the given screen position.
 void Ui_SetCursorPosition(I32 X, I32 Y);
 
 /* Show or hide the cursor globally (ShowCursor counter forced to the state;
-* per-window hiding uses UiCursorHidden). */
+ * per-window hiding uses UiCursorHidden). */
 void Ui_SetCursorVisible(Bool Visible);
 
 // Clipboard (ANSI CF_TEXT)
 
 /* Replace the clipboard content with the NUL-terminated text. Returns false
-* when the clipboard cannot be opened or the OS allocation fails. */
+ * when the clipboard cannot be opened or the OS allocation fails. */
 Bool Ui_SetClipboardText(STR Text);
 
 /* Copy the clipboard text into one allocation from the caller's gp with the
-* given tag ("" when the clipboard is empty; false when there is no text or
-* the allocation fails). The caller owns the buffer and frees it with
-* MemoryGp_Free. */
+ * given tag ("" when the clipboard is empty; false when there is no text or
+ * the allocation fails). The caller owns the buffer and frees it with
+ * MemoryGp_Free. */
 Bool Ui_GetClipboardText(MemoryGp* Gp, U32 Tag, C8** TextOut);
 
 // Message boxes
@@ -383,6 +337,6 @@ enum
 };
 
 /* Show a modal message box with the given button set and icon (0 for a NULL
-* title or text). Blocks until dismissed; window events keep dispatching
-* inside its nested OS loop. */
+ * title or text). Blocks until dismissed; window events keep dispatching
+ * inside its nested OS loop. */
 U32 Ui_ShowMessage(STR Title, STR Text, U32 Flags);

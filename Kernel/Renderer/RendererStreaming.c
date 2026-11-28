@@ -734,6 +734,11 @@ RendererTexture* RendererStreaming_RequestTexture(STR Path, Bool Srgb, Bool Norm
         snprintf(Record->Path, sizeof(Record->Path), "%s", Path);
         Record->Srgb = Srgb;
         Record->NormalMap = NormalMap;
+        if (Width <= 0 || Height <= 0 || Width > 65535 || Height > 65535)
+        {
+                MemoryGp_Free(GlobalRenderer.Gp, Record);
+                return NULL; // a bogus header must not become a 4 GiB placeholder
+        }
         Record->CapWidth = (U32)Width;
         Record->CapHeight = (U32)Height;
         RendererStreamCapSize(&Record->CapWidth, &Record->CapHeight);

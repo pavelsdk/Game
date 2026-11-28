@@ -59,10 +59,12 @@ static void EditorMaterialDropPreviews(void)
         }
 }
 
-/* Import the material table of the open world (after every load / reload). */
+/* Import the material table of the open world (after every load / reload).
+ * KeepSelection preserves the edited row across the reload an Apply causes. */
 
-static void EditorMaterialImport(EditorState* State)
+static void EditorMaterialImport(EditorState* State, Bool KeepSelection)
 {
+        U32 Keep = GlobalMaterials.Selected;
         U32 I;
 
         GlobalMaterials.Count = 0;
@@ -78,8 +80,7 @@ static void EditorMaterialImport(EditorState* State)
         if (Map_GetMaterialCount(State->World.MapData) > GlobalMaterials.Capacity)
         {
                 U32 NewCapacity = Map_GetMaterialCount(State->World.MapData) + 16;
-                EditorMaterialEntry* NewEntries = (EditorMaterialEntry*)realloc(GlobalMaterials.Entries,
-                        (USize)NewCapacity * sizeof(EditorMaterialEntry));
+                EditorMaterialEntry* NewEntries = (EditorMaterialEntry*)realloc(GlobalMaterials.Entries, (USize)NewCapacity * sizeof(EditorMaterialEntry));
 
                 if (NewEntries == NULL)
                 {
@@ -107,6 +108,10 @@ static void EditorMaterialImport(EditorState* State)
                 snprintf(Entry->Normal, sizeof(Entry->Normal), "%s", Info.Normal ? Info.Normal : "");
                 snprintf(Entry->RoughnessMetallic, sizeof(Entry->RoughnessMetallic), "%s", Info.RoughnessMetallic ? Info.RoughnessMetallic : "");
                 ++GlobalMaterials.Count;
+        }
+        if (KeepSelection && Keep < GlobalMaterials.Count)
+        {
+                GlobalMaterials.Selected = Keep;
         }
 }
 
@@ -181,7 +186,7 @@ static void EditorMaterialApply(EditorState* State)
                 return;
         }
         GlobalMaterials.Dirty = false;
-        EditorWorld_Reload(State); // reloads from the patched engine path
+        EditorWorld_Reload(State); // reloads from the patched engine path, the import keeps the selection
 }
 
 // One labeled slider row; returns true when the value changed.
@@ -194,11 +199,39 @@ static Bool EditorMaterialSlider(EditorUi* Ui, EditorRect Rect, STR Label, F32* 
         return EditorUi_Slider(Ui, Row, Label, Value, 0.0f, 1.0f);
 }
 
-/* A texture slot row: the path field, a browse button (copies the file
- * selected in the asset browser), a clear button and the thumbnail. */
+/* Store the browser-selected file relative to the working directory when it
+ * lives under it (the convention the glTF importer writes and the map loader
+ * reads), so the map never carries a machine-local absolute path; anything
+ * else is kept as it is. */
 
-static void EditorMaterialTexture(EditorUi* Ui, EditorRect* Rect, STR Label, C8* Path, U32 PreviewIndex)
+static void EditorMaterialRelativePath(C8* Out, U32 Cap, STR Selected, STR Base)
 {
+        ISize Length = 0;
+
+        while (Base[Length] != '\0')
+        {
+                ++Length;
+        }
+        if (Length > 0 && (Base[Length - 1] == '\\' || Base[Length - 1] == '/'))
+        {
+                --Length; // the separator is matched separately below
+        }
+        if (Length > 0 && strncmp(Base, Selected, (size_t)Length) == 0
+                && (Selected[Length] == '\\' || Selected[Length] == '/'))
+        {
+                snprintf(Out, Cap, "%s", &Selected[Length + 1]);
+                return;
+        }
+        snprintf(Out, Cap, "%s", Selected);
+}
+
+/* A texture slot row: the path field, a browse button (copies the file
+ * selected in the asset browser, stored relative to the world), a clear
+ * button and the thumbnail. */
+
+static void EditorMaterialTexture(EditorState* State, EditorRect* Rect, STR Label, C8* Path, U32 PreviewIndex)
+{
+        EditorUi* Ui = &State->Ui;
         EditorRect Row;
         EditorRect LabelRect;
         EditorRect Field;
@@ -206,8 +239,15 @@ static void EditorMaterialTexture(EditorUi* Ui, EditorRect* Rect, STR Label, C8*
 
         Row = EditorRectCutTop(Rect, EDITOR_UI_ROW_HEIGHT + 2.0f);
         LabelRect = EditorRectCutLeft(&Row, 92.0f);
-        EditorUi_Text(Ui, LabelRect.X + 2.0f, LabelRect.Y + (LabelRect.Height - 11.0f) * 0.5f, Label, Ui->Fonts.BodySmall, Ui->Theme.TextMuted);
+        EditorUi_Text(Ui, LabelRect.X + 2.0f, EditorUi_TextY(LabelRect, Ui->Fonts.BodySmall), Label, Ui->Fonts.BodySmall, Ui->Theme.TextMuted);
         Buttons = EditorRectCutRight(&Row, 56.0f);
+        if (GlobalMaterials.Preview[PreviewIndex] != NULL)
+        {
+                EditorRect Thumb = EditorRectCutRight(&Row, 20.0f);
+
+                Thumb = EditorRectShrink(Thumb, 2.0f);
+                EditorUi_Image(Ui, Thumb, GlobalMaterials.Preview[PreviewIndex], EDITOR_COLOR(0xFFFFFF, 0xFF));
+        }
         Field = Row;
         if (EditorUi_TextInput(Ui, Field, Path, EDITOR_MAX_PATH))
         {
@@ -228,35 +268,31 @@ static void EditorMaterialTexture(EditorUi* Ui, EditorRect* Rect, STR Label, C8*
 
                         if (Selected != NULL && Selected[0] != '\0')
                         {
-                                snprintf(Path, EDITOR_MAX_PATH, "%s", Selected);
+                                EditorMaterialRelativePath(Path, EDITOR_MAX_PATH, Selected, EditorAssets_BasePath());
                                 GlobalMaterials.Dirty = true;
                         }
                 }
         }
-        // stream the thumbnail once per path change
+        // stream the thumbnail once per path change, drop it when the slot empties
         if (Path[0] != '\0' && strcmp(GlobalMaterials.PreviewPath[PreviewIndex], Path) != 0)
         {
                 RendererTexture* Texture = RendererStreaming_RequestTexture(Path, PreviewIndex == 0, false);
 
-                if (Texture != NULL)
+                if (Texture != NULL && Texture != GlobalMaterials.Preview[PreviewIndex])
                 {
-                        if (Texture != GlobalMaterials.Preview[PreviewIndex])
+                        if (GlobalMaterials.Preview[PreviewIndex] != NULL)
                         {
-                                if (GlobalMaterials.Preview[PreviewIndex] != NULL)
-                                {
-                                        RendererStreaming_ReleaseTexture(GlobalMaterials.Preview[PreviewIndex]);
-                                }
-                                GlobalMaterials.Preview[PreviewIndex] = Texture;
+                                RendererStreaming_ReleaseTexture(GlobalMaterials.Preview[PreviewIndex]);
                         }
-                        snprintf(GlobalMaterials.PreviewPath[PreviewIndex], sizeof(GlobalMaterials.PreviewPath[PreviewIndex]), "%s", Path);
+                        GlobalMaterials.Preview[PreviewIndex] = Texture;
                 }
+                snprintf(GlobalMaterials.PreviewPath[PreviewIndex], sizeof(GlobalMaterials.PreviewPath[PreviewIndex]), "%s", Path);
         }
-        if (GlobalMaterials.Preview[PreviewIndex] != NULL)
+        else if (Path[0] == '\0' && GlobalMaterials.Preview[PreviewIndex] != NULL)
         {
-                EditorRect Thumb = EditorRectCutRight(&Row, 20.0f);
-
-                Thumb = EditorRectShrink(Thumb, 2.0f);
-                EditorUi_Image(Ui, Thumb, GlobalMaterials.Preview[PreviewIndex], EDITOR_COLOR(0xFFFFFF, 0xFF));
+                RendererStreaming_ReleaseTexture(GlobalMaterials.Preview[PreviewIndex]);
+                GlobalMaterials.Preview[PreviewIndex] = NULL;
+                GlobalMaterials.PreviewPath[PreviewIndex][0] = '\0';
         }
 }
 
@@ -268,11 +304,12 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
 
         EditorUi_Rect(Ui, Bounds, Ui->Theme.Panel);
 
-        // the world changed: reimport the table
+        // the world changed: reimport the table (a reload of the same world,
+        // what Apply causes, keeps the selection)
         if (GlobalMaterials.LoadedFrom != State->World.MapData
                 || strcmp(GlobalMaterials.LoadedPath, State->World.SourcePath) != 0)
         {
-                EditorMaterialImport(State);
+                EditorMaterialImport(State, strcmp(GlobalMaterials.LoadedPath, State->World.SourcePath) == 0);
         }
         if (State->World.MapData == NULL)
         {
@@ -297,7 +334,18 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
                 Button = EditorRectCutRight(&Row, 30.0f);
                 if (EditorUi_IconButton(Ui, Button, EDITOR_ICON_PLUS, "New material (appends, Apply writes it)"))
                 {
-                        if (GlobalMaterials.Count < GlobalMaterials.Capacity)
+                        if (GlobalMaterials.Count >= GlobalMaterials.Capacity)
+                        {
+                                U32 NewCapacity = GlobalMaterials.Capacity ? GlobalMaterials.Capacity * 2 : 16;
+                                EditorMaterialEntry* NewEntries = (EditorMaterialEntry*)realloc(GlobalMaterials.Entries, (USize)NewCapacity * sizeof(EditorMaterialEntry));
+
+                                if (NewEntries == NULL)
+                                {
+                                        return; // out of memory: keep the table as it was
+                                }
+                                GlobalMaterials.Entries = NewEntries;
+                                GlobalMaterials.Capacity = NewCapacity;
+                        }
                         {
                                 EditorMaterialEntry* Entry = &GlobalMaterials.Entries[GlobalMaterials.Count];
 
@@ -316,16 +364,20 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
                 if (GlobalMaterials.Dirty)
                 {
                         EditorUi_Icon(Ui, Row.X + 4.0f, Row.Y + (Row.Height - 15.0f) * 0.5f, 15.0f, EDITOR_ICON_WARNING, Ui->Theme.Warning);
-                        EditorUi_Text(Ui, Row.X + 24.0f, Row.Y + (Row.Height - 11.0f) * 0.5f, "unsaved edits - Apply writes the .pmap and reloads", Ui->Fonts.BodySmall, Ui->Theme.TextMuted);
+                        EditorUi_Text(Ui, Row.X + 24.0f, EditorUi_TextY(Row, Ui->Fonts.BodySmall), "unsaved edits - Apply writes the .pmap and reloads", Ui->Fonts.BodySmall, Ui->Theme.TextMuted);
                 }
                 else
                 {
-                        EditorUi_Text(Ui, Row.X + 4.0f, Row.Y + (Row.Height - 11.0f) * 0.5f, "parameters apply live", Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
+                        EditorUi_Text(Ui, Row.X + 4.0f, EditorUi_TextY(Row, Ui->Fonts.BodySmall), "parameters apply live", Ui->Fonts.BodySmall, Ui->Theme.TextFaint);
                 }
         }
 
         // the list (its area is clamped against the panel, the scroll covers
         // the full table)
+        if (GlobalMaterials.Entries == NULL && GlobalMaterials.Count > 0)
+        {
+                GlobalMaterials.Count = 0; // a failed import must not leave a count without a table
+        }
         {
                 F32 FullHeight = (F32)GlobalMaterials.Count * EDITOR_UI_ROW_HEIGHT + 4.0f;
                 F32 ListHeight = FullHeight;
@@ -338,7 +390,7 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
                 }
                 List = EditorRectCutTop(&Bounds, ListHeight);
                 {
-                        F32 Scroll = EditorUi_BeginScroll(Ui, List, &GlobalMaterials.ListScroll, FullHeight);
+                        F32 Scroll = EditorUi_BeginScroll(Ui, List, &GlobalMaterials.ListScroll, FullHeight > ListHeight ? FullHeight : ListHeight);
                         F32 Y = List.Y + 2.0f - Scroll;
 
                         for (I = 0; I < GlobalMaterials.Count; ++I)
@@ -355,13 +407,13 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
                                 Row.Y = Y;
                                 Row.Width = List.Width - 4.0f - (FullHeight > List.Height ? EDITOR_UI_SCROLL_WIDTH : 0.0f);
                                 Row.Height = EDITOR_UI_ROW_HEIGHT;
-                                Swatch = (EditorColor)((U32)(GlobalMaterials.Entries[I].BaseColor[0] * 255.0f)
-                                        | ((U32)(GlobalMaterials.Entries[I].BaseColor[1] * 255.0f) << 8)
-                                        | ((U32)(GlobalMaterials.Entries[I].BaseColor[2] * 255.0f) << 16) | 0xFF000000u);
+                                Swatch = EditorUi_SwatchColor(GlobalMaterials.Entries[I].BaseColor);
+                                EditorUi_PushId(Ui, I); // rows keep their identity while the list scrolls
                                 if (EditorUi_Selectable(Ui, Row, GlobalMaterials.Entries[I].Name, EDITOR_ICON_TEXTURE, Swatch, GlobalMaterials.Selected == I))
                                 {
                                         GlobalMaterials.Selected = I;
                                 }
+                                EditorUi_PopId(Ui);
                                 Y += EDITOR_UI_ROW_HEIGHT;
                         }
                         EditorUi_EndScroll(Ui);
@@ -369,11 +421,15 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
         }
 
         // the selected material editor
+        if (GlobalMaterials.Selected != EDITOR_NO_SELECTION && GlobalMaterials.Selected >= GlobalMaterials.Count)
+        {
+                GlobalMaterials.Selected = GlobalMaterials.Count ? GlobalMaterials.Count - 1 : EDITOR_NO_SELECTION; // a reimport shrank the table
+        }
         if (GlobalMaterials.Selected < GlobalMaterials.Count)
         {
                 EditorMaterialEntry* Entry = &GlobalMaterials.Entries[GlobalMaterials.Selected];
                 EditorRect Editor = Bounds;
-                F32 ContentHeight = 30.0f + 30.0f + 62.0f + 3.0f * 22.0f + 3.0f * 26.0f + 8.0f;
+                F32 ContentHeight = 30.0f + 68.0f + 22.0f + 22.0f + 26.0f + 3.0f * (EDITOR_UI_ROW_HEIGHT + 2.0f) + 8.0f;
                 F32 Scroll;
 
                 Scroll = EditorUi_BeginScroll(Ui, Editor, &GlobalMaterials.EditorScroll, ContentHeight);
@@ -434,9 +490,9 @@ void EditorMaterial_Panel(EditorState* State, EditorRect Bounds)
                         Row.Width = Editor.Width - 12.0f;
                         Row.Y = Y;
                         Row.Height = 200.0f;
-                        EditorMaterialTexture(Ui, &Row, "Diffuse", Entry->Diffuse, 0);
-                        EditorMaterialTexture(Ui, &Row, "Normal", Entry->Normal, 1);
-                        EditorMaterialTexture(Ui, &Row, "Rough / Metal", Entry->RoughnessMetallic, 2);
+                        EditorMaterialTexture(State, &Row, "Diffuse", Entry->Diffuse, 0);
+                        EditorMaterialTexture(State, &Row, "Normal", Entry->Normal, 1);
+                        EditorMaterialTexture(State, &Row, "Rough / Metal", Entry->RoughnessMetallic, 2);
                 }
                 EditorUi_EndScroll(Ui);
         }

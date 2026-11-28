@@ -231,6 +231,12 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                 MemoryGp_Free(Gp, FileData);
                 return NULL;
         }
+        if (Header.Pad != 0)
+        {
+                MapFormatError(Error, ErrorCap, "'%s' has a corrupt header (pad)", Path);
+                MemoryGp_Free(Gp, FileData);
+                return NULL;
+        }
         if (!MapFormatTableFits(Header.StringTableOffset, Header.StringCount, 4, (U64)FileSize)
                 || !MapFormatTableFits(Header.MaterialTableOffset, Header.MaterialCount, sizeof(MapFileMaterial), (U64)FileSize)
                 || !MapFormatTableFits(Header.MeshTableOffset, Header.MeshCount, sizeof(MapFileMesh), (U64)FileSize)
@@ -533,6 +539,20 @@ Map* MapFormat_Load(STR Path, C8* Error, ISize ErrorCap)
                         MapFileTrigger File;
 
                         memcpy(&File, (const U8*)FileData + Header.TriggerTableOffset + (U64)I * sizeof(MapFileTrigger), sizeof(File));
+                        {
+                                U32 Axis;
+
+                                for (Axis = 0; Axis < 3; ++Axis)
+                                {
+                                        if (File.Min[Axis] > File.Max[Axis])
+                                        {
+                                                F32 Swap = File.Min[Axis];
+
+                                                File.Min[Axis] = File.Max[Axis];
+                                                File.Max[Axis] = Swap; // an inverted trigger box breaks every overlap query
+                                        }
+                                }
+                        }
                         if (File.Name >= Header.StringCount || File.Data >= Header.StringCount || !MapFormatFinite(File.Min, 3) || !MapFormatFinite(File.Max, 3)
                                 || File.PropertyFirst > Header.PropertyCount || File.PropertyCount > Header.PropertyCount - File.PropertyFirst)
                         {
@@ -833,7 +853,7 @@ Bool MapFormat_Save(const MapBuilder* Builder, STR Path)
                         (USize)Builder->Meshes[I].IndexCount * sizeof(U32));
         }
 
-        Result = FileSystem_WriteFile(Path, Buffer, BufferSize);
+        Result = FileSystem_WriteFileAtomic(Path, Buffer, BufferSize);
         MemoryGp_Free(Gp, Buffer);
         if (MeshEntries)
         {
@@ -896,7 +916,21 @@ Bool MapFormat_WriteMaterials(STR SourcePath, STR DestinationPath, const MapMate
         for (I = 0; I < Count; ++I)
         {
                 const MapMaterialDefinition* Material = &Materials[I];
+                STR Fields[4];
+                U32 Fi;
 
+                Fields[0] = Material->Name ? Material->Name : "";
+                Fields[1] = Material->Diffuse ? Material->Diffuse : "";
+                Fields[2] = Material->Normal ? Material->Normal : "";
+                Fields[3] = Material->RoughnessMetallic ? Material->RoughnessMetallic : "";
+                for (Fi = 0; Fi < 4; ++Fi)
+                {
+                        if (strlen(Fields[Fi]) >= MAP_MAX_STRING)
+                        {
+                                MapInternal_SetError("material %u carries a name or path longer than %u", I, MAP_MAX_STRING);
+                                return false;
+                        }
+                }
                 if (!MapFormatFinite(Material->BaseColor, 3)
                         || !MapFormatFinite(&Material->Roughness, 1)
                         || !MapFormatFinite(&Material->Metallic, 1)
@@ -1106,7 +1140,7 @@ Bool MapFormat_WriteMaterials(STR SourcePath, STR DestinationPath, const MapMate
         }
         memcpy(Buffer + NewHeader.BlobRegionOffset, (const U8*)FileData + Header.BlobRegionOffset, (USize)BlobBytes);
 
-        Result = FileSystem_WriteFile(DestinationPath, Buffer, BufferSize);
+        Result = FileSystem_WriteFileAtomic(DestinationPath, Buffer, BufferSize);
         MemoryGp_Free(Gp, Buffer);
         MemoryGp_Free(Gp, MaterialEntries);
         MemoryGp_Free(Gp, FileData);

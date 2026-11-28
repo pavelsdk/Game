@@ -282,6 +282,10 @@ U32 MapBvh_QueryBox(const MapBvh* Bvh, const MapEntityData* Entities, const F32 
                                 Stack[Top++] = Node->Left;
                                 Stack[Top++] = Node->Left + 1;
                         }
+                        else
+                        {
+                                return Found; // traversal stack full: report what was found, never index past it
+                        }
                 }
         }
         return Found;

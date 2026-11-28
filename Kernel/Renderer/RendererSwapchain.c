@@ -76,7 +76,10 @@ Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output)
         {
                 FormatCount = RENDERER_ARRAY_COUNT(Formats);
         }
-        Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, Formats);
+        if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, Formats) != VK_SUCCESS)
+        {
+                return false;
+        }
         Output->SwapchainFormat = RendererSwapchain_PickFormat(Formats, FormatCount);
         return true;
 }
@@ -108,7 +111,10 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         {
                 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
         }
-        Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, PresentModes);
+        if (Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, PresentModes) != VK_SUCCESS)
+        {
+                return false;
+        }
         Output->PresentMode = VK_PRESENT_MODE_FIFO_KHR;
         if (!Output->PresentModeHasVsync) // set from Params.Vsync / RendererOutput_SetVsync
         {
@@ -202,7 +208,11 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 RendererSwapchain_DestroyTargets(Output);
                 return false;
         }
-        Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, Images);
+        if (Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, Images) != VK_SUCCESS)
+        {
+                RendererSwapchain_DestroyTargets(Output);
+                return false;
+        }
 
         memset(&ViewInfo, 0, sizeof(ViewInfo));
         ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;

@@ -276,7 +276,7 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
                 {
                         ClientReleaseMouse(State);
                 }
-                else
+                else // plain second press quits
                 {
                         State->Running = false;
                 }
@@ -288,8 +288,14 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
         if (KeyNow && !State->VKeyDown)
         {
                 State->Vsync = !State->Vsync;
-                RendererOutput_SetVsync(State->Output, State->Vsync);
-                printf("vsync %s\n", State->Vsync ? "on (FIFO)" : "off (mailbox / immediate)");
+                if (RendererOutput_SetVsync(State->Output, State->Vsync))
+                {
+                        printf("vsync %s\n", State->Vsync ? "on (FIFO)" : "off (mailbox / immediate)");
+                }
+                else
+                {
+                        State->Vsync = !State->Vsync; // the switch failed: keep the state truthful
+                }
         }
         State->VKeyDown = KeyNow;
 
@@ -304,7 +310,7 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
         State->FKeyDown = KeyNow;
 
         // a click captures the mouse for the look
-        if (!State->Captured && Ui_IsMouseDown(0x01))
+        if (!State->Captured && Ui_IsMouseDown(0x01) && !Ui_IsMouseDown(0x02) && !Ui_IsMouseDown(0x04))
         {
                 ClientCaptureMouse(State);
         }
@@ -340,6 +346,7 @@ static void ClientFrame(ClientState* State, Bool PollEvents)
         }
         ClientMove(State, Delta);
 
+        memset(&Camera, 0, sizeof(Camera)); // CenterOffset stays 0: the client projects onto the window center
         Camera.Position[0] = State->Position[0];
         Camera.Position[1] = State->Position[1];
         Camera.Position[2] = State->Position[2];
@@ -556,12 +563,12 @@ int main(int ArgCount, C8** Arguments)
         if (ArgCount < 2)
         {
                 printf("usage: Client <map-or-gltf-path>\n");
+                Renderer_Shutdown(); // joins the streaming workers: must run before Threading_Shutdown
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
                 Threading_Shutdown();
                 FileSystem_Shutdown();
-                Renderer_Shutdown();
                 Shaders_Shutdown();
                 Crash_Shutdown();
                 Memory_Shutdown();
@@ -571,12 +578,12 @@ int main(int ArgCount, C8** Arguments)
         if (!Asset_GetCachePath(AssetPath, CachePath, sizeof(CachePath)))
         {
                 printf("'%s' is not a supported asset (.pmap, .gltf)\n", AssetPath);
+                Renderer_Shutdown(); // joins the streaming workers: must run before Threading_Shutdown
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
                 Threading_Shutdown();
                 FileSystem_Shutdown();
-                Renderer_Shutdown();
                 Shaders_Shutdown();
                 Crash_Shutdown();
                 Memory_Shutdown();
@@ -591,12 +598,12 @@ int main(int ArgCount, C8** Arguments)
         if (World == NULL)
         {
                 printf("asset load failed: %s\n", Asset_GetLastError());
+                Renderer_Shutdown(); // joins the streaming workers: must run before Threading_Shutdown
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
                 Threading_Shutdown();
                 FileSystem_Shutdown();
-                Renderer_Shutdown();
                 Shaders_Shutdown();
                 Crash_Shutdown();
                 Memory_Shutdown();
@@ -620,12 +627,12 @@ int main(int ArgCount, C8** Arguments)
         {
                 printf("window creation failed\n");
                 Map_Destroy(World);
+                Renderer_Shutdown(); // joins the streaming workers: must run before Threading_Shutdown
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
                 Threading_Shutdown();
                 FileSystem_Shutdown();
-                Renderer_Shutdown();
                 Shaders_Shutdown();
                 Crash_Shutdown();
                 Memory_Shutdown();
@@ -643,12 +650,12 @@ int main(int ArgCount, C8** Arguments)
                 printf("renderer output creation failed\n");
                 UiWindow_Destroy(Window);
                 Map_Destroy(World);
+                Renderer_Shutdown(); // joins the streaming workers: must run before Threading_Shutdown
                 Ui_Shutdown();
                 Asset_Shutdown();
                 Map_Shutdown();
                 Threading_Shutdown();
                 FileSystem_Shutdown();
-                Renderer_Shutdown();
                 Shaders_Shutdown();
                 Crash_Shutdown();
                 Memory_Shutdown();
