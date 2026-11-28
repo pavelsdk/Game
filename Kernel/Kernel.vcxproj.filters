@@ -1,65 +1,32 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <Filter Include="Zdrojové soubory">
-      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
-      <Extensions>cpp;c;cc;cxx;c++;cppm;ixx;def;odl;idl;hpj;bat;asm;asmx</Extensions>
-    </Filter>
     <Filter Include="Hlavičkové soubory">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
-      <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
     </Filter>
-    <Filter Include="Soubory zdrojů">
-      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
-      <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
-    </Filter>
-    <Filter Include="ThirdParty">
-      <UniqueIdentifier>{29246E83-85EB-4FBA-A853-B1D2D89CCF74}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Stb">
-      <UniqueIdentifier>{3A11B4C2-6D8E-4C9A-9F0D-5E1C7B2A8E10}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Json">
-      <UniqueIdentifier>{4B25C5D3-7E9F-4D0B-8A1E-6F2D8C3B9F21}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Utf8">
-      <UniqueIdentifier>{5C36D6E4-8FA0-4E1C-9B2F-7A3E9D4CA032}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Utest">
-      <UniqueIdentifier>{6D47E7F5-9AB1-4F2D-8C3E-8B4FAE5DB143}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Miniz">
-      <UniqueIdentifier>{7E58F8A6-ABC2-4D3E-9F4A-9C5BDF6EC254}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Xxhash">
-      <UniqueIdentifier>{8F69A9B7-BCD3-4E4F-8A5B-AD6CE07FD365}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Libdivide">
-      <UniqueIdentifier>{9A7ABAC8-CDE4-4F5A-9B6C-BE7DF18AE476}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="ThirdParty\Cglm">
-      <UniqueIdentifier>{AB8BCBD9-DEF5-4A6B-8C7D-CF8EA29BF587}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Renderer">
-      <UniqueIdentifier>{7C1E4A90-3B6D-4F8E-9A25-D1F0C6B8E421}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Map\Entities">
-      <UniqueIdentifier>{7c4f9d33-2e18-4f0a-9b6d-1f2a3c5e8a01}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Map">
-      <UniqueIdentifier>{6B4F2C9A-8E17-4D53-9A2C-0F5B8D7E4A31}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Asset">
-      <UniqueIdentifier>{8D5E3C4B-7A29-4F60-8C1E-2A4A9D6F3B42}</UniqueIdentifier>
+    <Filter Include="Zdrojové soubory">
+      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
     </Filter>
     <Filter Include="Font">
       <UniqueIdentifier>{7C4E9F1A-3B2D-4A58-9E6B-8D0F3A7C5E21}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Renderer">
+      <UniqueIdentifier>{7C1E4A90-3B6D-4F8E-9A25-D1F0C6B8E421}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Shaders">
       <UniqueIdentifier>{4D9B2F17-8E5A-4C63-B7D2-2E8A9F5C1B36}</UniqueIdentifier>
     </Filter>
+    <Filter Include="ThirdParty\Stb">
+      <UniqueIdentifier>{3A11B4C2-6D8E-4C9A-9F0D-5E1C7B2A8E10}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty\Utf8">
+      <UniqueIdentifier>{5C36D6E4-8FA0-4E1C-9B2F-7A3E9D4CA032}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Shaders\Source">
       <UniqueIdentifier>{8E1A5C3B-1F4E-4A2D-9C6B-5D7EA4F2C918}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ThirdParty">
+      <UniqueIdentifier>{29246E83-85EB-4FBA-A853-B1D2D89CCF74}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
@@ -67,37 +34,43 @@
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
     <ClInclude Include="FileSystem\FileSystem.h">
-      <Filter>Hlavičkové soubory</Filter>
+      <Filter>Zdrojové soubory</Filter>
+    </ClInclude>
+    <ClInclude Include="Font\Font.h">
+      <Filter>Font</Filter>
+    </ClInclude>
+    <ClInclude Include="Logging\Crash.h">
+      <Filter>Zdrojové soubory</Filter>
+    </ClInclude>
+    <ClInclude Include="Memory\Memory.h">
+      <Filter>Zdrojové soubory</Filter>
+    </ClInclude>
+    <ClInclude Include="Memory\MemoryInternal.h">
+      <Filter>Zdrojové soubory</Filter>
+    </ClInclude>
+    <ClInclude Include="Threading\Threading.h">
+      <Filter>Zdrojové soubory</Filter>
     </ClInclude>
     <ClInclude Include="Utils\Types.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
-    <ClInclude Include="Memory\Memory.h">
+    <ClInclude Include="Ui\UI.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
-    <ClInclude Include="Memory\MemoryInternal.h">
-      <Filter>Hlavičkové soubory</Filter>
+    <ClInclude Include="Renderer\Renderer.h">
+      <Filter>Renderer</Filter>
     </ClInclude>
-    <ClInclude Include="Threading\Threading.h">
-      <Filter>Hlavičkové soubory</Filter>
+    <ClInclude Include="Renderer\RendererInternal.h">
+      <Filter>Renderer</Filter>
     </ClInclude>
-    <ClInclude Include="Map\Map.h">
-      <Filter>Map</Filter>
+    <ClInclude Include="Shaders\Shaders.h">
+      <Filter>Shaders</Filter>
     </ClInclude>
-    <ClInclude Include="Map\MapInternal.h">
-      <Filter>Map</Filter>
+    <ClInclude Include="Shaders\ShadersGenerated.h">
+      <Filter>Shaders</Filter>
     </ClInclude>
-    <ClInclude Include="Map\Entities\MapEntities.h">
-      <Filter>Map\Entities</Filter>
-    </ClInclude>
-    <ClInclude Include="Asset\Asset.h">
-      <Filter>Asset</Filter>
-    </ClInclude>
-    <ClInclude Include="Asset\AssetInternal.h">
-      <Filter>Asset</Filter>
-    </ClInclude>
-    <ClInclude Include="Font\Font.h">
-      <Filter>Font</Filter>
+    <ClInclude Include="Shaders\ShadersGeneratedData.h">
+      <Filter>Shaders</Filter>
     </ClInclude>
     <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
       <Filter>ThirdParty\Stb</Filter>
@@ -120,593 +93,8 @@
     <ClInclude Include="ThirdParty\Stb\stb_sprintf.h">
       <Filter>ThirdParty\Stb</Filter>
     </ClInclude>
-    <ClInclude Include="ThirdParty\Json\json.h">
-      <Filter>ThirdParty\Json</Filter>
-    </ClInclude>
     <ClInclude Include="ThirdParty\Utf8\utf8.h">
       <Filter>ThirdParty\Utf8</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Utest\utest.h">
-      <Filter>ThirdParty\Utest</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Miniz\miniz.h">
-      <Filter>ThirdParty\Miniz</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Xxhash\xxhash.h">
-      <Filter>ThirdParty\Xxhash</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Libdivide\libdivide.h">
-      <Filter>ThirdParty\Libdivide</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\aabb2d.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\affine-mat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\affine-post.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\affine-pre.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\affine2d.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\applesimd.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\bezier.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\box.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\cam.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\cglm.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\color.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\common.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\curve.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\ease.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\euler.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\frustum.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\io.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\ivec2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\ivec3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\ivec4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat2x3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat2x4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat3x2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat3x4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat4x2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\mat4x3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\plane.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\project.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\quat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\ray.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\sphere.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\types-struct.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\types.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\util.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\vec2-ext.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\vec2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\vec3-ext.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\vec3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\vec4-ext.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\vec4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\version.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\aabb2d.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\affine2d.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\bezier.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\box.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\cam.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\curve.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\ease.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\euler.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\frustum.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\io.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\ivec2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\ivec3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\ivec4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat2x3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat2x4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat3x2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat3x4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat4x2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\mat4x3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\plane.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\project.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\quat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\ray.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\sphere.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\vec2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\vec3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\vec4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\ortho_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\ortho_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\ortho_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\ortho_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\persp_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\persp_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\persp_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\persp_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\project_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\project_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\view_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\view_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\view_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\call\clipspace\view_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\ortho_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\ortho_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\ortho_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\ortho_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\persp.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\persp_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\persp_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\persp_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\persp_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\project_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\project_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\view_lh.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\view_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\view_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\view_rh.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\view_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\clipspace\view_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\handed\euler_to_quat_lh.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\handed\euler_to_quat_rh.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\arm.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\intrin.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\wasm.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\x86.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\avx\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\avx\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\neon\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\neon\mat2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\neon\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\neon\quat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\sse2\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\sse2\mat2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\sse2\mat3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\sse2\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\sse2\quat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\wasm\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\wasm\mat2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\wasm\mat3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\wasm\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\simd\wasm\quat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\aabb2d.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\affine-mat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\affine-post.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\affine-pre.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\affine.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\affine2d.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\box.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\cam.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\color.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\curve.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\euler.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\frustum.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\io.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\ivec2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\ivec3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\ivec4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat2x3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat2x4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat3x2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat3x4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat4x2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\mat4x3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\plane.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\project.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\quat.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\ray.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\sphere.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\vec2-ext.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\vec2.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\vec3-ext.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\vec3.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\vec4-ext.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\vec4.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\ortho_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\ortho_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\ortho_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\ortho_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\persp_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\persp_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\persp_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\persp_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\project_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\project_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\view_lh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\view_lh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\view_rh_no.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\clipspace\view_rh_zo.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\handed\euler_to_quat_lh.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="ThirdParty\Cglm\cglm\struct\handed\euler_to_quat_rh.h">
-      <Filter>ThirdParty\Cglm</Filter>
-    </ClInclude>
-    <ClInclude Include="Ui\UI.h">
-      <Filter>Hlavičkové soubory</Filter>
-    </ClInclude>
-    <ClInclude Include="Renderer\Renderer.h">
-      <Filter>Renderer</Filter>
-    </ClInclude>
-    <ClInclude Include="Renderer\RendererInternal.h">
-      <Filter>Renderer</Filter>
-    </ClInclude>
-    <ClInclude Include="Shaders\Shaders.h">
-      <Filter>Shaders</Filter>
-    </ClInclude>
-    <ClInclude Include="Shaders\ShadersGenerated.h">
-      <Filter>Shaders</Filter>
-    </ClInclude>
-    <ClInclude Include="Shaders\ShadersGeneratedData.h">
-      <Filter>Shaders</Filter>
-    </ClInclude>
-    <ClInclude Include="Logging\Crash.h">
-      <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
@@ -749,26 +137,8 @@
     <None Include="ThirdParty\Stb\LICENSE_STB_SPRINTF">
       <Filter>ThirdParty\Stb</Filter>
     </None>
-    <None Include="ThirdParty\Json\LICENSE">
-      <Filter>ThirdParty\Json</Filter>
-    </None>
     <None Include="ThirdParty\Utf8\LICENSE">
       <Filter>ThirdParty\Utf8</Filter>
-    </None>
-    <None Include="ThirdParty\Utest\LICENSE">
-      <Filter>ThirdParty\Utest</Filter>
-    </None>
-    <None Include="ThirdParty\Miniz\LICENSE">
-      <Filter>ThirdParty\Miniz</Filter>
-    </None>
-    <None Include="ThirdParty\Xxhash\LICENSE">
-      <Filter>ThirdParty\Xxhash</Filter>
-    </None>
-    <None Include="ThirdParty\Libdivide\LICENSE.txt">
-      <Filter>ThirdParty\Libdivide</Filter>
-    </None>
-    <None Include="ThirdParty\Cglm\LICENSE">
-      <Filter>ThirdParty\Cglm</Filter>
     </None>
   </ItemGroup>
   <ItemGroup>
@@ -776,6 +146,9 @@
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
     <ClCompile Include="FileSystem\FileSystem.c">
+      <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="Logging\Crash.c">
       <Filter>Zdrojové soubory</Filter>
     </ClCompile>
     <ClCompile Include="Memory\MemoryBuddy.c">
@@ -798,6 +171,18 @@
     </ClCompile>
     <ClCompile Include="Threading\Threading.c">
       <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="Font\Font.c">
+      <Filter>Font</Filter>
+    </ClCompile>
+    <ClCompile Include="Renderer\RendererTexture.c">
+      <Filter>Renderer</Filter>
+    </ClCompile>
+    <ClCompile Include="ThirdParty\Stb\StbImages.c">
+      <Filter>ThirdParty\Stb</Filter>
+    </ClCompile>
+    <ClCompile Include="ThirdParty\Stb\StbResize.c">
+      <Filter>ThirdParty\Stb</Filter>
     </ClCompile>
     <ClCompile Include="Ui\UI.c">
       <Filter>Zdrojové soubory</Filter>
@@ -826,50 +211,8 @@
     <ClCompile Include="Renderer\RendererStreaming.c">
       <Filter>Renderer</Filter>
     </ClCompile>
-    <ClCompile Include="Renderer\RendererTexture.c">
-      <Filter>Renderer</Filter>
-    </ClCompile>
-    <ClCompile Include="ThirdParty\Stb\StbImages.c">
-      <Filter>ThirdParty\Stb</Filter>
-    </ClCompile>
-    <ClCompile Include="ThirdParty\Stb\StbResize.c">
-      <Filter>ThirdParty\Stb</Filter>
-    </ClCompile>
     <ClCompile Include="Shaders\Shaders.c">
       <Filter>Shaders</Filter>
-    </ClCompile>
-    <ClCompile Include="Map\Map.c">
-      <Filter>Map</Filter>
-    </ClCompile>
-    <ClCompile Include="Map\MapBvh.c">
-      <Filter>Map</Filter>
-    </ClCompile>
-    <ClCompile Include="Map\MapFormat.c">
-      <Filter>Map</Filter>
-    </ClCompile>
-    <ClCompile Include="Map\MapLoad.c">
-      <Filter>Map</Filter>
-    </ClCompile>
-    <ClCompile Include="Map\Entities\MapEntities.c">
-      <Filter>Map\Entities</Filter>
-    </ClCompile>
-    <ClCompile Include="Map\Entities\MapEntitiesBuiltIn.c">
-      <Filter>Map\Entities</Filter>
-    </ClCompile>
-    <ClCompile Include="ThirdParty\Miniz\miniz.c">
-      <Filter>ThirdParty\Miniz</Filter>
-    </ClCompile>
-    <ClCompile Include="Logging\Crash.c">
-      <Filter>Zdrojové soubory</Filter>
-    </ClCompile>
-    <ClCompile Include="Asset\Asset.c">
-      <Filter>Asset</Filter>
-    </ClCompile>
-    <ClCompile Include="Asset\AssetGltf.c">
-      <Filter>Asset</Filter>
-    </ClCompile>
-    <ClCompile Include="Font\Font.c">
-      <Filter>Font</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

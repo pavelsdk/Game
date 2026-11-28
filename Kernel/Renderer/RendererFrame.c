@@ -170,7 +170,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         RendererMathPerspective(Uniform->Proj, Camera->FovYRadians, (F32)Output->Width / (F32)Output->Height, Camera->NearZ, Camera->FarZ);
         // a shifted projection center: the view axis projects onto
         // +CenterOffset instead of the NDC origin (m[8] = -Ox, m[9] = -Oy of
-        // the standard perspective matrix), so the editor can keep the orbit
+        // the standard perspective matrix), so an application can keep the orbit
         // target in the middle of the visible viewport
         Uniform->Proj[8] = -Camera->CenterOffset[0];
         Uniform->Proj[9] = -Camera->CenterOffset[1];
@@ -893,7 +893,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         // (2) the sun shadow cascade: depth only, cleared every frame (the
         // UNDEFINED old layout discards exactly what the clear throws away).
         // The src stages cover the previous frame's shadow write and the
-        // lighting compute that read the map while this frame was recording.
+        // lighting compute that read it while this frame was recording.
         {
                 VkImageMemoryBarrier2 ShadowBarrier;
 

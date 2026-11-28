@@ -10,8 +10,10 @@ Proprietary modular game engine developed with a focus on performance, scalabili
 See LICENSE for more informations.
 
 # Applications
-- **Client** - the runtime viewer: loads a map or glTF scene (`.pmap`, `.gltf`, `.glb`) through the asset module and renders it with the clustered deferred renderer (`Client <asset path>`).
-- **Editor** - the authoring tool: asset browser, material editor, world outliner and a 3D preview viewport over the same kernel modules. Creates and manages the engine formats (maps, materials) and saves `.pmap` files through the map builder.
+- **Client** - the runtime sandbox: boots the engine modules and renders a procedural RTS test scene (checkerboard ground, station, fleets, patrol lights) with a strategy camera (pan, rotate, zoom). It is the template for the future game runtime.
+
+# Roadmap
+The engine is being shaped towards an Interstellar / Sins of a Solar Empire II style grand strategy RTS: large-scale space battlefields, thousands of instanced ships, strategic zoom, and the existing clustered deferred renderer scaled up for big fleet lighting. The old Source-style editor and map pipeline were removed; a new RTS-oriented world and gameplay layer will be built on the remaining kernel modules.
 
 # Coding Rules
 When interacting with, modifying, or extending the engine codebase, strictly follow these conventions:

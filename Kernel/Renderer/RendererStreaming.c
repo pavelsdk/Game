@@ -27,7 +27,7 @@
 // and the state of its background decode.
 typedef struct RendererStreamRecord
 {
-        C8 Path[RENDERER_STREAM_PATH]; // the texture file, the .pmap texture path
+        C8 Path[RENDERER_STREAM_PATH]; // the texture file path
         RendererTexture* Texture; // the placeholder until the replace lands, then the texture
         U32 CapWidth; // device texture size (the cap, not the file size)
         U32 CapHeight;

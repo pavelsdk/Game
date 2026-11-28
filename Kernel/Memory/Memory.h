@@ -26,7 +26,7 @@
         - MEMORY_MAX_SLAB_CACHES bounds the live magazine-backed caches. A gp
                         consumes MEMORY_GP_CLASS_COUNT (20) of them, so at most 16 gp instances
                         are alive at once by default. The engine itself already runs five (memory,
-                        filesystem, threading, renderer, ui) and the map module a sixth; slots are
+                        filesystem, threading, renderer, ui); slots are
                         claimed lazily, so a gp over the limit fails on its first allocation from a
                         fresh size class rather than at creation. Raise the define when adding
                         more engine modules.

@@ -113,8 +113,8 @@
                         device and the files on disk). A requested texture never
                         moves (the meshes' descriptor sets stay valid): its
                         contents refine in place. Streaming requests also
-                        deduplicate by file + format role, and the map module
-                        routes its material textures through it when started.
+                        deduplicate by file + format role, and callers route their
+                        material textures through it when started.
         - The Vulkan loader (vulkan-1.dll) is resolved dynamically at
                         Renderer_Initialize; nothing is linked against vulkan-1.lib and the
                         process runs on any machine with the Vulkan runtime (Windows 10+).
@@ -311,7 +311,7 @@ RendererTexture* RendererTexture_Create(const RendererTextureParams* Params);
 
 /* Destroy the image and return the object (retired with the frame fences,
 * no device stall). Textures must outlive the meshes that sample them: the
-* map module guarantees it by destroying its meshes first. NULL-safe. */
+* owner guarantees it by destroying its meshes first. NULL-safe. */
 void RendererTexture_Destroy(RendererTexture* Texture);
 
 /* Pixel dimensions of the texture (0,0 for a NULL texture); a streamed
@@ -333,7 +333,7 @@ typedef struct RendererStreamingParams
 * threading and file system modules). Returns false before the renderer is
 * initialized, when Threading_Initialize has not run, or when no worker
 * could be started; the engine then simply streams nothing (callers fall
-* back to loading textures whole, see the map module). Calling it again
+* back to loading textures whole). Calling it again
 * while started returns true without touching the state. */
 Bool RendererStreaming_Start(const RendererStreamingParams* Params);
 
@@ -388,9 +388,9 @@ void Renderer_GetStreamingStats(RendererStreamingStats* Out);
 /* Right-handed camera looking from Position to Target (Y+ up when the
 * direction is vertical), FovY in radians, Vulkan NDC (depth 0..1).
 * CenterOffset shifts the projection center in NDC (x right, y down, the
-* Vulkan corners): 0,0 keeps the view axis on the window center. The editor
-* sets it so the orbit target sits in the middle of the visible viewport
-* while the world keeps rendering across the whole window. */
+* Vulkan corners): 0,0 keeps the view axis on the window center. An
+* application sets it so the orbit target sits in the middle of the visible
+* viewport while the world keeps rendering across the whole window. */
 typedef struct RendererCamera
 {
         F32 Position[3];

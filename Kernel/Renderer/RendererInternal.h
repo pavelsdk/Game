@@ -324,8 +324,8 @@ typedef struct RendererUiBatch
 
 // UI overlay batches per frame; each RendererOutput_DrawUiQuads call with a
 // new texture or clip consumes one. The overlay pass writes one descriptor
-// set per batch per frame slot, so this also bounds that pool. The editor
-// flush groups its quads by texture and clip, so a normal frame stays far
+// set per batch per frame slot, so this also bounds that pool. A caller
+// that groups its quads by texture and clip stays far
 // below this; the headroom covers popups plus several scroll regions.
 #define RENDERER_UI_MAX_BATCHES 128
 
