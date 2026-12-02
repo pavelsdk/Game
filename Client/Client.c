@@ -14,6 +14,7 @@
 #include "../Kernel/Textures/Textures.h"
 #include "../Kernel/Materials/Materials.h"
 #include "../Kernel/Gltf/Gltf.h"
+#include "../Kernel/Scenes/Scenes.h"
 #include "../GameLogic/GameLogic.h"
 
 #include <stdio.h>
@@ -21,6 +22,7 @@
 
 #define CLIENT_SETTINGS_SUBPATH "Bin\\Settings\\Settings.json" // under the game root (the executable's directory)
 #define CLIENT_LOG_SUBPATH "Bin\\Logs\\Engine.log"
+#define CLIENT_ASSETS_SUBPATH "Resources\\GameAssets" // the Blender glTF export target: main.gltf and the scene files
 #define CLIENT_WINDOW_WIDTH_DEFAULT 1600 // windowed restore size, fullscreen overrides it
 #define CLIENT_WINDOW_HEIGHT_DEFAULT 900
 #define CLIENT_FRAMES_IN_FLIGHT_DEFAULT 2
@@ -42,6 +44,8 @@ static Bool ClientSettingsCreated; // first run: rewritten once the GameLogic pl
 static TexturesParams ClientTexturesArguments;
 static MaterialsParams ClientMaterialsArguments;
 static GltfParams ClientGltfArguments;
+static ScenesParams ClientScenesArguments;
+static C8 ClientAssetsPath[512];
 
 static void ClientRegisterSettings()
 {
@@ -137,6 +141,7 @@ static void ClientShutdown(UiWindow* Window, RendererOutput* Output)
         RendererOutput_Destroy(Output);
         Io_Shutdown(); // detaches the window and restores its previous callback
         UiWindow_Destroy(Window);
+        Scenes_Shutdown(); // the active scene dies before the glTF module that owns the loads
         Gltf_Shutdown(); // destroys every scene and pending load before its modules go away
         Materials_Shutdown();
         Textures_Shutdown();
@@ -307,6 +312,15 @@ int main()
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
+        ClientBuildPath(ClientAssetsPath, (ISize)sizeof(ClientAssetsPath), CLIENT_ASSETS_SUBPATH);
+        memset(&ClientScenesArguments, 0, sizeof(ClientScenesArguments));
+        ClientScenesArguments.RootPath = ClientAssetsPath;
+        if (!Scenes_Initialize(&ClientScenesArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryAssets, "scenes module failed to initialize");
+                ClientShutdown(NULL, NULL);
+                return 1;
+        }
         Crash_Mark("content pipeline modules initialized");
 
         WindowWidth = Settings_GetInt(ClientVideo.WindowWidth);
@@ -376,7 +390,7 @@ int main()
                 Io_NewFrame();
                 Ui_PollEvents();
                 Jobs_RunCompletions(); // worker results land on the main thread before the frame consumes them
-                if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit() || Io_IsKeyDown(0x1B)) // ESC
+                if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit() || Scenes_ShouldQuit() || Io_IsKeyDown(0x1B)) // ESC, or the Quit logic of the scene
                 {
                         Running = false;
                 }

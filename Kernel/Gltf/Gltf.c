@@ -11,6 +11,7 @@
 #include "../Hash/Hash.h"
 #include "../Containers/Containers.h"
 #include "../Utils/Utils.h"
+#include "../Utils/Math.h"
 #include "../FileSystem/FileSystem.h"
 #include "../Jobs/Jobs.h"
 
@@ -44,6 +45,11 @@ typedef struct GltfPrimitive
         U32 IndexCount;
         C8 NodeName[GLTF_NAME_CHARS];
         U64 NodeNameHash;
+        C8 Logic[GLTF_LOGIC_CHARS];
+        U64 LogicHash;
+        C8 LogicScene[GLTF_LOGIC_SCENE_CHARS];
+        F32 BoundsMin[3];
+        F32 BoundsMax[3];
         F32 Transform[16];
         const cgltf_material* Material;
 } GltfPrimitive;
@@ -66,6 +72,13 @@ typedef struct GltfRequest
         GltfPrimitive* Primitives;
         U32 PrimitiveCount;
         U32 SkippedPrimitiveCount;
+        Bool HasCamera; // the first perspective camera node filled Camera
+        RendererCamera Camera;
+        Bool HasSun; // the first directional light filled the sun
+        F32 SunDirection[3];
+        F32 SunColor[3];
+        RendererLight* Lights; // the point and spot lights, capped at RENDERER_MAX_LIGHTS
+        U32 LightCount;
 } GltfRequest;
 
 // One loaded scene: everything it owns, released by GltfScene_Destroy.
@@ -79,6 +92,13 @@ typedef struct GltfSceneRecord
         U32 TextureCount;
         MaterialHandle* Materials;
         U32 MaterialCount;
+        Bool HasCamera;
+        RendererCamera Camera;
+        Bool HasSun;
+        F32 SunDirection[3];
+        F32 SunColor[3];
+        RendererLight* Lights;
+        U32 LightCount;
         GltfSceneStats Stats;
 } GltfSceneRecord;
 
@@ -314,6 +334,10 @@ static void GltfFreeRequest(GltfRequest* Request)
                 }
                 MemoryGp_Free(GlobalGltf.Gp, Request->Primitives);
         }
+        if (Request->Lights != NULL)
+        {
+                MemoryGp_Free(GlobalGltf.Gp, Request->Lights);
+        }
         MemoryGp_Free(GlobalGltf.Gp, Request);
 }
 
@@ -496,10 +520,103 @@ static void GltfComputeFlatNormals(GltfPrimitive* Primitive)
         MemoryGp_Free(GlobalGltf.Gp, Normals);
 }
 
+/* Copy the string value of Key from a node's extras JSON (where the Blender
+ * exporter writes the custom properties) into Dst. Returns false when the key
+ * or its string value is absent. */
+static Bool GltfExtrasString(const cgltf_extras* Extras, STR Key, C8* Dst, ISize Capacity)
+{
+        const C8* Json;
+        ISize KeyLength;
+        ISize I;
+
+        if (Extras == NULL || Extras->data == NULL || Key == NULL || Key[0] == '\0' || Dst == NULL || Capacity <= 0)
+        {
+                return false;
+        }
+        Json = Extras->data;
+        KeyLength = (ISize)strlen(Key);
+        for (I = 0; Json[I] != '\0'; ++I)
+        {
+                ISize J;
+
+                if (Json[I] != '"' || strncmp(&Json[I + 1], Key, (USize)KeyLength) != 0 || Json[I + 1 + KeyLength] != '"')
+                {
+                        continue; // not this key
+                }
+                J = I + KeyLength + 2; // past the key's closing quote
+                while (Json[J] == ' ' || Json[J] == '\t' || Json[J] == '\r' || Json[J] == '\n')
+                {
+                        ++J;
+                }
+                if (Json[J] != ':')
+                {
+                        continue; // a value string that happens to equal the key
+                }
+                ++J;
+                while (Json[J] == ' ' || Json[J] == '\t' || Json[J] == '\r' || Json[J] == '\n')
+                {
+                        ++J;
+                }
+                if (Json[J] != '"')
+                {
+                        continue; // a non-string value: not what we look for
+                }
+                ++J;
+                {
+                        ISize Out = 0;
+
+                        while (Json[J] != '\0' && Json[J] != '"')
+                        {
+                                C8 Ch = Json[J];
+
+                                if (Ch == '\\' && Json[J + 1] != '\0')
+                                {
+                                        Ch = Json[J + 1]; // an escaped quote or backslash lands as its character, the rest as written
+                                        ++J;
+                                }
+                                if (Out + 1 < Capacity)
+                                {
+                                        Dst[Out] = Ch;
+                                        ++Out;
+                                }
+                                ++J;
+                        }
+                        if (Json[J] != '"')
+                        {
+                                continue; // an unterminated string: keep scanning
+                        }
+                        Dst[Out] = '\0';
+                        return true;
+                }
+        }
+        return false;
+}
+
+/* The logic tag of a node (see the header Notes): the extras "logic" custom
+ * property wins, the "Logic_" / "Logic." name prefix follows. Returns false
+ * when the node carries no logic. */
+static Bool GltfNodeLogic(const cgltf_node* Node, C8* Dst, ISize Capacity)
+{
+        if (Node == NULL || Dst == NULL || Capacity <= 0)
+        {
+                return false;
+        }
+        if (GltfExtrasString(&Node->extras, "logic", Dst, Capacity))
+        {
+                return Dst[0] != '\0';
+        }
+        if (Node->name != NULL && (strncmp(Node->name, "Logic_", 6) == 0 || strncmp(Node->name, "Logic.", 6) == 0))
+        {
+                Utils_CopyString(Dst, Node->name + 6, Capacity);
+                return Dst[0] != '\0';
+        }
+        return false;
+}
+
 /* Decode one primitive into the request's primitive array (triangles, the
  * renderer's vertex layout, generated or read indices). Returns false when
  * the primitive is skipped (counted by the caller). */
-static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Source, const char* NodeName, const F32 Transform[16], const cgltf_material* Material)
+static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Source, const cgltf_node* Node, const F32 Transform[16], const cgltf_material* Material)
 {
         const cgltf_accessor* Position = NULL;
         const cgltf_accessor* Normal = NULL;
@@ -555,8 +672,17 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
         {
                 return false;
         }
-        Utils_CopyString(Primitive->NodeName, NodeName != NULL ? NodeName : "", (ISize)sizeof(Primitive->NodeName));
-        Primitive->NodeNameHash = Hash_String64(NodeName);
+        Utils_CopyString(Primitive->NodeName, Node != NULL && Node->name != NULL ? Node->name : "", (ISize)sizeof(Primitive->NodeName));
+        Primitive->NodeNameHash = Hash_String64(Node != NULL ? Node->name : NULL);
+        if (GltfNodeLogic(Node, Primitive->Logic, (ISize)sizeof(Primitive->Logic)))
+        {
+                Primitive->LogicHash = Hash_String64(Primitive->Logic);
+        }
+        Primitive->LogicScene[0] = '\0';
+        if (Node != NULL)
+        {
+                GltfExtrasString(&Node->extras, "scene", Primitive->LogicScene, (ISize)sizeof(Primitive->LogicScene));
+        }
         memcpy(Primitive->Transform, Transform, sizeof(F32) * 16);
         Primitive->Material = Material;
 
@@ -642,6 +768,38 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
         {
                 GltfComputeFlatNormals(Primitive); // the glTF spec's flat normal fallback
         }
+
+        // the world bounds of the transformed vertices (the scene system's picking shape)
+        {
+                F32 WorldMin[3];
+                F32 WorldMax[3];
+                U32 K;
+
+                for (K = 0; K < 3; ++K)
+                {
+                        WorldMin[K] = Primitive->Vertices[0].Position[K];
+                        WorldMax[K] = Primitive->Vertices[0].Position[K];
+                }
+                for (I = 0; I < Primitive->VertexCount; ++I)
+                {
+                        F32 World[3];
+
+                        MathTransformPoint(Transform, Primitive->Vertices[I].Position, World);
+                        for (K = 0; K < 3; ++K)
+                        {
+                                if (World[K] < WorldMin[K])
+                                {
+                                        WorldMin[K] = World[K];
+                                }
+                                if (World[K] > WorldMax[K])
+                                {
+                                        WorldMax[K] = World[K];
+                                }
+                        }
+                }
+                memcpy(Primitive->BoundsMin, WorldMin, sizeof(WorldMin));
+                memcpy(Primitive->BoundsMax, WorldMax, sizeof(WorldMax));
+        }
         return true;
 }
 
@@ -663,7 +821,7 @@ static void GltfWalkNode(GltfRequest* Request, const cgltf_node* Node, cgltf_siz
                 cgltf_node_transform_world(Node, World);
                 for (P = 0; P < Node->mesh->primitives_count; ++P)
                 {
-                        if (GltfDecodePrimitive(Request, &Node->mesh->primitives[P], Node->name, World, Node->mesh->primitives[P].material))
+                        if (GltfDecodePrimitive(Request, &Node->mesh->primitives[P], Node, World, Node->mesh->primitives[P].material))
                         {
                                 ++Request->PrimitiveCount;
                                 --*CapacityLeft;
@@ -700,6 +858,108 @@ static cgltf_size GltfCountPrimitives(const cgltf_node* Node)
                 Count += GltfCountPrimitives(Node->children[I]);
         }
         return Count;
+}
+
+/* Walk the node tree collecting the scene camera and lights: the first
+ * perspective camera node, the first directional light (the sun), and the
+ * point and spot lights (capped at RENDERER_MAX_LIGHTS, dropped like the
+ * renderer drops its own overflow). */
+static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
+{
+        cgltf_size I;
+
+        if (Node == NULL)
+        {
+                return;
+        }
+        if (Node->camera != NULL && !Request->HasCamera && Node->camera->type == cgltf_camera_type_perspective)
+        {
+                const cgltf_camera_perspective* Perspective = &Node->camera->data.perspective;
+                cgltf_float World[16];
+                F32 Forward[3];
+                F32 Length;
+
+                cgltf_node_transform_world(Node, World);
+                Request->Camera.Position[0] = (F32)World[12];
+                Request->Camera.Position[1] = (F32)World[13];
+                Request->Camera.Position[2] = (F32)World[14];
+                // glTF cameras look down their local -Z with +Y up: the world -Z column is the view direction
+                Length = (F32)sqrt(World[8] * World[8] + World[9] * World[9] + World[10] * World[10]);
+                if (Length > 1e-6)
+                {
+                        Forward[0] = -(F32)World[8] / Length;
+                        Forward[1] = -(F32)World[9] / Length;
+                        Forward[2] = -(F32)World[10] / Length;
+                }
+                else
+                {
+                        Forward[0] = 0.0f;
+                        Forward[1] = 0.0f;
+                        Forward[2] = -1.0f;
+                }
+                Request->Camera.Target[0] = Request->Camera.Position[0] + Forward[0];
+                Request->Camera.Target[1] = Request->Camera.Position[1] + Forward[1];
+                Request->Camera.Target[2] = Request->Camera.Position[2] + Forward[2];
+                Request->Camera.FovYRadians = Perspective->yfov > 0.0 && Perspective->yfov < 3.14159265 ? (F32)Perspective->yfov : 1.0472f; // 60 degrees when the file gives none
+                Request->Camera.NearZ = Perspective->znear > 0.0 ? (F32)Perspective->znear : 0.1f;
+                Request->Camera.FarZ = Perspective->has_zfar && Perspective->zfar > (cgltf_float)Request->Camera.NearZ ? (F32)Perspective->zfar : 1000.0f;
+                Request->HasCamera = true;
+        }
+        if (Node->light != NULL)
+        {
+                const cgltf_light* Light = Node->light;
+
+                if (Light->type == cgltf_light_type_directional)
+                {
+                        if (!Request->HasSun)
+                        {
+                                cgltf_float World[16];
+                                F32 Length;
+
+                                cgltf_node_transform_world(Node, World);
+                                Length = (F32)sqrt(World[8] * World[8] + World[9] * World[9] + World[10] * World[10]);
+                                if (Length > 1e-6)
+                                {
+                                        Request->SunDirection[0] = -(F32)World[8] / Length;
+                                        Request->SunDirection[1] = -(F32)World[9] / Length;
+                                        Request->SunDirection[2] = -(F32)World[10] / Length;
+                                }
+                                else
+                                {
+                                        Request->SunDirection[0] = 0.0f;
+                                        Request->SunDirection[1] = -1.0f;
+                                        Request->SunDirection[2] = 0.0f;
+                                }
+                                Request->SunColor[0] = (F32)Light->color[0] * (F32)Light->intensity;
+                                Request->SunColor[1] = (F32)Light->color[1] * (F32)Light->intensity;
+                                Request->SunColor[2] = (F32)Light->color[2] * (F32)Light->intensity;
+                                Request->HasSun = true;
+                        }
+                }
+                else if (Light->type == cgltf_light_type_point || Light->type == cgltf_light_type_spot)
+                {
+                        if (Request->LightCount < RENDERER_MAX_LIGHTS)
+                        {
+                                cgltf_float World[16];
+                                RendererLight* Out = &Request->Lights[Request->LightCount];
+
+                                cgltf_node_transform_world(Node, World);
+                                Out->Position[0] = (F32)World[12];
+                                Out->Position[1] = (F32)World[13];
+                                Out->Position[2] = (F32)World[14];
+                                Out->Color[0] = (F32)Light->color[0];
+                                Out->Color[1] = (F32)Light->color[1];
+                                Out->Color[2] = (F32)Light->color[2];
+                                Out->Intensity = (F32)Light->intensity;
+                                Out->Radius = Light->range > 0.0 ? (F32)Light->range : 10.0f; // no range in the file: a sane reach
+                                ++Request->LightCount;
+                        }
+                }
+        }
+        for (I = 0; I < Node->children_count; ++I)
+        {
+                GltfScanNode(Request, Node->children[I]);
+        }
 }
 
 /* Read the file, parse it, load the buffers, read the image sources and
@@ -755,6 +1015,19 @@ static Bool GltfParseStage(GltfRequest* Request)
                 return false;
         }
 
+        // the lights (capped like the renderer's own frame limit)
+        if (Request->Data->lights_count > 0)
+        {
+                cgltf_size LightCapacity = Request->Data->lights_count < (cgltf_size)RENDERER_MAX_LIGHTS ? Request->Data->lights_count : (cgltf_size)RENDERER_MAX_LIGHTS;
+
+                Request->Lights = (RendererLight*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)LightCapacity * sizeof(RendererLight), MemoryTagAssets);
+                if (Request->Lights == NULL)
+                {
+                        Request->Failed = true;
+                        return false;
+                }
+        }
+
         // the image sources (buffer view slices, sibling files, data URIs)
         Request->ImageCount = (U32)Request->Data->images_count;
         if (Request->ImageCount > 0)
@@ -792,6 +1065,12 @@ static Bool GltfParseStage(GltfRequest* Request)
         for (I = 0; I < Scene->nodes_count; ++I)
         {
                 GltfWalkNode(Request, Scene->nodes[I], &PrimitiveCapacity);
+        }
+
+        // the scene camera and lights
+        for (I = 0; I < Scene->nodes_count; ++I)
+        {
+                GltfScanNode(Request, Scene->nodes[I]);
         }
         return !Request->Failed;
 }
@@ -1030,14 +1309,20 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                         Scene->Meshes = (RendererMeshHandle*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->PrimitiveCount * sizeof(RendererMeshHandle), MemoryTagAssets);
                         Scene->Instances = (GltfMeshInstance*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->PrimitiveCount * sizeof(GltfMeshInstance), MemoryTagAssets);
                 }
+                if (Request->LightCount > 0)
+                {
+                        Scene->Lights = (RendererLight*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->LightCount * sizeof(RendererLight), MemoryTagAssets);
+                }
                 if ((TextureCapacity > 0 && Scene->Textures == NULL)
                         || (MaterialCapacity > 0 && Scene->Materials == NULL)
-                        || (Request->PrimitiveCount > 0 && (Scene->Meshes == NULL || Scene->Instances == NULL)))
+                        || (Request->PrimitiveCount > 0 && (Scene->Meshes == NULL || Scene->Instances == NULL))
+                        || (Request->LightCount > 0 && Scene->Lights == NULL))
                 {
                         MemoryGp_Free(GlobalGltf.Gp, Scene->Textures);
                         MemoryGp_Free(GlobalGltf.Gp, Scene->Materials);
                         MemoryGp_Free(GlobalGltf.Gp, Scene->Meshes);
                         MemoryGp_Free(GlobalGltf.Gp, Scene->Instances);
+                        MemoryGp_Free(GlobalGltf.Gp, Scene->Lights);
                         HandlePool_Release(GlobalGltf.Scenes, Handle);
                         Scene = NULL;
                         Handle = GLTF_SCENE_INVALID;
@@ -1075,6 +1360,7 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                                 MemoryGp_Free(GlobalGltf.Gp, Scene->Materials);
                                 MemoryGp_Free(GlobalGltf.Gp, Scene->Meshes);
                                 MemoryGp_Free(GlobalGltf.Gp, Scene->Instances);
+                                MemoryGp_Free(GlobalGltf.Gp, Scene->Lights);
                                 HandlePool_Release(GlobalGltf.Scenes, Handle);
                                 Scene = NULL;
                                 Handle = GLTF_SCENE_INVALID;
@@ -1083,6 +1369,16 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
         }
         if (Scene != NULL)
         {
+                Scene->HasCamera = Request->HasCamera;
+                Scene->Camera = Request->Camera;
+                Scene->HasSun = Request->HasSun;
+                memcpy(Scene->SunDirection, Request->SunDirection, sizeof(F32) * 3);
+                memcpy(Scene->SunColor, Request->SunColor, sizeof(F32) * 3);
+                if (Request->LightCount > 0)
+                {
+                        memcpy(Scene->Lights, Request->Lights, (USize)Request->LightCount * sizeof(RendererLight));
+                        Scene->LightCount = Request->LightCount;
+                }
                 for (I = 0; I < Request->PrimitiveCount; ++I)
                 {
                         const GltfPrimitive* Primitive = &Request->Primitives[I];
@@ -1135,6 +1431,11 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                         Scene->Instances[Scene->InstanceCount].Mesh = Mesh;
                         Scene->Instances[Scene->InstanceCount].Material = Material;
                         memcpy(Scene->Instances[Scene->InstanceCount].Transform, Primitive->Transform, sizeof(F32) * 16);
+                        Utils_CopyString(Scene->Instances[Scene->InstanceCount].Logic, Primitive->Logic, (ISize)sizeof(Scene->Instances[Scene->InstanceCount].Logic));
+                        Scene->Instances[Scene->InstanceCount].LogicHash = Primitive->LogicHash;
+                        Utils_CopyString(Scene->Instances[Scene->InstanceCount].Scene, Primitive->LogicScene, (ISize)sizeof(Scene->Instances[Scene->InstanceCount].Scene));
+                        memcpy(Scene->Instances[Scene->InstanceCount].BoundsMin, Primitive->BoundsMin, sizeof(F32) * 3);
+                        memcpy(Scene->Instances[Scene->InstanceCount].BoundsMax, Primitive->BoundsMax, sizeof(F32) * 3);
                         ++Scene->InstanceCount;
                         Scene->Stats.VertexCount += Primitive->VertexCount;
                         Scene->Stats.IndexCount += Primitive->IndexCount;
@@ -1265,6 +1566,7 @@ void GltfScene_Destroy(GltfSceneHandle Scene)
         MemoryGp_Free(GlobalGltf.Gp, Record->Textures);
         MemoryGp_Free(GlobalGltf.Gp, Record->Materials);
         MemoryGp_Free(GlobalGltf.Gp, Record->Instances);
+        MemoryGp_Free(GlobalGltf.Gp, Record->Lights);
         Live = (GltfSceneHandle*)ContainerArray_GetBuffer(GlobalGltf.LiveScenes);
         Count = ContainerArray_GetCount(GlobalGltf.LiveScenes);
         for (I = 0; I < Count; ++I)
@@ -1343,6 +1645,50 @@ void GltfScene_GetStats(GltfSceneHandle Scene, GltfSceneStats* Out)
                 return;
         }
         *Out = Record->Stats;
+}
+
+Bool GltfScene_GetCamera(GltfSceneHandle Scene, RendererCamera* Out)
+{
+        GltfSceneRecord* Record = (GltfSceneRecord*)HandlePool_Resolve(GlobalGltf.Scenes, Scene);
+
+        if (Record == NULL || !Record->HasCamera || Out == NULL)
+        {
+                return false;
+        }
+        *Out = Record->Camera;
+        return true;
+}
+
+Bool GltfScene_GetSun(GltfSceneHandle Scene, F32 Direction[3], F32 Color[3])
+{
+        GltfSceneRecord* Record = (GltfSceneRecord*)HandlePool_Resolve(GlobalGltf.Scenes, Scene);
+
+        if (Record == NULL || !Record->HasSun || Direction == NULL || Color == NULL)
+        {
+                return false;
+        }
+        memcpy(Direction, Record->SunDirection, sizeof(F32) * 3);
+        memcpy(Color, Record->SunColor, sizeof(F32) * 3);
+        return true;
+}
+
+const RendererLight* GltfScene_GetLights(GltfSceneHandle Scene, U32* OutCount)
+{
+        GltfSceneRecord* Record = (GltfSceneRecord*)HandlePool_Resolve(GlobalGltf.Scenes, Scene);
+
+        if (OutCount != NULL)
+        {
+                *OutCount = 0;
+        }
+        if (Record == NULL || Record->LightCount == 0)
+        {
+                return NULL;
+        }
+        if (OutCount != NULL)
+        {
+                *OutCount = Record->LightCount;
+        }
+        return Record->Lights;
 }
 
 void Gltf_GetStats(GltfStats* Out)

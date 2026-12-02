@@ -29,6 +29,7 @@
     <ClInclude Include="Textures\Textures.h" />
     <ClInclude Include="Materials\Materials.h" />
     <ClInclude Include="Gltf\Gltf.h" />
+    <ClInclude Include="Scenes\Scenes.h" />
     <ClInclude Include="Utils\Types.h" />
     <ClInclude Include="Utils\Utils.h" />
     <ClInclude Include="Utils\Math.h" />
@@ -286,6 +287,7 @@
     <ClCompile Include="Textures\Textures.c" />
     <ClCompile Include="Materials\Materials.c" />
     <ClCompile Include="Gltf\Gltf.c" />
+    <ClCompile Include="Scenes\Scenes.c" />
     <ClCompile Include="UI\UI.c" />
     <ClCompile Include="Renderer\RendererCore.c" />
     <ClCompile Include="Renderer\RendererDispatch.c" />

@@ -79,6 +79,9 @@
     <Filter Include="Gltf">
       <UniqueIdentifier>{C3D4E5F6-33A6-4B7C-9D8E-0F1A2B3C4D5E}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Scenes">
+      <UniqueIdentifier>{A7B8C9D0-66D9-4EAF-B012-3C4D5E6F7A81}</UniqueIdentifier>
+    </Filter>
     <Filter Include="ThirdParty\Cgltf">
       <UniqueIdentifier>{D4E5F6A7-44B7-4C8D-9E0F-1A2B3C4D5E6F}</UniqueIdentifier>
     </Filter>
@@ -119,6 +122,9 @@
     </ClInclude>
     <ClInclude Include="Gltf\Gltf.h">
       <Filter>Gltf</Filter>
+    </ClInclude>
+    <ClInclude Include="Scenes\Scenes.h">
+      <Filter>Scenes</Filter>
     </ClInclude>
     <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
       <Filter>ThirdParty\Stb</Filter>
@@ -873,6 +879,9 @@
     </ClCompile>
     <ClCompile Include="Gltf\Gltf.c">
       <Filter>Gltf</Filter>
+    </ClCompile>
+    <ClCompile Include="Scenes\Scenes.c">
+      <Filter>Scenes</Filter>
     </ClCompile>
     <ClCompile Include="UI\UI.c">
       <Filter>Zdrojové soubory</Filter>

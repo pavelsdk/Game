@@ -74,6 +74,26 @@
                         engine's layout). Skins and animations load as the bind pose
                         (the weights and joints are not evaluated); morph targets
                         are ignored.
+        - Logic: a mesh node carries the game logic tag of the scene system
+                        (Kernel\Scenes): the extras "logic" string (a Blender custom
+                        property exported as extras) or a node name with the
+                        "Logic_" / "Logic." prefix. The companion extras "scene"
+                        string rides along in the instance (the target of the
+                        built-in LoadScene action). Empties carry no geometry, so
+                        the tag belongs on the visible mesh object itself.
+        - Cameras: the first perspective camera node of the scene (file order)
+                        loads as the scene camera - the Blender camera as authored:
+                        its world transform becomes position and view direction
+                        (glTF cameras look down -Z, +Y up), yfov the field of view,
+                        znear / zfar the clip planes (0.1 / 1000 when the file gives
+                        none). Orthographic cameras are skipped.
+        - Lights: KHR_lights_punctual loads point and spot lights into the
+                        scene's light array (a spot renders as a point: the pipeline
+                        has no cone yet) and the first directional light becomes
+                        the sun (direction from the node transform, color scaled
+                        by the intensity). The glTF range maps to the light radius
+                        (10 when the file gives none); overflows past
+                        RENDERER_MAX_LIGHTS are dropped like the renderer does.
         - The parse tree and the image bytes live in the module's gp with the
                         Assets tag, so a leak surfaces in the memory report. cgltf's
                         allocations route through the same gp through its memory
@@ -102,6 +122,10 @@ typedef U64 GltfSceneHandle;
 // The default scene index of GltfLoadParams (the file's own default scene).
 #define GLTF_SCENE_DEFAULT ((U32)-1)
 
+// The logic name and its LoadScene target copied into an instance (NUL included).
+#define GLTF_LOGIC_CHARS 64
+#define GLTF_LOGIC_SCENE_CHARS 128
+
 // The engine draw unit: one glTF mesh primitive with its node's world
 // transform, its material and the Blender object name of the node.
 typedef struct GltfMeshInstance
@@ -111,6 +135,11 @@ typedef struct GltfMeshInstance
         RendererMeshHandle Mesh; // the renderer mesh of the primitive
         MaterialHandle Material; // the material record of the primitive (MATERIAL_INVALID when it had none)
         F32 Transform[16]; // the node's world transform, column major, +Y up as authored
+        C8 Logic[GLTF_LOGIC_CHARS]; // the logic tag of the node ("" when it has none), see the Notes
+        U64 LogicHash; // Hash_String64 of the logic tag (0 when it has none)
+        C8 Scene[GLTF_LOGIC_SCENE_CHARS]; // the extras "scene" string ("" when absent): the LoadScene target
+        F32 BoundsMin[3]; // the world space bounds of the primitive's transformed vertices
+        F32 BoundsMax[3];
 } GltfMeshInstance;
 
 typedef struct GltfSceneStats
@@ -188,6 +217,21 @@ Bool GltfScene_FindByName(GltfSceneHandle Scene, STR Name, const GltfMeshInstanc
 
 /* The stats of the load (zeroed for an unknown or stale handle). */
 void GltfScene_GetStats(GltfSceneHandle Scene, GltfSceneStats* Out);
+
+/* The scene's Blender camera (the first perspective camera node, file order;
+ * see the Notes). Returns false when the scene has none or the handle is
+ * unknown or stale. */
+Bool GltfScene_GetCamera(GltfSceneHandle Scene, RendererCamera* Out);
+
+/* The scene's directional light (the first one, file order): the direction it
+ * travels and its color scaled by the intensity. Returns false when the scene
+ * has no directional light or the handle is unknown or stale. */
+Bool GltfScene_GetSun(GltfSceneHandle Scene, F32 Direction[3], F32 Color[3]);
+
+/* The scene's point and spot lights (spots approximate as points). The buffer
+ * stays valid while the scene lives; NULL and a zero count for an unknown or
+ * stale handle or a scene without lights. */
+const RendererLight* GltfScene_GetLights(GltfSceneHandle Scene, U32* OutCount);
 
 /* Live scenes and pending asynchronous loads (0 before initialization). */
 typedef struct GltfStats
