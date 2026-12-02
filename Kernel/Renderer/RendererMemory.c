@@ -352,8 +352,6 @@ typedef struct RendererDeferredMark
 struct RendererDeferredDelete
 {
         RendererBuffer Buffers[2]; // index buffer, vertex buffer
-        void* Memory; // the RendererMesh allocation
-        RendererDeferredDelete* Next;
         U32 MarkCount;
         RendererDeferredMark Marks[1];
 };
@@ -376,7 +374,6 @@ static void RendererMemory_RetireDeferred(RendererDeferredDelete* Entry)
 {
         RendererMemory_DestroyBuffer(&Entry->Buffers[0]);
         RendererMemory_DestroyBuffer(&Entry->Buffers[1]);
-        MemoryGp_Free(GlobalRenderer.Gp, Entry->Memory);
         MemoryGp_Free(GlobalRenderer.Gp, Entry);
 }
 
@@ -398,79 +395,80 @@ void RendererMemory_DeferMesh(RendererMesh* Mesh)
         }
         Size = (ISize)sizeof(RendererDeferredDelete) + (ISize)(Count > 0 ? Count - 1 : 0) * (ISize)sizeof(RendererDeferredMark);
         Entry = (RendererDeferredDelete*)MemoryGp_Alloc(GlobalRenderer.Gp, Size, MemoryTagRenderer);
-        if (Entry == NULL)
+        if (Entry != NULL)
+        {
+                memset(Entry, 0, (USize)Size);
+                Entry->Buffers[0] = Mesh->IndexBuffer;
+                Entry->Buffers[1] = Mesh->VertexBuffer;
+                Entry->MarkCount = Count;
+                for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
+                {
+                        Entry->Marks[I].Output = Output;
+                        Entry->Marks[I].Serial = Output->SubmissionSerial;
+                        ++I;
+                }
+        }
+        if (Entry == NULL || ContainerArray_Push(GlobalRenderer.DeferredDeletes, &Entry) == NULL)
         {
                 // the queue allocation failed: fall back to the full stall, slow but correct
+                if (Entry != NULL)
+                {
+                        MemoryGp_Free(GlobalRenderer.Gp, Entry);
+                }
                 Vk.DeviceWaitIdle(GlobalRenderer.Device);
                 RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                 RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
-                MemoryGp_Free(GlobalRenderer.Gp, Mesh);
-                return;
         }
-        memset(Entry, 0, (USize)Size);
-        Entry->Buffers[0] = Mesh->IndexBuffer;
-        Entry->Buffers[1] = Mesh->VertexBuffer;
-        Entry->Memory = Mesh;
-        Entry->MarkCount = Count;
-        for (Output = GlobalRenderer.Outputs; Output != NULL; Output = Output->Next)
-        {
-                Entry->Marks[I].Output = Output;
-                Entry->Marks[I].Serial = Output->SubmissionSerial;
-                ++I;
-        }
-        Entry->Next = GlobalRenderer.DeferredDeletes;
-        GlobalRenderer.DeferredDeletes = Entry;
 }
 
 void RendererMemory_FlushDeferred()
 {
-        RendererDeferredDelete* Previous = NULL;
-        RendererDeferredDelete* Entry = GlobalRenderer.DeferredDeletes;
+        RendererDeferredDelete** Entries;
+        U32 Count;
+        U32 I;
 
-        while (Entry != NULL)
+        Entries = (RendererDeferredDelete**)ContainerArray_GetBuffer(GlobalRenderer.DeferredDeletes);
+        Count = ContainerArray_GetCount(GlobalRenderer.DeferredDeletes);
+        for (I = 0; I < Count; ++I)
         {
-                RendererDeferredDelete* Next = Entry->Next;
-
-                if (RendererMemory_DeferredReady(Entry))
+                if (RendererMemory_DeferredReady(Entries[I]))
                 {
-                        RendererMemory_RetireDeferred(Entry);
-                        if (Previous == NULL)
-                        {
-                                GlobalRenderer.DeferredDeletes = Next;
-                        }
-                        else
-                        {
-                                Previous->Next = Next;
-                        }
+                        RendererMemory_RetireDeferred(Entries[I]);
+                        Entries[I] = NULL; // retired, compacted out below
                 }
-                else
+        }
+        ContainerArray_Clear(GlobalRenderer.DeferredDeletes); // keeps the buffer, so the requeue never grows
+        for (I = 0; I < Count; ++I)
+        {
+                if (Entries[I] != NULL) // survived this flush: requeued for a later frame
                 {
-                        Previous = Entry;
+                        ContainerArray_Push(GlobalRenderer.DeferredDeletes, &Entries[I]);
                 }
-                Entry = Next;
         }
 }
 
 void RendererMemory_FlushAllDeferred()
 {
-        RendererDeferredDelete* Entry = GlobalRenderer.DeferredDeletes;
+        RendererDeferredDelete** Entries;
+        U32 Count;
+        U32 I;
 
-        while (Entry != NULL)
+        Entries = (RendererDeferredDelete**)ContainerArray_GetBuffer(GlobalRenderer.DeferredDeletes);
+        Count = ContainerArray_GetCount(GlobalRenderer.DeferredDeletes);
+        for (I = 0; I < Count; ++I)
         {
-                RendererDeferredDelete* Next = Entry->Next;
-
-                RendererMemory_RetireDeferred(Entry);
-                Entry = Next;
+                RendererMemory_RetireDeferred(Entries[I]);
         }
-        GlobalRenderer.DeferredDeletes = NULL;
+        ContainerArray_Clear(GlobalRenderer.DeferredDeletes);
 }
 
 // Meshes
 
-RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
+RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
 {
         RendererUploadRegion Regions[2];
         RendererMesh* Mesh;
+        RendererMeshHandle Handle;
         VkDeviceSize VertexSize;
         VkDeviceSize IndexSize;
         U32 GBufferVariant;
@@ -479,17 +477,17 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
                 || Params->Vertices == NULL || Params->VertexCount == 0
                 || Params->Indices == NULL || Params->IndexCount == 0)
         {
-                return NULL;
+                return RENDERER_MESH_INVALID;
         }
         GBufferVariant = Shaders_ResolveVariantIndex(ShaderGBuffer, Params->Flags);
         if (GBufferVariant == (U32)-1)
         {
-                return NULL; // the masked flags match no compiled G-buffer variant
+                return RENDERER_MESH_INVALID; // the masked flags match no compiled G-buffer variant
         }
-        Mesh = (RendererMesh*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)sizeof(RendererMesh), MemoryTagRenderer);
+        Mesh = (RendererMesh*)HandlePool_Acquire(GlobalRenderer.MeshPool, &Handle);
         if (Mesh == NULL)
         {
-                return NULL;
+                return RENDERER_MESH_INVALID;
         }
         memset(Mesh, 0, sizeof(*Mesh));
 
@@ -502,8 +500,8 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         {
                 RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                 RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
-                MemoryGp_Free(GlobalRenderer.Gp, Mesh);
-                return NULL;
+                HandlePool_Release(GlobalRenderer.MeshPool, Handle);
+                return RENDERER_MESH_INVALID;
         }
         // both uploads share one submit-and-wait cycle while they fit into the staging buffer
         Regions[0].Dst = &Mesh->VertexBuffer;
@@ -518,8 +516,8 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         {
                 RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                 RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
-                MemoryGp_Free(GlobalRenderer.Gp, Mesh);
-                return NULL;
+                HandlePool_Release(GlobalRenderer.MeshPool, Handle);
+                return RENDERER_MESH_INVALID;
         }
         Mesh->IndexCount = Params->IndexCount;
         if (Params->BaseColor[0] == 0.0f && Params->BaseColor[1] == 0.0f && Params->BaseColor[2] == 0.0f)
@@ -539,14 +537,22 @@ RendererMesh* RendererMesh_Create(const RendererMeshParams* Params)
         Mesh->Alpha = Params->Alpha <= 0.0f ? 1.0f : (Params->Alpha > 1.0f ? 1.0f : Params->Alpha);
         Mesh->Flags = Params->Flags;
         Mesh->GBufferVariant = GBufferVariant;
-        return Mesh;
+        return Handle;
 }
 
-void RendererMesh_Destroy(RendererMesh* Mesh)
+void RendererMesh_Destroy(RendererMeshHandle Mesh)
 {
-        if (Mesh == NULL)
+        RendererMesh* Resolved;
+
+        if (Mesh == RENDERER_MESH_INVALID)
         {
                 return;
         }
-        RendererMemory_DeferMesh(Mesh); // retired once the in-flight frames are done, no device stall
+        Resolved = (RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Mesh);
+        if (Resolved == NULL)
+        {
+                return; // stale or already destroyed: ignored like every unknown handle
+        }
+        RendererMemory_DeferMesh(Resolved); // retires the buffers once the in-flight frames are done, no device stall
+        HandlePool_Release(GlobalRenderer.MeshPool, Mesh); // the slot is reusable, the deferred entry holds buffer copies
 }

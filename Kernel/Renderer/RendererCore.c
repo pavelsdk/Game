@@ -624,6 +624,21 @@ Bool Renderer_Initialize(const RendererParams* Params)
         GlobalRenderer.UploadStagingMemory = Staging.Memory;
         GlobalRenderer.UploadStagingMapped = Staging.Mapped;
 
+        // the mesh handle pool and the deferred delete queue close the module
+        // state (both only fail on allocation, after the device objects exist)
+        GlobalRenderer.MeshPool = HandlePool_Create(GlobalRenderer.Gp, (ISize)sizeof(RendererMesh), 16, MemoryTagRenderer);
+        GlobalRenderer.DeferredDeletes = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererDeferredDelete*), MemoryTagRenderer);
+        if (GlobalRenderer.MeshPool == NULL || GlobalRenderer.DeferredDeletes == NULL)
+        {
+                RendererCore_SetError("the mesh pool could not be created");
+                HandlePool_Destroy(GlobalRenderer.MeshPool);
+                ContainerArray_Destroy(GlobalRenderer.DeferredDeletes);
+                GlobalRenderer.MeshPool = NULL;
+                GlobalRenderer.DeferredDeletes = NULL;
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, UploadCommand, UploadFence);
+                return false;
+        }
+
         // the persistent messenger needs the instance commands loaded above and cannot fail the module
         if (DebugUtils && Vk.CreateDebugUtilsMessengerEXT != NULL)
         {
@@ -648,6 +663,10 @@ void Renderer_Shutdown()
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
         RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh deletion
+        HandlePool_Destroy(GlobalRenderer.MeshPool);
+        ContainerArray_Destroy(GlobalRenderer.DeferredDeletes);
+        GlobalRenderer.MeshPool = NULL;
+        GlobalRenderer.DeferredDeletes = NULL;
         // persist the compiled pipelines for the next start (best effort)
         if (Vk.GetPipelineCacheData != NULL)
         {

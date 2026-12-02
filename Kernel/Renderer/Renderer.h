@@ -36,7 +36,9 @@
                         RENDERER_MAX_LIGHTS per frame; overflows are silently dropped.
         - Vertices are 32 bytes (Position[3], Normal[3], Uv[2], all F32), indices U32.
                         Mesh uploads run through a 16 MiB staging buffer and block; create
-                        meshes at load time. RendererMesh_Destroy retires the buffers a few
+                        meshes at load time. Meshes are addressed by generational handles
+                        (a destroyed mesh's handle goes stale: draws and destroys with it
+                        are ignored) and RendererMesh_Destroy retires the buffers a few
                         frames later without stalling the device.
         - vulkan-1.dll is resolved dynamically; nothing links vulkan-1.lib.
         - RendererOutput_BeginFrame handles resizing (recreates swapchain, targets
@@ -153,16 +155,25 @@ typedef struct RendererMeshParams
         F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
 } RendererMeshParams;
 
+/* Generational mesh handle (index and generation packed into one U64, the
+* engine's GPU resource reference shape): RENDERER_MESH_INVALID after a
+* failed create; a stale (already destroyed) handle draws and destroys as
+* a no-op instead of referencing a freed mesh. */
+typedef U64 RendererMeshHandle;
+
+// The invalid mesh handle: a failed create or an unknown / stale reference.
+#define RENDERER_MESH_INVALID 0
+
 /* Upload the vertex and index data (a synchronous staging copy that blocks
-* until the transfer finished) and return the mesh object, or NULL before
-* initialization, on a bad/failed upload, or when the flags (masked to the
-* flags the G-buffer shader supports) match no compiled variant. */
-typedef struct RendererMesh RendererMesh;
+* until the transfer finished) and return the mesh handle, or
+* RENDERER_MESH_INVALID before initialization, on a bad/failed upload, or
+* when the flags (masked to the flags the G-buffer shader supports) match no
+* compiled variant. */
+RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params);
 
-RendererMesh* RendererMesh_Create(const RendererMeshParams* Params);
-
-// Destroy the buffers and return the object. NULL-safe.
-void RendererMesh_Destroy(RendererMesh* Mesh);
+/* Retire the buffers (a few frames later, without stalling the device) and
+* release the handle. A stale or unknown handle is ignored. */
+void RendererMesh_Destroy(RendererMeshHandle Mesh);
 
 // Per-frame values
 
@@ -231,9 +242,9 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
 
 /* Append one draw of Mesh with the given model matrix. Transform is column
 * major 4x4 (translation in elements 12..14), world space. Returns false for
-* NULL arguments, before BeginFrame, or when the draw list cannot grow (the
-* draw is skipped). */
-Bool RendererOutput_DrawMesh(RendererOutput* Output, const RendererMesh* Mesh, const F32 Transform[16]);
+* NULL arguments, an invalid or stale mesh handle, before BeginFrame, or
+* when the draw list cannot grow (the draw is skipped). */
+Bool RendererOutput_DrawMesh(RendererOutput* Output, RendererMeshHandle Mesh, const F32 Transform[16]);
 
 /* Record the frame (G-buffer, light binning, lighting, composition), submit it
 * and present. Returns false on a NULL output or a submit/present failure the

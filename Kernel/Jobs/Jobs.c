@@ -1,7 +1,8 @@
 /*
-        Jobs.c - worker pool over the Threading module: job submit, counters,
-        wait handles and the main-thread completion queue. Job and completion
-        records live in one internal gp.
+        Jobs.c - worker pool over the Threading module: job submit with
+        priorities, counters, wait handles, the parallel-for helper and the
+        main-thread completion queue. Job and completion records live in one
+        internal gp.
 */
 
 #include "Jobs.h"
@@ -11,6 +12,9 @@
 #include <string.h>
 
 // Module state
+
+// Queue slots in drain order: high first, normal next, low last.
+#define JOBS_QUEUE_COUNT 3
 
 typedef struct JobsJob
 {
@@ -36,6 +40,21 @@ struct JobsWait
         I64 Count; // outstanding jobs, guarded by Lock
 };
 
+typedef struct JobsParallelForWave
+{
+        JobsParallelForFn Entry;
+        void* UserData;
+        JobsCompleteFn Complete;
+        volatile LONG64 Remaining; // chunks that have not returned yet
+} JobsParallelForWave;
+
+typedef struct JobsParallelForChunk
+{
+        JobsParallelForWave* Wave;
+        U64 Index;
+        U64 Count;
+} JobsParallelForChunk;
+
 typedef struct JobsState
 {
         volatile long Initialized;
@@ -45,8 +64,8 @@ typedef struct JobsState
         MemoryGp* Gp;
         ThreadingMutex* QueueLock;
         ThreadingCondition* QueueCond;
-        JobsJob* QueueHead; // FIFO, guarded by QueueLock
-        JobsJob* QueueTail;
+        JobsJob* QueueHead[JOBS_QUEUE_COUNT]; // one FIFO per priority class, guarded by QueueLock
+        JobsJob* QueueTail[JOBS_QUEUE_COUNT];
         I64 Pending; // queued + running jobs, guarded by QueueLock
         ThreadingMutex* CompletionLock;
         JobsCompletion* CompletionHead; // FIFO, guarded by CompletionLock
@@ -58,6 +77,35 @@ typedef struct JobsState
 } JobsState;
 
 static JobsState GlobalJobs;
+
+// Queue class helpers
+
+static U32 JobsQueueSlot(JobsPriority Priority)
+{
+        if (Priority == JobsPriorityHigh)
+        {
+                return 0;
+        }
+        if (Priority == JobsPriorityLow)
+        {
+                return 2;
+        }
+        return 1; // normal and every out-of-range value
+}
+
+static Bool JobsQueueEmpty()
+{
+        U32 Slot;
+
+        for (Slot = 0; Slot < JOBS_QUEUE_COUNT; ++Slot)
+        {
+                if (GlobalJobs.QueueHead[Slot] != NULL)
+                {
+                        return false;
+                }
+        }
+        return true;
+}
 
 // Counter
 
@@ -240,9 +288,10 @@ static void JobsWorker(void* UserData)
         for (;;)
         {
                 JobsJob* Job;
+                U32 Slot;
 
                 ThreadingMutex_Lock(GlobalJobs.QueueLock);
-                while (GlobalJobs.QueueHead == NULL && !GlobalJobs.Shutdown)
+                while (JobsQueueEmpty() && !GlobalJobs.Shutdown)
                 {
                         ThreadingCondition_Wait(GlobalJobs.QueueCond, GlobalJobs.QueueLock, THREADING_WAIT_INFINITE);
                 }
@@ -251,11 +300,18 @@ static void JobsWorker(void* UserData)
                         ThreadingMutex_Unlock(GlobalJobs.QueueLock);
                         break;
                 }
-                Job = GlobalJobs.QueueHead;
-                GlobalJobs.QueueHead = Job->Next;
-                if (GlobalJobs.QueueHead == NULL)
+                Job = NULL;
+                for (Slot = 0; Slot < JOBS_QUEUE_COUNT && Job == NULL; ++Slot) // highest priority class first
                 {
-                        GlobalJobs.QueueTail = NULL;
+                        Job = GlobalJobs.QueueHead[Slot];
+                        if (Job != NULL)
+                        {
+                                GlobalJobs.QueueHead[Slot] = Job->Next;
+                                if (GlobalJobs.QueueHead[Slot] == NULL)
+                                {
+                                        GlobalJobs.QueueTail[Slot] = NULL;
+                                }
+                        }
                 }
                 ThreadingMutex_Unlock(GlobalJobs.QueueLock);
                 Job->Entry(Job->UserData);
@@ -280,6 +336,7 @@ static void JobsRelease()
         JobsJob* Job;
         JobsCompletion* Completion;
         U32 I;
+        U32 Slot;
 
         ThreadingMutex_Lock(GlobalJobs.QueueLock);
         GlobalJobs.Shutdown = 1;
@@ -291,14 +348,17 @@ static void JobsRelease()
                 GlobalJobs.Workers[I] = NULL;
         }
         ThreadingMutex_Lock(GlobalJobs.QueueLock);
-        while (GlobalJobs.QueueHead != NULL) // workers were joined: nobody can queue more
+        for (Slot = 0; Slot < JOBS_QUEUE_COUNT; ++Slot) // workers were joined: nobody can queue more
         {
-                Job = GlobalJobs.QueueHead;
-                GlobalJobs.QueueHead = Job->Next;
-                MemoryGp_Free(GlobalJobs.Gp, Job);
-                InterlockedIncrement64(&GlobalJobs.Dropped);
+                while (GlobalJobs.QueueHead[Slot] != NULL)
+                {
+                        Job = GlobalJobs.QueueHead[Slot];
+                        GlobalJobs.QueueHead[Slot] = Job->Next;
+                        MemoryGp_Free(GlobalJobs.Gp, Job);
+                        InterlockedIncrement64(&GlobalJobs.Dropped);
+                }
+                GlobalJobs.QueueTail[Slot] = NULL;
         }
-        GlobalJobs.QueueTail = NULL;
         GlobalJobs.Pending = 0;
         ThreadingMutex_Unlock(GlobalJobs.QueueLock);
         ThreadingMutex_Lock(GlobalJobs.CompletionLock);
@@ -377,7 +437,6 @@ Bool Jobs_Initialize(const JobsParams* Params)
                 GlobalJobs.Gp = NULL;
                 return false;
         }
-        GlobalJobs.Initialized = 1;
         for (I = 0; I < Requested; ++I)
         {
                 memset(&ThreadParams, 0, sizeof(ThreadParams));
@@ -396,6 +455,7 @@ Bool Jobs_Initialize(const JobsParams* Params)
                 JobsRelease();
                 return false;
         }
+        GlobalJobs.Initialized = 1; // submissions only pass once every worker runs
         return true;
 }
 
@@ -423,6 +483,7 @@ U32 Jobs_GetWorkerCount()
 Bool Jobs_Submit(const JobsSubmit* Job)
 {
         JobsJob* Record;
+        U32 Slot;
 
         if (!GlobalJobs.Initialized || Job == NULL || Job->Entry == NULL)
         {
@@ -452,21 +513,134 @@ Bool Jobs_Submit(const JobsSubmit* Job)
         Record->Counter = Job->Counter;
         Record->Wait = Job->Wait;
         Record->Next = NULL;
+        Slot = JobsQueueSlot(Job->Priority);
         ThreadingMutex_Lock(GlobalJobs.QueueLock);
-        if (GlobalJobs.QueueTail != NULL)
+        if (GlobalJobs.Shutdown) // the release joined or is draining the queues: never enqueue under it
         {
-                GlobalJobs.QueueTail->Next = Record;
+                ThreadingMutex_Unlock(GlobalJobs.QueueLock);
+                MemoryGp_Free(GlobalJobs.Gp, Record);
+                JobsCounter_Add(Job->Counter, -1);
+                if (Job->Wait != NULL)
+                {
+                        JobsWaitAdd(Job->Wait, -1);
+                }
+                return false;
+        }
+        if (GlobalJobs.QueueTail[Slot] != NULL)
+        {
+                GlobalJobs.QueueTail[Slot]->Next = Record;
         }
         else
         {
-                GlobalJobs.QueueHead = Record;
+                GlobalJobs.QueueHead[Slot] = Record;
         }
-        GlobalJobs.QueueTail = Record;
+        GlobalJobs.QueueTail[Slot] = Record;
         GlobalJobs.Pending++;
         InterlockedIncrement64(&GlobalJobs.Submitted);
         ThreadingMutex_Unlock(GlobalJobs.QueueLock);
         ThreadingCondition_WakeOne(GlobalJobs.QueueCond);
         return true;
+}
+
+// Parallel for
+
+static void JobsParallelForAccount(JobsParallelForWave* Wave, I64 Value)
+{
+        if (InterlockedAdd64(&Wave->Remaining, Value) == 0)
+        {
+                // the last chunk to return queues the completion, so nothing blocks on the wave
+                if (Wave->Complete != NULL)
+                {
+                        JobsEnqueueCompletion(Wave->Complete, Wave->UserData);
+                }
+                MemoryGp_Free(GlobalJobs.Gp, Wave);
+        }
+}
+
+static void JobsParallelForEntry(void* UserData)
+{
+        JobsParallelForChunk* Chunk = (JobsParallelForChunk*)UserData;
+
+        Chunk->Wave->Entry(Chunk->Wave->UserData, Chunk->Index, Chunk->Count);
+        JobsParallelForAccount(Chunk->Wave, -1);
+        MemoryGp_Free(GlobalJobs.Gp, Chunk);
+}
+
+Bool Jobs_ParallelFor(const JobsParallelFor* For)
+{
+        JobsParallelForWave* Wave;
+        JobsParallelForChunk* Chunk;
+        JobsSubmit Submit;
+        U64 ChunkSize;
+        U64 TotalChunks;
+        U64 SubmittedChunks;
+        U64 Index;
+        Bool Ok = true;
+
+        if (!GlobalJobs.Initialized || For == NULL || For->Entry == NULL || For->Count == 0)
+        {
+                return false;
+        }
+        ChunkSize = For->ChunkSize;
+        if (ChunkSize == 0)
+        {
+                ChunkSize = For->Count / ((U64)GlobalJobs.WorkerCount * JOBS_PARALLEL_FOR_CHUNKS_PER_WORKER);
+                if (ChunkSize == 0)
+                {
+                        ChunkSize = 1;
+                }
+        }
+        TotalChunks = For->Count / ChunkSize + (For->Count % ChunkSize != 0 ? 1 : 0);
+        if (TotalChunks > (U64)INT64_MAX) // the wave count is a signed head-count
+        {
+                return false;
+        }
+        Wave = (JobsParallelForWave*)MemoryGp_Alloc(GlobalJobs.Gp,
+                (ISize)sizeof(JobsParallelForWave), MemoryTagEngine);
+        if (Wave == NULL)
+        {
+                return false;
+        }
+        Wave->Entry = For->Entry;
+        Wave->UserData = For->UserData;
+        Wave->Complete = For->Complete;
+        Wave->Remaining = (LONG64)TotalChunks; // every chunk is counted before the first submit
+        memset(&Submit, 0, sizeof(Submit));
+        Submit.Entry = JobsParallelForEntry;
+        Submit.Counter = For->Counter;
+        Submit.Wait = For->Wait;
+        Submit.Priority = For->Priority;
+        Index = 0;
+        while (Index < For->Count)
+        {
+                Chunk = (JobsParallelForChunk*)MemoryGp_Alloc(GlobalJobs.Gp,
+                        (ISize)sizeof(JobsParallelForChunk), MemoryTagEngine);
+                if (Chunk == NULL)
+                {
+                        Ok = false;
+                        break;
+                }
+                U64 Count = For->Count - Index < ChunkSize ? For->Count - Index : ChunkSize;
+
+                Chunk->Wave = Wave;
+                Chunk->Index = Index;
+                Chunk->Count = Count;
+                Submit.UserData = Chunk;
+                if (!Jobs_Submit(&Submit))
+                {
+                        MemoryGp_Free(GlobalJobs.Gp, Chunk);
+                        Ok = false;
+                        break;
+                }
+                Index += Count; // the record belongs to the worker from the submit on
+        }
+        if (!Ok)
+        {
+                SubmittedChunks = Index / ChunkSize; // every queued chunk advanced a full ChunkSize here
+                // the failed chunk and the never submitted ones are accounted now, so the wave still completes
+                JobsParallelForAccount(Wave, -((I64)TotalChunks - (I64)SubmittedChunks));
+        }
+        return Ok;
 }
 
 // Main-thread completion queue

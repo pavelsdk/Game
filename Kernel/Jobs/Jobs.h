@@ -1,8 +1,9 @@
 #pragma once
 
 /*
-        Central Jobs Module - the worker pool on top of Threading: job
-        submit, counters, wait handles and the main-thread completion queue
+        Central Jobs Module - the worker pool on top of Threading: job submit
+        with priorities, counters, wait handles, the parallel-for helper and
+        the main-thread completion queue
 
         Rules
         ================================================================================
@@ -11,15 +12,26 @@
                         every worker (an entry that never returns blocks it forever),
                         frees the still queued jobs and completions without running them
                         and releases the module objects; call it before
-                        Threading_Shutdown().
+                        Threading_Shutdown(). Stop submitting before the shutdown:
+                        a submit that races it is refused, not queued.
         - Submit from any thread, including job entries (a job may submit
                         jobs). Jobs_Submit only queues: a false return means the job
                         never ran and the caller decides what to do; entries are never
                         run inline.
+        - Priorities are a scheduling hint: a job lands in the queue class
+                        of its submit (an out-of-range value maps to normal) and a
+                        worker always takes the highest priority non-empty queue, so
+                        within one class FIFO order holds while classes may overtake
+                        each other. There is no preemption: an entry that already runs
+                        is never interrupted, so a low job can finish while high jobs
+                        wait behind it.
         - Coarse dependencies only: never block a job entry on counters,
                         wait handles or Jobs_WaitForAll when the awaited work needs
                         another job of the same pool - with every worker blocked the
                         pool deadlocks. Release chains through completions instead.
+                        Jobs_ParallelFor is the pool friendly shape of that rule: it
+                        never blocks (the wave completion is queued by the last chunk
+                        to return), so it is safe to start from a job entry.
         - A completion runs on the main thread inside Jobs_RunCompletions()
                         (call it once per frame, before the systems that consume the
                         results - the renderer is main thread only). Completions run in
@@ -28,9 +40,12 @@
                         the entry returns: zero means every entry returned, the
                         completions may still sit in the queue. A wait handle is +1 on
                         submit and -1 when the job is fully done (its completion is
-                        queued): zero means that wave is fully done. Jobs_WaitForAll
-                        returns when the queue is drained and every entry has returned
-                        and queued its completion (not necessarily run).
+                        queued): zero means that wave is fully done. For a parallel
+                        for wave the counter and the wait handle count per chunk, and
+                        the wave completion is queued before the last chunk reports
+                        done. Jobs_WaitForAll returns when the queue is drained and
+                        every entry has returned and queued its completion (not
+                        necessarily run).
         - Counters are embeddable values. Wait handles are module objects
                         and one-shot like the Threading objects: destroy one only after
                         the jobs that reference it are done. Destroying the module while
@@ -48,13 +63,20 @@
         - Jobs_Submit counts the job into the counter and the wait handle
                         before it is queued, so a wait started after the submit returns
                         always sees the pending job.
+        - The job queues are one FIFO per priority class under one mutex;
+                        a worker wakes per submitted job and drains high before normal
+                        before low. Job and completion records come from the module's
+                        internal gp (the engine malloc fast path, thread safe).
+        - Jobs_ParallelFor aims at JOBS_PARALLEL_FOR_CHUNKS_PER_WORKER
+                        chunks per worker when ChunkSize is 0, so workers that finish
+                        early steal the next chunk. A failed chunk submit aborts the
+                        rest of the wave: the chunks already queued still run, the
+                        counter and the wait handle stay balanced and the completion
+                        still fires when they are done.
         - Counter waits spin with Yield up to JOBS_SPIN_YIELDS times, then
                         pace with 1 ms sleeps; millisecond timeouts use the OS tick
                         counter. Wait handles block on the Threading condition pair in a
                         predicate loop (spurious wakes are safe).
-        - The job queue is a FIFO under one mutex; one worker wakes per
-                        submitted job. Job and completion records come from the module's
-                        internal gp (the engine malloc fast path, thread safe).
         - Stats are advisory atomics (submitted, executed, completed,
                         dropped) and reset at shutdown.
 
@@ -75,6 +97,9 @@
 
 // Pure Yield spins of a counter wait before it starts pacing with 1 ms sleeps.
 #define JOBS_SPIN_YIELDS 4096
+
+// Chunks per worker the parallel-for helper aims for when ChunkSize is 0.
+#define JOBS_PARALLEL_FOR_CHUNKS_PER_WORKER 8
 
 typedef struct JobsParams
 {
@@ -145,6 +170,15 @@ Bool JobsWait_Wait(JobsWait* Wait, U32 Milliseconds);
 
 // Job submit
 
+// Queue class of a submitted job: the scheduling hint of the worker pool.
+typedef enum JobsPriority
+{
+        JobsPriorityNormal = 0, // the default class, also for every out-of-range value
+        JobsPriorityLow = 1, // background work, drained last
+        JobsPriorityHigh = 2, // time critical work, drained first
+        JobsPriorityCount = 3
+} JobsPriority;
+
 typedef struct JobsSubmit
 {
         JobsEntryFn Entry; // required, runs on a worker
@@ -152,12 +186,40 @@ typedef struct JobsSubmit
         JobsCompleteFn Complete; // optional, runs on the main thread after Entry returns
         JobsCounter* Counter; // optional, +1 on submit, -1 when Entry returns
         JobsWait* Wait; // optional, +1 on submit, -1 when the job is fully done
+        JobsPriority Priority; // optional queue class, out-of-range maps to normal
 } JobsSubmit;
 
 /* Queue the job onto the worker pool (from any thread, workers included).
-* Returns false before initialization, for a NULL Job or a NULL Entry, or
-* when the job record cannot be allocated; the job is never run inline. */
+* Returns false before initialization, once the shutdown started, for a
+* NULL Job or a NULL Entry, or when the job record cannot be allocated;
+* the job is never run inline. */
 Bool Jobs_Submit(const JobsSubmit* Job);
+
+// Parallel for
+
+/* Runs on a worker thread once per chunk with the half-open range
+* [Index, Index + Count) of the parallel loop. Same rules as JobsEntryFn. */
+typedef void (*JobsParallelForFn)(void* UserData, U64 Index, U64 Count);
+
+typedef struct JobsParallelFor
+{
+        JobsParallelForFn Entry; // required, runs on a worker for every chunk
+        void* UserData; // optional, handed to Entry and Complete
+        JobsCompleteFn Complete; // optional, runs on the main thread after every chunk returned
+        JobsCounter* Counter; // optional, +1 per chunk on submit, -1 when the chunk entry returns
+        JobsWait* Wait; // optional, +1 per chunk on submit, -1 when the chunk is fully done
+        JobsPriority Priority; // optional queue class of every chunk
+        U64 Count; // required, the element count of the range
+        U64 ChunkSize; // 0 -> derived from the worker count, at least 1
+} JobsParallelFor;
+
+/* Split the range into chunks, submit one job per chunk onto the worker
+* pool and return at once. Never blocks the pool: the last chunk to return
+* queues Complete on the main-thread completion queue. Returns false
+* before initialization, for a NULL For, a NULL Entry or a zero Count, or
+* when a chunk cannot be submitted (the already queued chunks still run
+* and the completion still fires when they are done). */
+Bool Jobs_ParallelFor(const JobsParallelFor* For);
 
 // Main-thread completion queue
 

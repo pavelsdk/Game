@@ -160,7 +160,8 @@ typedef struct RendererState
         VkPhysicalDeviceMemoryProperties MemoryProperties;
         VkPipelineCache PipelineCache; // shared by every pipeline creation
         RendererOutput* Outputs; // every live output, for deferred delete progress tracking
-        RendererDeferredDelete* DeferredDeletes; // mesh buffers waiting for their last frame to retire
+        HandlePool* MeshPool; // the live meshes, generational handles (a stale handle resolves to NULL)
+        ContainerArray* DeferredDeletes; // RendererDeferredDelete* elements, mesh buffers waiting for their last frame to retire
         VkFormat AlbedoFormat; // R8G8B8A8_UNORM
         VkFormat NormalFormat; // R16G16B16A16_SFLOAT
         VkFormat DepthFormat; // D32_SFLOAT or D24_UNORM_S8_UINT
@@ -249,7 +250,7 @@ typedef struct RendererClusterGrid
 
 typedef struct RendererDraw
 {
-        const RendererMesh* Mesh;
+        RendererMeshHandle Mesh; // resolved at record time: a stale handle skips the draw
         F32 Model[16];
 } RendererDraw;
 
@@ -392,9 +393,10 @@ typedef struct RendererUploadRegion
  * the staging buffer). Returns false on a bad input or a failed upload. */
 Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count);
 
-/* Defer the destruction of a mesh (its buffers and its allocation) until
- * every submission that was in flight at the call can no longer reference
- * it; retires at the frame flush points instead of stalling the device. */
+/* Defer the destruction of a mesh's buffers until every submission that
+ * was in flight at the call can no longer reference it; retires at the
+ * frame flush points instead of stalling the device. The mesh object
+ * lives in the module pool and is released by the caller. */
 void RendererMemory_DeferMesh(RendererMesh* Mesh);
 
 /* Retire the deferred deletions whose frames finished on the device. */
