@@ -44,7 +44,9 @@
                         matches Blender's default view transform).
         - Lights cap at RENDERER_MAX_CLUSTER_LIGHTS per cluster and
                         RENDERER_MAX_LIGHTS per frame; overflows are silently dropped.
-        - Vertices are 32 bytes (Position[3], Normal[3], Uv[2], all F32), indices U32.
+        - Vertices are 48 bytes (Position[3], Normal[3], Uv[2], Color[4], all
+                        F32; the color is the glTF COLOR_0 vertex color, white
+                        when the mesh has none), indices U32.
                         Mesh uploads run through a 16 MiB staging buffer and block; create
                         meshes at load time. Meshes are addressed by generational handles
                         (a destroyed mesh's handle goes stale: draws and destroys with it
@@ -113,12 +115,16 @@
 // Swapchain images kept per output.
 #define RENDERER_MAX_SWAPCHAIN_IMAGES 8
 
-// Mesh vertex layout (32 bytes): Position[3], Normal[3], Uv[2], all F32.
+// Mesh vertex layout (48 bytes): Position[3], Normal[3], Uv[2], Color[4], all
+// F32. Color is the glTF COLOR_0 vertex color (linear, 0..1; white when the
+// primitive carries none) and multiplies the material's base color, exactly
+// like the baseColorFactor and the base color texture do.
 typedef struct RendererVertex
 {
         F32 Position[3];
         F32 Normal[3];
         F32 Uv[2];
+        F32 Color[4];
 } RendererVertex;
 
 typedef struct RendererParams

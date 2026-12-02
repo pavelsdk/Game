@@ -51,11 +51,16 @@
                         primitive mesh node yields several instances sharing the node
                         transform). Triangles only; points, lines, strips and fans
                         are skipped and counted in the stats, like primitives with
-                        Draco compression. Vertices become the renderer's 32 byte
-                        layout (Position, Normal, Uv); a primitive without normals
-                        gets flat normals computed (the glTF spec's fallback), one
-                        without texture coordinates gets zeros, one without indices
-                        gets a generated sequential index buffer.
+                        Draco compression. Vertices become the renderer's 48 byte
+                        layout (Position, Normal, Uv, Color); a primitive without
+                        normals gets flat normals computed (the glTF spec's
+                        fallback), one without texture coordinates gets zeros, one
+                        without indices gets a generated sequential index buffer,
+                        and the COLOR_0 vertex color (Blender's color attribute:
+                        vertex painting, a Color Attribute node, or a Mix over it)
+                        multiplies into the base color - white (1,1,1,1) when the
+                        primitive carries none, so meshes without it render
+                        exactly as before.
         - Materials: the exporter's metallic-roughness output fills the
                         MaterialParams record (see Materials.h for the Blender field
                         mapping). KHR_emissive_strength is honored;
@@ -66,6 +71,17 @@
                         applied by the current deferred pipeline and are dropped.
                         Alpha blend materials render as opaque until the forward
                         pass lands.
+                        Blender shading graph: glTF has no Mix node, so only the
+                        configurations Blender's exporter can express survive the
+                        export and all of those load here - a constant color mix
+                        baked into the base color factor, a Mix node with Factor 1
+                        using Color2 (B) as the tint factor over a texture (the
+                        documented exporter pattern: baseColorFactor multiplies
+                        baseColorTexture), Math multiply nodes as scalar factors,
+                        and color attributes as COLOR_0 vertex colors (multiplied
+                        in, above). A Mix between a texture and a color at an
+                        intermediate factor is not representable in glTF: bake it
+                        to an image in Blender (Cycles bake) or use Factor 1.
         - Textures: images load from buffer views (embedded and .glb), from
                         files next to the .gltf and from data: URIs, decode through
                         the Textures module (content addressed, so the same image in

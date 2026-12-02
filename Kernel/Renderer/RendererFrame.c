@@ -123,9 +123,19 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 memset(Uniform->Reproject, 0, sizeof(Uniform->Reproject)); // unreachable for a valid camera
         }
         // the TAA subpixel jitter: an 8 phase Halton(2,3) walk, applied as a
-        // clip space translation (Proj[8] / Proj[9] are the x / y offsets of
-        // the projection, column-major) so the rasterizer samples a different
-        // subpixel every frame; without antialiasing the jitter stays zero
+        // clip space translation. The offset is baked into the z column
+        // (Proj[8] / Proj[9], column-major) on purpose: the perspective
+        // divide is by clip.w = -z_view, so a z-proportional clip offset
+        // becomes a constant NDC offset (adding at [12]/[13] would multiply
+        // the input w = 1 instead and the offset would vary with depth).
+        // Adding +k at [8] shifts the raster by -k texels (clip.x gains
+        // k*z, divided by -z), so the jitter is SUBTRACTED: the raster
+        // moves by +Jitter texels, the direction the resolve pass assumes
+        // when it offsets the history lookup by +Jitter.zw. The previous
+        // sign sampled the history up to a texel away from where the
+        // points actually landed, and the feedback never converged: edges
+        // and geometry visibly shook. Without antialiasing the jitter
+        // stays zero.
         if (Output->AntiAliasing)
         {
                 U32 Phase = Output->Stats.FrameCount % 8 + 1;
@@ -133,8 +143,8 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 Jitter[0] = RendererFrame_Halton(Phase, 2) - 0.5f;
                 Jitter[1] = RendererFrame_Halton(Phase, 3) - 0.5f;
         }
-        Uniform->Proj[8] += 2.0f * Jitter[0] / (F32)Output->Width;
-        Uniform->Proj[9] += 2.0f * Jitter[1] / (F32)Output->Height;
+        Uniform->Proj[8] -= 2.0f * Jitter[0] / (F32)Output->Width;
+        Uniform->Proj[9] -= 2.0f * Jitter[1] / (F32)Output->Height;
         MathMultiply(Uniform->ViewProj, Uniform->Proj, Uniform->View);
         if (!MathInverse(Uniform->InvProj, Uniform->Proj))
         {

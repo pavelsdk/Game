@@ -6,6 +6,8 @@
 // applies the model first (two vector-matrix products, no matrix-matrix
 // product per vertex). SHADER_TEXTURES additionally feeds the fragment
 // stage the view-space position (the derivative TBN of the normal map).
+// The COLOR_0 vertex color passes through untouched: the fragment stage
+// multiplies it into the base color (glTF: factor * texture * vertex color).
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -35,11 +37,13 @@ layout(push_constant) uniform PushData
 layout(location = 0) in vec3 InPosition;
 layout(location = 1) in vec3 InNormal;
 layout(location = 2) in vec2 InUv;
+layout(location = 3) in vec4 InColor; // glTF COLOR_0, white (1,1,1,1) without the attribute
 
 layout(location = 0) out vec3 OutNormal;
 layout(location = 1) out vec2 OutUv;
+layout(location = 2) out vec4 OutColor;
 #ifdef SHADER_TEXTURES
-layout(location = 2) out vec3 OutViewPosition;
+layout(location = 3) out vec3 OutViewPosition;
 #endif
 
 void main()
@@ -56,4 +60,5 @@ void main()
 #endif
         OutNormal = mat3(Frame.View) * (NormalMatrix * InNormal);
         OutUv = InUv;
+        OutColor = InColor;
 }

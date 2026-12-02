@@ -805,7 +805,7 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         ShaderVariantInfo Variant;
         VkPipelineVertexInputStateCreateInfo VertexInput;
         VkVertexInputBindingDescription VertexBinding;
-        VkVertexInputAttributeDescription VertexAttributes[3];
+        VkVertexInputAttributeDescription VertexAttributes[4];
         VkPipelineInputAssemblyStateCreateInfo InputAssembly;
         VkPipelineViewportStateCreateInfo ViewportState;
         VkPipelineRasterizationStateCreateInfo Rasterization;
@@ -837,11 +837,15 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         VertexAttributes[2].binding = 0;
         VertexAttributes[2].format = VK_FORMAT_R32G32_SFLOAT;
         VertexAttributes[2].offset = sizeof(F32) * 6;
+        VertexAttributes[3].location = 3; // glTF COLOR_0, white when the primitive has none
+        VertexAttributes[3].binding = 0;
+        VertexAttributes[3].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        VertexAttributes[3].offset = sizeof(F32) * 8;
         memset(&VertexInput, 0, sizeof(VertexInput));
         VertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         VertexInput.vertexBindingDescriptionCount = 1;
         VertexInput.pVertexBindingDescriptions = &VertexBinding;
-        VertexInput.vertexAttributeDescriptionCount = 3;
+        VertexInput.vertexAttributeDescriptionCount = 4;
         VertexInput.pVertexAttributeDescriptions = VertexAttributes;
         memset(&InputAssembly, 0, sizeof(InputAssembly));
         InputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;

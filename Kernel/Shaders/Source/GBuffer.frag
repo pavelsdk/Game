@@ -1,10 +1,13 @@
 #version 450
 
 // G-buffer fragment stage: albedo + metallic, view-space normal + roughness.
+// The COLOR_0 vertex color (white without the attribute) multiplies the push
+// constant base color, like the glTF base color formula
+// baseColor = baseColorFactor * baseColorTexture * COLOR_0.
 // SHADER_ALPHA_TEST: cutout transparency against the material's alpha cutoff
 // (MaterialParams.w, 0.5 when the material leaves it at zero).
 // SHADER_TEXTURES: the base color texture (sRGB view), the normal map (a
-// derivative TBN, so the 32 byte vertex layout needs no tangent attribute)
+// derivative TBN, so the vertex layout needs no tangent attribute)
 // and the metallic-roughness texture (g roughness, b metallic - the glTF
 // packing Blender's exporter writes) modulate the push constant factors.
 // SHADER_DOUBLE_SIDED: the pipeline culls nothing and back faces flip the
@@ -25,8 +28,9 @@ layout(push_constant) uniform PushData
 
 layout(location = 0) in vec3 InNormal;
 layout(location = 1) in vec2 InUv;
+layout(location = 2) in vec4 InColor; // glTF COLOR_0, white without the attribute
 #ifdef SHADER_TEXTURES
-layout(location = 2) in vec3 InViewPosition;
+layout(location = 3) in vec3 InViewPosition;
 #endif
 
 layout(location = 0) out vec4 OutAlbedo; // rgb albedo, a metallic
@@ -34,7 +38,7 @@ layout(location = 1) out vec4 OutNormalRoughness; // xyz normal, w roughness
 
 void main()
 {
-        vec4 BaseColor = Push.BaseColor;
+        vec4 BaseColor = Push.BaseColor * InColor; // factor * texture * vertex color (the glTF order)
         vec3 Normal = normalize(InNormal);
         float Roughness = Push.MaterialParams.x;
         float Metallic = Push.MaterialParams.y;

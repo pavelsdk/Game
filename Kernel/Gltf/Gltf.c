@@ -624,6 +624,32 @@ static Bool GltfNodeLogic(const cgltf_node* Node, C8* Dst, ISize Capacity)
         return false;
 }
 
+/* The scale of a COLOR_0 accessor's values into 0..1: cgltf divides
+ * normalized integer components already, but a file that leaves the flag off
+ * (Blender always writes it) hands raw integers to the multiplier - the base
+ * color would blow out to white. Divide those by the component maximum; a
+ * float accessor needs no scaling either way. */
+static F32 GltfColorScale(const cgltf_accessor* Color)
+{
+        if (Color->normalized)
+        {
+                return 1.0f;
+        }
+        switch (Color->component_type)
+        {
+                case cgltf_component_type_r_8u:
+                        return 1.0f / 255.0f;
+                case cgltf_component_type_r_16u:
+                        return 1.0f / 65535.0f;
+                case cgltf_component_type_r_8:
+                        return 1.0f / 127.0f;
+                case cgltf_component_type_r_16:
+                        return 1.0f / 32767.0f;
+                default:
+                        return 1.0f;
+        }
+}
+
 /* Decode one primitive into the request's primitive array (triangles, the
  * renderer's vertex layout, generated or read indices). Returns false when
  * the primitive is skipped (counted by the caller). */
@@ -632,6 +658,7 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
         const cgltf_accessor* Position = NULL;
         const cgltf_accessor* Normal = NULL;
         const cgltf_accessor* TexCoord = NULL;
+        const cgltf_accessor* Color = NULL;
         cgltf_size A;
         U32 I;
         GltfPrimitive* Primitive;
@@ -662,6 +689,10 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
                 {
                         TexCoord = Attribute->data;
                 }
+                else if (Attribute->type == cgltf_attribute_type_color && Attribute->index == 0)
+                {
+                        Color = Attribute->data;
+                }
         }
         if (Position == NULL || Position->count == 0 || Position->count > 0x40000000u)
         {
@@ -674,6 +705,13 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
         if (TexCoord != NULL && TexCoord->count != Position->count)
         {
                 return false;
+        }
+        // COLOR_0 (vec3 or vec4, any component format the accessor decodes);
+        // anything else keeps the white default and renders untinted
+        if (Color != NULL && (Color->count != Position->count
+                || (Color->type != cgltf_type_vec3 && Color->type != cgltf_type_vec4)))
+        {
+                Color = NULL;
         }
         Primitive = &Request->Primitives[Request->PrimitiveCount];
         memset(Primitive, 0, sizeof(*Primitive));
@@ -697,15 +735,25 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
         memcpy(Primitive->Transform, Transform, sizeof(F32) * 16);
         Primitive->Material = Material;
 
-        // positions (required), normals and texture coordinates (optional)
+        // positions (required), normals and texture coordinates (optional),
+        // vertex colors (optional, the glTF COLOR_0 attribute Blender's
+        // exporter writes for color attributes: the base color formula is
+        // factor * texture * vertex color, so white means no effect)
         {
-                F32* Scratch = (F32*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Primitive->VertexCount * 3 * sizeof(F32), MemoryTagAssets);
+                F32* Scratch = (F32*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Primitive->VertexCount * 4 * sizeof(F32), MemoryTagAssets);
 
                 if (Scratch == NULL)
                 {
                         MemoryGp_Free(GlobalGltf.Gp, Primitive->Vertices);
                         Primitive->Vertices = NULL;
                         return false;
+                }
+                for (I = 0; I < Primitive->VertexCount; ++I)
+                {
+                        Primitive->Vertices[I].Color[0] = 1.0f;
+                        Primitive->Vertices[I].Color[1] = 1.0f;
+                        Primitive->Vertices[I].Color[2] = 1.0f;
+                        Primitive->Vertices[I].Color[3] = 1.0f;
                 }
                 cgltf_accessor_unpack_floats(Position, Scratch, (cgltf_size)Primitive->VertexCount * 3);
                 for (I = 0; I < Primitive->VertexCount; ++I)
@@ -731,6 +779,20 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
                         {
                                 Primitive->Vertices[I].Uv[0] = Scratch[I * 2 + 0];
                                 Primitive->Vertices[I].Uv[1] = Scratch[I * 2 + 1];
+                        }
+                }
+                if (Color != NULL)
+                {
+                        cgltf_size Components = cgltf_num_components(Color->type);
+                        F32 Scale = GltfColorScale(Color);
+
+                        cgltf_accessor_unpack_floats(Color, Scratch, (cgltf_size)Primitive->VertexCount * Components);
+                        for (I = 0; I < Primitive->VertexCount; ++I)
+                        {
+                                Primitive->Vertices[I].Color[0] = Scratch[I * Components + 0] * Scale;
+                                Primitive->Vertices[I].Color[1] = Scratch[I * Components + 1] * Scale;
+                                Primitive->Vertices[I].Color[2] = Scratch[I * Components + 2] * Scale;
+                                Primitive->Vertices[I].Color[3] = (Components > 3 ? Scratch[I * Components + 3] : 1.0f) * Scale;
                         }
                 }
                 MemoryGp_Free(GlobalGltf.Gp, Scratch);
