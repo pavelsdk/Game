@@ -3,9 +3,9 @@
         chain, the size-independent pipeline objects (samplers, descriptor set
         layouts and pool, the descriptor sets, the pipeline layouts and the
         pipelines: one G-buffer pipeline per compiled shader variant, plus
-        light binning compute, lighting compute and composition graphics),
-        created once per output, and the size-dependent descriptor writes
-        redone whenever the render targets are recreated.
+        light binning compute, lighting compute, TAA resolve compute and
+        composition graphics), created once per output, and the size-dependent
+        descriptor writes redone whenever the render targets are recreated.
 */
 
 #include "RendererInternal.h"
@@ -219,6 +219,7 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
 {
         VkDescriptorSetLayoutBinding FrameBindings[1];
         VkDescriptorSetLayoutBinding ComputeBindings[6];
+        VkDescriptorSetLayoutBinding TaaBindings[4];
         VkDescriptorSetLayoutBinding CompositionBindings[1];
         VkDescriptorSetLayoutCreateInfo Info;
 
@@ -268,6 +269,37 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
                 return false;
         }
 
+        memset(TaaBindings, 0, sizeof(TaaBindings));
+        TaaBindings[0].binding = 0; // this frame's HDR (jittered)
+        TaaBindings[1].binding = 1; // the previous resolve (the history)
+        TaaBindings[2].binding = 2; // depth
+        TaaBindings[3].binding = 3; // the resolve storage image
+        TaaBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        TaaBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        TaaBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        TaaBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        {
+                U32 I;
+
+                for (I = 0; I < 4; ++I)
+                {
+                        TaaBindings[I].descriptorCount = 1;
+                        TaaBindings[I].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                }
+        }
+        memset(&Info, 0, sizeof(Info));
+        Info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        Info.bindingCount = 4;
+        Info.pBindings = TaaBindings;
+        if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->TaaSetLayout) != VK_SUCCESS)
+        {
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
+                Output->ComputeSetLayout = VK_NULL_HANDLE;
+                Output->FrameSetLayout = VK_NULL_HANDLE;
+                return false;
+        }
+
         memset(CompositionBindings, 0, sizeof(CompositionBindings));
         CompositionBindings[0].binding = 0;
         CompositionBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -279,8 +311,10 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         Info.pBindings = CompositionBindings;
         if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->CompositionSetLayout) != VK_SUCCESS)
         {
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->TaaSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
+                Output->TaaSetLayout = VK_NULL_HANDLE;
                 Output->ComputeSetLayout = VK_NULL_HANDLE;
                 Output->FrameSetLayout = VK_NULL_HANDLE;
                 return false;
@@ -295,24 +329,28 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
 {
         VkDescriptorPoolSize Sizes[4];
         VkDescriptorPoolCreateInfo PoolInfo;
-        VkDescriptorSetLayout Layouts[RENDERER_MAX_FRAMES * 2 + 1];
+        VkDescriptorSetLayout Layouts[RENDERER_MAX_FRAMES * 2 + 4];
         VkDescriptorSetAllocateInfo AllocInfo;
         VkWriteDescriptorSet Writes[1];
         VkDescriptorBufferInfo BufferInfos[1];
         U32 I;
+        U32 SetCount;
 
+        // FrameSlotCount frame and compute sets, two TAA sets (one per resolve
+        // parity) and two composition sets (one per resolve parity)
+        SetCount = Output->FrameSlotCount * 2 + 4;
         memset(Sizes, 0, sizeof(Sizes));
         Sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         Sizes[0].descriptorCount = Output->FrameSlotCount;
         Sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        Sizes[1].descriptorCount = Output->FrameSlotCount * 3 + 1;
+        Sizes[1].descriptorCount = Output->FrameSlotCount * 3 + 8; // compute: 3 each, TAA: 3 each, composition: 1 each
         Sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         Sizes[2].descriptorCount = Output->FrameSlotCount * 2;
         Sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        Sizes[3].descriptorCount = Output->FrameSlotCount;
+        Sizes[3].descriptorCount = Output->FrameSlotCount + 2; // compute HDR + TAA resolve
         memset(&PoolInfo, 0, sizeof(PoolInfo));
         PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        PoolInfo.maxSets = Output->FrameSlotCount * 2 + 1;
+        PoolInfo.maxSets = SetCount;
         PoolInfo.poolSizeCount = 4;
         PoolInfo.pPoolSizes = Sizes;
         if (Vk.CreateDescriptorPool(GlobalRenderer.Device, &PoolInfo, NULL, &Output->DescriptorPool) != VK_SUCCESS)
@@ -321,18 +359,19 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
         }
 
         memset(Layouts, 0, sizeof(Layouts));
-        for (I = 0; I < Output->FrameSlotCount * 2 + 1; ++I)
+        for (I = 0; I < SetCount; ++I)
         {
                 Layouts[I] = (I < Output->FrameSlotCount) ? Output->FrameSetLayout
-                        : (I < Output->FrameSlotCount * 2) ? Output->ComputeSetLayout : Output->CompositionSetLayout;
+                        : (I < Output->FrameSlotCount * 2) ? Output->ComputeSetLayout
+                        : (I < Output->FrameSlotCount * 2 + 2) ? Output->TaaSetLayout : Output->CompositionSetLayout;
         }
         memset(&AllocInfo, 0, sizeof(AllocInfo));
         AllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         AllocInfo.descriptorPool = Output->DescriptorPool;
-        AllocInfo.descriptorSetCount = Output->FrameSlotCount * 2 + 1;
+        AllocInfo.descriptorSetCount = SetCount;
         AllocInfo.pSetLayouts = Layouts;
         {
-                VkDescriptorSet Sets[RENDERER_MAX_FRAMES * 2 + 1];
+                VkDescriptorSet Sets[RENDERER_MAX_FRAMES * 2 + 4];
 
                 if (Vk.AllocateDescriptorSets(GlobalRenderer.Device, &AllocInfo, Sets) != VK_SUCCESS)
                 {
@@ -345,7 +384,10 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
                         Output->Frames[I].FrameSet = Sets[I];
                         Output->ComputeSets[I] = Sets[Output->FrameSlotCount + I];
                 }
-                Output->CompositionSet = Sets[Output->FrameSlotCount * 2];
+                Output->TaaSets[0] = Sets[Output->FrameSlotCount * 2];
+                Output->TaaSets[1] = Sets[Output->FrameSlotCount * 2 + 1];
+                Output->CompositionSets[0] = Sets[Output->FrameSlotCount * 2 + 2];
+                Output->CompositionSets[1] = Sets[Output->FrameSlotCount * 2 + 3];
         }
 
         // Frame uniform sets (one per frame in flight, size independent)
@@ -368,7 +410,9 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
 }
 
 // Size-dependent descriptor writes: the g-buffer images, the cluster light
-// lists and the HDR image of the current targets.
+// lists and the HDR image of the current targets (the compute sets), the TAA
+// resolve bindings (two sets, one per ping-pong parity) and the composition
+// samplers of both resolve images.
 
 void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 {
@@ -376,6 +420,7 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         VkDescriptorBufferInfo BufferInfos[2];
         VkDescriptorImageInfo ImageInfos[4];
         U32 I;
+        U32 P;
 
         memset(&ImageInfos, 0, sizeof(ImageInfos));
         memset(&BufferInfos, 0, sizeof(BufferInfos));
@@ -428,28 +473,68 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
                 Vk.UpdateDescriptorSets(GlobalRenderer.Device, 6, Writes, 0, NULL);
         }
 
-        // Composition set (HDR as a combined image sampler)
-        memset(&ImageInfos[0], 0, sizeof(ImageInfos[0]));
-        memset(&Writes[0], 0, sizeof(Writes[0]));
-        ImageInfos[0].sampler = Output->LinearSampler;
-        ImageInfos[0].imageView = Output->Hdr.View;
-        ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        Writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        Writes[0].dstSet = Output->CompositionSet;
-        Writes[0].dstBinding = 0;
-        Writes[0].descriptorCount = 1;
-        Writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        Writes[0].pImageInfo = &ImageInfos[0];
-        Vk.UpdateDescriptorSets(GlobalRenderer.Device, 1, Writes, 0, NULL);
+        // TAA sets, one per resolve parity: set P resolves into Resolve[P]
+        // and reads Resolve[1 - P] as the history
+        for (P = 0; P < 2; ++P)
+        {
+                VkDescriptorImageInfo TaaInfos[4];
+                VkWriteDescriptorSet TaaWrites[4];
+
+                memset(TaaInfos, 0, sizeof(TaaInfos));
+                TaaInfos[0].sampler = Output->PointSampler;
+                TaaInfos[0].imageView = Output->Hdr.View;
+                TaaInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                TaaInfos[1].sampler = Output->LinearSampler; // the reprojected history sample is bilinear
+                TaaInfos[1].imageView = Output->Resolve[1 - P].View;
+                TaaInfos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                TaaInfos[2].sampler = Output->PointSampler;
+                TaaInfos[2].imageView = Output->Depth.View;
+                TaaInfos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                TaaInfos[3].imageView = Output->Resolve[P].View;
+                TaaInfos[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                memset(TaaWrites, 0, sizeof(TaaWrites));
+                for (I = 0; I < 4; ++I)
+                {
+                        TaaWrites[I].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        TaaWrites[I].dstSet = Output->TaaSets[P];
+                        TaaWrites[I].dstBinding = I;
+                        TaaWrites[I].descriptorCount = 1;
+                        TaaWrites[I].descriptorType = (I < 3) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                        TaaWrites[I].pImageInfo = &TaaInfos[I];
+                }
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 4, TaaWrites, 0, NULL);
+        }
+
+        // Composition sets (one per resolve parity: each samples the image
+        // the TAA pass just resolved)
+        for (P = 0; P < 2; ++P)
+        {
+                VkDescriptorImageInfo CompositionInfo;
+                VkWriteDescriptorSet CompositionWrite;
+
+                memset(&CompositionInfo, 0, sizeof(CompositionInfo));
+                CompositionInfo.sampler = Output->LinearSampler;
+                CompositionInfo.imageView = Output->Resolve[P].View;
+                CompositionInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                memset(&CompositionWrite, 0, sizeof(CompositionWrite));
+                CompositionWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                CompositionWrite.dstSet = Output->CompositionSets[P];
+                CompositionWrite.dstBinding = 0;
+                CompositionWrite.descriptorCount = 1;
+                CompositionWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                CompositionWrite.pImageInfo = &CompositionInfo;
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 1, &CompositionWrite, 0, NULL);
+        }
 }
 
 // Pipeline layouts
 
 static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 {
-        VkPushConstantRange PushRanges[1];
+        VkPushConstantRange PushRanges[2];
         VkDescriptorSetLayout GBufferSets[2];
         VkDescriptorSetLayout LightingSets[2];
+        VkDescriptorSetLayout TaaSets[2];
         VkPipelineLayoutCreateInfo Info;
 
         // both stages declare the whole 96 byte block, so one range must cover
@@ -485,14 +570,37 @@ static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
                 return false;
         }
 
+        TaaSets[0] = Output->FrameSetLayout;
+        TaaSets[1] = Output->TaaSetLayout;
+        memset(&Info, 0, sizeof(Info));
+        Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        Info.setLayoutCount = 2;
+        Info.pSetLayouts = TaaSets;
+        if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->TaaPipelineLayout) != VK_SUCCESS)
+        {
+                Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->LightingPipelineLayout, NULL);
+                Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->GBufferPipelineLayout, NULL);
+                Output->LightingPipelineLayout = VK_NULL_HANDLE;
+                Output->GBufferPipelineLayout = VK_NULL_HANDLE;
+                return false;
+        }
+
+        // the composition picks its tone map through a 4 byte push constant
+        PushRanges[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        PushRanges[1].offset = 0;
+        PushRanges[1].size = sizeof(U32);
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         Info.setLayoutCount = 1;
         Info.pSetLayouts = &Output->CompositionSetLayout;
+        Info.pushConstantRangeCount = 1;
+        Info.pPushConstantRanges = &PushRanges[1];
         if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->CompositionPipelineLayout) != VK_SUCCESS)
         {
+                Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->TaaPipelineLayout, NULL);
                 Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->LightingPipelineLayout, NULL);
                 Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->GBufferPipelineLayout, NULL);
+                Output->TaaPipelineLayout = VK_NULL_HANDLE;
                 Output->LightingPipelineLayout = VK_NULL_HANDLE;
                 Output->GBufferPipelineLayout = VK_NULL_HANDLE;
                 return false;
@@ -819,6 +927,16 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
                 RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->LightingPipeline, "clustered deferred lighting");
         }
 
+        // TAA resolve (ping-pong parity sets are bound per frame)
+        if (Success && !RendererPipeline_CreateComputePipeline(ShaderTaa, Output->TaaPipelineLayout, &Output->TaaPipeline))
+        {
+                Success = false;
+        }
+        else if (Success)
+        {
+                RendererCore_NameObject(VK_OBJECT_TYPE_PIPELINE, (U64)Output->TaaPipeline, "temporal antialiasing resolve");
+        }
+
         // Composition pipeline for the current swapchain format
         if (Success && !RendererPipeline_CreateCompositionPipeline(Output, Output->SwapchainFormat, &Output->CompositionPipeline))
         {
@@ -861,23 +979,29 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
                 Output->GBufferPipelines[I] = VK_NULL_HANDLE;
         }
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->CompositionPipeline, NULL);
+        Vk.DestroyPipeline(GlobalRenderer.Device, Output->TaaPipeline, NULL);
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->LightingPipeline, NULL);
         Vk.DestroyPipeline(GlobalRenderer.Device, Output->BinningPipeline, NULL);
         Output->CompositionPipeline = VK_NULL_HANDLE;
+        Output->TaaPipeline = VK_NULL_HANDLE;
         Output->LightingPipeline = VK_NULL_HANDLE;
         Output->BinningPipeline = VK_NULL_HANDLE;
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->CompositionPipelineLayout, NULL);
+        Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->TaaPipelineLayout, NULL);
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->LightingPipelineLayout, NULL);
         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->GBufferPipelineLayout, NULL);
         Output->CompositionPipelineLayout = VK_NULL_HANDLE;
+        Output->TaaPipelineLayout = VK_NULL_HANDLE;
         Output->LightingPipelineLayout = VK_NULL_HANDLE;
         Output->GBufferPipelineLayout = VK_NULL_HANDLE;
         Vk.DestroyDescriptorPool(GlobalRenderer.Device, Output->DescriptorPool, NULL);
         Output->DescriptorPool = VK_NULL_HANDLE;
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->CompositionSetLayout, NULL);
+        Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->TaaSetLayout, NULL);
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
         Output->CompositionSetLayout = VK_NULL_HANDLE;
+        Output->TaaSetLayout = VK_NULL_HANDLE;
         Output->ComputeSetLayout = VK_NULL_HANDLE;
         Output->FrameSetLayout = VK_NULL_HANDLE;
         Vk.DestroySampler(GlobalRenderer.Device, Output->LinearSampler, NULL);
@@ -889,6 +1013,10 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
                 Output->ComputeSets[I] = VK_NULL_HANDLE;
                 Output->Frames[I].FrameSet = VK_NULL_HANDLE;
         }
+        Output->TaaSets[0] = VK_NULL_HANDLE;
+        Output->TaaSets[1] = VK_NULL_HANDLE;
+        Output->CompositionSets[0] = VK_NULL_HANDLE;
+        Output->CompositionSets[1] = VK_NULL_HANDLE;
 }
 
 Bool RendererPipeline_RecreateCompositionPipeline(RendererOutput* Output, VkFormat ColorFormat)

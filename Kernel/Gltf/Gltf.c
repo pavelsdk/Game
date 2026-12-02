@@ -961,8 +961,8 @@ static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
                                 Out->Color[0] = (F32)Light->color[0];
                                 Out->Color[1] = (F32)Light->color[1];
                                 Out->Color[2] = (F32)Light->color[2];
-                                Out->Intensity = (F32)Light->intensity;
-                                Out->Radius = Light->range > 0.0 ? (F32)Light->range : 10.0f; // no range in the file: a sane reach
+                                Out->Intensity = (F32)Light->intensity; // candela (the glTF unit, Blender's exporter writes W / 4pi)
+                                Out->Radius = Light->range > 0.0 ? (F32)Light->range : 100.0f; // no range in the file: an effectively unbounded reach (Blender's default point light has no cutoff)
                                 ++Request->LightCount;
                         }
                 }

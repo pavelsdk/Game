@@ -40,6 +40,9 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 SunDirection; // xyz view space, w unused
         vec4 SunColor; // rgb, w unused
         vec4 Params; // x: light count, y: exposure, z: width, w: height
+        mat4 Reproject; // view space to the previous frame's unjittered clip space
+        vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
+        vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
 } Frame;
 
 struct Light

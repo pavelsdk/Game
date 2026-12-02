@@ -66,9 +66,27 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         Output->Stats.GpuGBufferMs = (F32)Diff[0] * Scale;
         Output->Stats.GpuBinningMs = (F32)Diff[1] * Scale;
         Output->Stats.GpuLightingMs = (F32)Diff[2] * Scale;
-        Output->Stats.GpuCompositionMs = (F32)Diff[3] * Scale;
-        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3]) * Scale;
+        Output->Stats.GpuTaaMs = (F32)Diff[3] * Scale;
+        Output->Stats.GpuCompositionMs = (F32)Diff[4] * Scale;
+        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3] + Diff[4]) * Scale;
         Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
+}
+
+// Radical inverse of Index in Base (the Halton sequence the TAA jitter walks:
+// the low-discrepancy phases spread the subpixel offsets over 8 frames).
+
+static F32 RendererFrame_Halton(U32 Index, U32 Base)
+{
+        F32 Fraction = 1.0f;
+        F32 Result = 0.0f;
+
+        while (Index > 0)
+        {
+                Fraction /= (F32)Base;
+                Result += Fraction * (F32)(Index % Base);
+                Index /= Base;
+        }
+        return Result;
 }
 
 // Fill the frame uniform and the per-frame light buffer (view space)
@@ -78,6 +96,9 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
         RendererGpuFrame* Uniform = (RendererGpuFrame*)Frame->FrameUniform.Mapped;
         RendererGpuLight* GpuLights = (RendererGpuLight*)Frame->LightBuffer.Mapped;
+        F32 UnjitteredViewProj[16];
+        F32 InverseView[16];
+        F32 Jitter[2] = { 0.0f, 0.0f };
         F32 Up[3] = { 0.0f, 1.0f, 0.0f };
         U32 I;
 
@@ -89,11 +110,44 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         // View * Proj order projected world coordinates directly and pushed
         // every vertex outside the clip volume (0/216 vertices inside), so
         // the G-buffer stayed at its clear value and the screen was black.
+        // UnjitteredViewProj is the TAA reprojection base of the NEXT frame.
+        MathMultiply(UnjitteredViewProj, Uniform->Proj, Uniform->View);
+        if (MathInverse(InverseView, Uniform->View))
+        {
+                // view space to the previous frame's clip space: the TAA pass
+                // reprojects the reconstructed view position with it
+                MathMultiply(Uniform->Reproject, Output->PrevViewProj, InverseView);
+        }
+        else
+        {
+                memset(Uniform->Reproject, 0, sizeof(Uniform->Reproject)); // unreachable for a valid camera
+        }
+        // the TAA subpixel jitter: an 8 phase Halton(2,3) walk, applied as a
+        // clip space translation (Proj[8] / Proj[9] are the x / y offsets of
+        // the projection, column-major) so the rasterizer samples a different
+        // subpixel every frame; without antialiasing the jitter stays zero
+        if (Output->AntiAliasing)
+        {
+                U32 Phase = Output->Stats.FrameCount % 8 + 1;
+
+                Jitter[0] = RendererFrame_Halton(Phase, 2) - 0.5f;
+                Jitter[1] = RendererFrame_Halton(Phase, 3) - 0.5f;
+        }
+        Uniform->Proj[8] += 2.0f * Jitter[0] / (F32)Output->Width;
+        Uniform->Proj[9] += 2.0f * Jitter[1] / (F32)Output->Height;
         MathMultiply(Uniform->ViewProj, Uniform->Proj, Uniform->View);
         if (!MathInverse(Uniform->InvProj, Uniform->Proj))
         {
                 memset(Uniform->InvProj, 0, sizeof(Uniform->InvProj)); // unreachable for a valid camera
         }
+        Uniform->Jitter[0] = Jitter[0];
+        Uniform->Jitter[1] = Jitter[1];
+        Uniform->Jitter[2] = Output->PrevJitter[0];
+        Uniform->Jitter[3] = Output->PrevJitter[1];
+        Uniform->TaaParams[0] = Output->AntiAliasing ? 0.9f : 0.0f; // history feedback (0: the resolve copies)
+        Uniform->TaaParams[1] = Output->HistoryValid ? 1.0f : 0.0f;
+        Uniform->TaaParams[2] = 0.0f;
+        Uniform->TaaParams[3] = 0.0f;
         Uniform->ClusterGrid[0] = (F32)Output->Cluster.GridX;
         Uniform->ClusterGrid[1] = (F32)Output->Cluster.GridY;
         Uniform->ClusterGrid[2] = (F32)Output->Cluster.GridZ;
@@ -125,6 +179,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 Uniform->SunColor[2] = Environment->SunColor[2];
                 Uniform->SunColor[3] = 0.0f;
                 Uniform->Params[1] = Environment->Exposure;
+                Frame->ToneMap = Environment->ToneMapping <= RendererToneMapLinear ? Environment->ToneMapping : RendererToneMapAgX;
         }
         else
         {
@@ -135,6 +190,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 memset(Uniform->SunDirection, 0, sizeof(Uniform->SunDirection));
                 memset(Uniform->SunColor, 0, sizeof(Uniform->SunColor));
                 Uniform->Params[1] = 1.0f;
+                Frame->ToneMap = RendererToneMapAgX;
         }
         Uniform->Params[0] = (F32)LightCount;
         Uniform->Params[2] = (F32)Output->Width; // the binning shader clips the last tile to the screen
@@ -155,6 +211,11 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 Gpu->ColorIntensity[2] = Lights[I].Color[2];
                 Gpu->ColorIntensity[3] = Lights[I].Intensity;
         }
+
+        // this frame's unjittered state becomes the next frame's reprojection
+        memcpy(Output->PrevViewProj, UnjitteredViewProj, sizeof(UnjitteredViewProj));
+        Output->PrevJitter[0] = Jitter[0];
+        Output->PrevJitter[1] = Jitter[1];
 }
 
 // Rebuild the swapchain and the render targets for the current window size.
@@ -174,6 +235,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         RendererImage OldNormal;
         RendererImage OldDepth;
         RendererImage OldHdr;
+        RendererImage OldResolve[2];
         RendererClusterGrid OldCluster;
         U32 OldImageCount;
         U32 OldWidth;
@@ -212,6 +274,8 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         OldNormal = Output->Normal;
         OldDepth = Output->Depth;
         OldHdr = Output->Hdr;
+        OldResolve[0] = Output->Resolve[0];
+        OldResolve[1] = Output->Resolve[1];
         OldCluster = Output->Cluster;
 
         memset(Output->SwapchainImages, 0, sizeof(Output->SwapchainImages));
@@ -221,6 +285,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         memset(&Output->Normal, 0, sizeof(Output->Normal));
         memset(&Output->Depth, 0, sizeof(Output->Depth));
         memset(&Output->Hdr, 0, sizeof(Output->Hdr));
+        memset(&Output->Resolve, 0, sizeof(Output->Resolve));
         memset(&Output->Cluster, 0, sizeof(Output->Cluster));
         Output->Swapchain = VK_NULL_HANDLE;
         Output->ImageCount = 0;
@@ -245,6 +310,8 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
                 Output->Normal = OldNormal;
                 Output->Depth = OldDepth;
                 Output->Hdr = OldHdr;
+                Output->Resolve[0] = OldResolve[0];
+                Output->Resolve[1] = OldResolve[1];
                 Output->Cluster = OldCluster;
                 RendererPipeline_UpdateDescriptors(Output);
                 Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
@@ -255,6 +322,8 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
 
         // Retire the snapshot: everything was idle since the wait above.
         RendererMemory_DestroyBuffer(&OldCluster.Lights);
+        RendererMemory_DestroyImage(&OldResolve[1]);
+        RendererMemory_DestroyImage(&OldResolve[0]);
         RendererMemory_DestroyImage(&OldHdr);
         RendererMemory_DestroyImage(&OldDepth);
         RendererMemory_DestroyImage(&OldNormal);
@@ -371,6 +440,10 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         {
                 Output->Recreate = true;
         }
+        // a mid-frame recreate (the out-of-date acquire above) invalidated the
+        // history after the uniforms were written: patch the TAA flag so the
+        // resolve copies instead of reading the fresh, empty image
+        ((RendererGpuFrame*)Frame->FrameUniform.Mapped)->TaaParams[1] = Output->HistoryValid ? 1.0f : 0.0f;
         ContainerArray_Clear(Output->Draws); // the buffer and the capacity stay
         Output->FrameBegun = true;
         Output->FrameValid = true;
@@ -420,6 +493,16 @@ Bool RendererOutput_EndFrame(RendererOutput* Output)
 
                 RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant and retire the acquire
         }
+        if (Success)
+        {
+                // the resolve just written becomes the next frame's history
+                Output->ResolveIndex = 1 - Output->ResolveIndex;
+                Output->HistoryValid = true;
+        }
+        else
+        {
+                Output->HistoryValid = false; // a failed frame left the history unreliable: the next resolve copies
+        }
         Output->Stats.DrawCalls = ContainerArray_GetCount(Output->Draws);
         Output->Stats.FrameCount = Success ? Output->Stats.FrameCount + 1 : Output->Stats.FrameCount;
         Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
@@ -443,6 +526,16 @@ Bool RendererOutput_SetVsync(RendererOutput* Output, Bool Vsync)
         return true;
 }
 
+Bool RendererOutput_SetAntiAliasing(RendererOutput* Output, Bool Enabled)
+{
+        if (!GlobalRenderer.Initialized || Output == NULL || Output->Swapchain == VK_NULL_HANDLE)
+        {
+                return false;
+        }
+        Output->AntiAliasing = Enabled; // the resolve runs either way: off stops the jitter and the history blend (a copy), on resumes them
+        return true;
+}
+
 Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out)
 {
         if (Output == NULL || Out == NULL)
@@ -460,7 +553,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
         VkCommandBuffer Command = Frame->Command;
         VkCommandBufferBeginInfo BeginInfo;
-        VkImageMemoryBarrier2 ImageBarriers[4];
+        VkImageMemoryBarrier2 ImageBarriers[6];
         VkBufferMemoryBarrier2 BufferBarriers[1];
         VkDependencyInfo Dependency;
         VkClearValue ClearValues[3];
@@ -528,9 +621,27 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[3].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         ImageBarriers[3].subresourceRange.levelCount = 1;
         ImageBarriers[3].subresourceRange.layerCount = 1;
+        // The resolve pair: the image this frame writes is fully overwritten
+        // (the UNDEFINED old layout discards the stale contents), while the
+        // history image keeps its contents - both barriers also order the
+        // previous, still in flight frames' TAA writes, history reads and
+        // composition reads of the ping-pong pair.
+        ImageBarriers[4] = ImageBarriers[3];
+        ImageBarriers[4].image = Output->Resolve[Output->ResolveIndex].Image;
+        ImageBarriers[5].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[5].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[5].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[5].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[5].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[5].oldLayout = Output->HistoryValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[5].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageBarriers[5].image = Output->Resolve[1 - Output->ResolveIndex].Image;
+        ImageBarriers[5].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[5].subresourceRange.levelCount = 1;
+        ImageBarriers[5].subresourceRange.layerCount = 1;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.imageMemoryBarrierCount = 4;
+        Dependency.imageMemoryBarrierCount = 6;
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
         // The host writes (uniforms, lights) stay in host-coherent mapped
@@ -733,7 +844,41 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 3);
         }
 
-        // (7) HDR to the composition pass
+        // (7) HDR to the TAA resolve (the jittered samples, read back with the
+        // matching jittered InvProj so the reconstructed view position is
+        // exact)
+        memset(ImageBarriers, 0, sizeof(ImageBarriers));
+        ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[0].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageBarriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageBarriers[0].image = Output->Hdr.Image;
+        ImageBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[0].subresourceRange.levelCount = 1;
+        ImageBarriers[0].subresourceRange.layerCount = 1;
+        memset(&Dependency, 0, sizeof(Dependency));
+        Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dependency.imageMemoryBarrierCount = 1;
+        Dependency.pImageMemoryBarriers = ImageBarriers;
+        Vk.CmdPipelineBarrier2(Command, &Dependency);
+
+        // (8) temporal antialiasing resolve: blends the reprojected history
+        // into the current HDR image (a copy while the antialiasing is off or
+        // the history is invalid)
+        Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipeline);
+        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
+        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipelineLayout, 1, 1, &Output->TaaSets[Output->ResolveIndex], 0, NULL);
+        Vk.CmdDispatch(Command, (Output->Width + 7) / 8, (Output->Height + 7) / 8, 1);
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
+        }
+
+        // (9) the resolved image to the composition pass
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -742,7 +887,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
         ImageBarriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         ImageBarriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ImageBarriers[0].image = Output->Hdr.Image;
+        ImageBarriers[0].image = Output->Resolve[Output->ResolveIndex].Image;
         ImageBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         ImageBarriers[0].subresourceRange.levelCount = 1;
         ImageBarriers[0].subresourceRange.layerCount = 1;
@@ -776,7 +921,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
                 return false;
         }
 
-        // (8) transition the swapchain image into its write layout, next to
+        // (10) transition the swapchain image into its write layout, next to
         // the only pass that touches it (src none, contents discarded): the
         // acquire semaphore wait of this submission orders it.
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
@@ -795,7 +940,8 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (9) composition: fullscreen triangle tone-mapped into the swapchain
+        // (11) composition: fullscreen triangle, the tone map selected by a
+        // push constant, into the swapchain image
         ClearValue.color.float32[0] = 0.0f;
         ClearValue.color.float32[1] = 0.0f;
         ClearValue.color.float32[2] = 0.0f;
@@ -828,16 +974,17 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         Vk.CmdSetViewport(Command, 0, 1, &Viewport);
         Vk.CmdSetScissor(Command, 0, 1, &Scissor);
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipeline);
-        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipelineLayout, 0, 1, &Output->CompositionSet, 0, NULL);
+        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipelineLayout, 0, 1, &Output->CompositionSets[Output->ResolveIndex], 0, NULL); // the image the resolve just wrote
+        Vk.CmdPushConstants(Command, Output->CompositionPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(U32), &Frame->ToneMap);
         Vk.CmdDraw(Command, 3, 1, 0, 0);
         Vk.CmdEndRendering(Command);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
         }
 
-        // (10) hand the swapchain image to the presentation engine
+        // (12) hand the swapchain image to the presentation engine
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;

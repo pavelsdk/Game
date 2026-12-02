@@ -251,6 +251,7 @@
     <None Include="Shaders\Source\GBuffer.frag" />
     <None Include="Shaders\Source\ClusterBinning.comp" />
     <None Include="Shaders\Source\Lighting.comp" />
+    <None Include="Shaders\Source\Taa.comp" />
     <None Include="Shaders\Source\Composition.vert" />
     <None Include="Shaders\Source\Composition.frag" />
     <None Include="ThirdParty\README.md" />

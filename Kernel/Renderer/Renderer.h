@@ -28,11 +28,20 @@
 
         Notes
         ================================================================================
-        - Frame pipeline: (1) G-buffer pass (albedo+metallic RGBA8, normal+roughness
-                        RGBA16F, D32 depth), (2) compute light binning into a 16x16x16-ish
+        - Frame pipeline: (1) G-buffer pass (albedo+metallic, normal+roughness,
+                        D32 depth), (2) compute light binning into a 16x16x16-ish
                         view-space cluster grid (boxes derived in the shader), (3) clustered
                         deferred lighting (GGX + Lambert) into an RGBA16F HDR image,
-                        (4) fullscreen ACES tone map into the swapchain image.
+                        (4) the temporal antialiasing resolve (a subpixel-jittered
+                        projection, depth reprojection and a neighborhood-clamped
+                        history blend; disabling it turns the pass into a copy),
+                        (5) fullscreen tone mapping (AgX by default - Blender's
+                        view transform - or ACES / linear) into the swapchain image.
+        - Lights are glTF / KHR_lights_punctual lights: a light's Intensity is
+                        candela (point / spot) and the falloff is window / d^2, the
+                        sun's color carries lux, so a scene authored and lit in
+                        Blender renders with comparable brightness (the tone map
+                        matches Blender's default view transform).
         - Lights cap at RENDERER_MAX_CLUSTER_LIGHTS per cluster and
                         RENDERER_MAX_LIGHTS per frame; overflows are silently dropped.
         - Vertices are 32 bytes (Position[3], Normal[3], Uv[2], all F32), indices U32.
@@ -247,8 +256,10 @@ typedef struct RendererCamera
         F32 FarZ; // > NearZ
 } RendererCamera;
 
-/* Point light in world space. Color is linear, Intensity scales it, Radius is
-* the light's reach (quadratic-ish windowed falloff). */
+/* Point light in world space. Color is linear, Intensity is candela (the
+* glTF / KHR_lights_punctual unit, what Blender's exporter writes for a
+* point or spot light), Radius is the light's range: the falloff is
+* (1 - (d/Radius)^4)^2 / d^2. */
 typedef struct RendererLight
 {
         F32 Position[3];
@@ -257,15 +268,25 @@ typedef struct RendererLight
         F32 Radius;
 } RendererLight;
 
+// Tone mapping of the composition pass (the view transform).
+enum
+{
+        RendererToneMapAgX = 0, // Blender's view transform (the 4.x default; matches the Blender preview)
+        RendererToneMapAces, // the ACES filmic approximation
+        RendererToneMapLinear // no tone mapping, a plain clamp
+};
+
 /* Directional "sun" plus ambient; the direction is the way the light travels
 * (from the scene towards the surfaces). Set AmbientColor to 0 for a pitch
-* black sky. SunColor scales like a light's color and intensity combined. */
+* black sky. SunColor scales like a light's color and intensity combined
+* (its magnitude is the sun's illuminance in lux, the glTF unit). */
 typedef struct RendererEnvironment
 {
         F32 SunDirection[3]; // does not need to be normalized
         F32 SunColor[3];
         F32 AmbientColor[3];
-        F32 Exposure; // linear exposure before tone mapping, 1 is neutral
+        F32 Exposure; // linear exposure before tone mapping, 1 is neutral (Blender's 0 EV)
+        U32 ToneMapping; // RendererToneMap*, out-of-range maps to AgX
 } RendererEnvironment;
 
 // Outputs (one swapchain per engine window)
@@ -275,6 +296,7 @@ typedef struct RendererOutputParams
         UiWindow* Window; // required, must stay alive until RendererOutput_Destroy
         U32 FramesInFlight; // 0 -> 2, clamped into [1, RENDERER_MAX_FRAMES]
         Bool Vsync; // FIFO present mode; false prefers MAILBOX when available
+        Bool AntiAliasing; // temporal antialiasing (subpixel jitter + history resolve)
 } RendererOutputParams;
 
 typedef struct RendererOutput RendererOutput;
@@ -316,6 +338,12 @@ Bool RendererOutput_EndFrame(RendererOutput* Output);
 * supports) at the next BeginFrame. Returns false for a NULL output. */
 Bool RendererOutput_SetVsync(RendererOutput* Output, Bool Vsync);
 
+/* Switch temporal antialiasing on or off at runtime (RendererOutputParams.
+* AntiAliasing picks the initial state). The resolve keeps running either way
+* (a pure copy while off), so toggling back on blends in seamlessly. Returns
+* false for a NULL output. */
+Bool RendererOutput_SetAntiAliasing(RendererOutput* Output, Bool Enabled);
+
 // Snapshot of the last completed frame (or the last skipped one). The GPU
 // timings come from timestamp queries and stay 0 on queues that cannot write
 // them; the smoothed values are exponentially averaged over ~10 frames.
@@ -333,6 +361,7 @@ typedef struct RendererStats
         F32 GpuGBufferMs; // GPU time of the last G-buffer pass
         F32 GpuBinningMs; // GPU time of the last light binning dispatch
         F32 GpuLightingMs; // GPU time of the last lighting dispatch
+        F32 GpuTaaMs; // GPU time of the last temporal antialiasing resolve
         F32 GpuCompositionMs; // GPU time of the last tone mapping pass
         U32 DrawCalls; // draws recorded by the last frame
         U32 LightCount; // lights accepted by the last frame

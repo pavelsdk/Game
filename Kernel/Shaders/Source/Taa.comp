@@ -1,0 +1,90 @@
+#version 450
+
+// Temporal antialiasing resolve: one invocation per pixel of the jittered HDR
+// image. The pixel's view position is reconstructed from depth and reprojected
+// into the previous frame's clip space (Frame.Reproject, unjittered), giving
+// the history sample position (plus the previous frame's jitter, where the
+// point actually landed in the history raster). The history color is clamped
+// into the current 3x3 neighborhood box (limits ghosting of moving geometry:
+// there are no per-object motion vectors yet, so the reprojection is exact for
+// static geometry and camera motion only) and blended with a fixed feedback.
+// TaaParams.x = 0 disables the history (the pass becomes a copy), y = 0 marks
+// it invalid (the first frame after a resize: the resolve buffer holds no
+// usable image).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform FrameData
+{
+        mat4 View;
+        mat4 Proj;
+        mat4 ViewProj;
+        mat4 InvProj;
+        vec4 ClusterGrid; // x,y,z: grid dims, w: cluster count
+        vec4 ClusterParams; // x: near, y: far, z: slice scale, w: unused
+        vec4 ViewPosition; // xyz in world space
+        vec4 Ambient; // rgb ambient color, w unused
+        vec4 SunDirection; // xyz view space, w unused
+        vec4 SunColor; // rgb, w unused
+        vec4 Params; // x: light count, y: exposure, z: width, w: height
+        mat4 Reproject; // view space to the previous frame's unjittered clip space
+        vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
+        vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
+} Frame;
+
+layout(set = 1, binding = 0) uniform sampler2D CurrentSampler; // this frame's HDR (jittered)
+layout(set = 1, binding = 1) uniform sampler2D HistorySampler; // the previous resolve
+layout(set = 1, binding = 2) uniform sampler2D DepthSampler;
+layout(set = 1, binding = 3, rgba16f) writeonly uniform image2D ResolveImage;
+
+void main()
+{
+        ivec2 Pixel = ivec2(gl_GlobalInvocationID.xy);
+        ivec2 Size = imageSize(ResolveImage);
+        if (Pixel.x >= Size.x || Pixel.y >= Size.y)
+        {
+                return;
+        }
+        vec3 Current = texelFetch(CurrentSampler, Pixel, 0).rgb;
+        float Depth = texelFetch(DepthSampler, Pixel, 0).r;
+        vec3 Result = Current;
+
+        // The sky (and a disabled or missing history) resolves to the current
+        // color: the sky carries no depth to reproject and the history buffer
+        // holds nothing usable before the first completed frame.
+        if (Frame.TaaParams.x > 0.0 && Frame.TaaParams.y > 0.0 && Depth < 1.0)
+        {
+                vec2 Texel = 1.0 / vec2(Size);
+                vec2 Uv = (vec2(Pixel) + 0.5) * Texel;
+                vec4 Clip = vec4(Uv * 2.0 - 1.0, Depth, 1.0);
+                vec4 ViewPosition = Frame.InvProj * Clip; // the jittered inverse removes the jitter
+                vec4 PrevClip = Frame.Reproject * vec4(ViewPosition.xyz / ViewPosition.w, 1.0);
+                if (PrevClip.w > 0.0)
+                {
+                        vec2 PrevUv = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5 + Frame.Jitter.zw * Texel;
+                        if (PrevUv.x >= 0.0 && PrevUv.x <= 1.0 && PrevUv.y >= 0.0 && PrevUv.y <= 1.0)
+                        {
+                                vec3 Min = Current;
+                                vec3 Max = Current;
+
+                                for (int Y = -1; Y <= 1; ++Y)
+                                {
+                                        for (int X = -1; X <= 1; ++X)
+                                        {
+                                                if (X == 0 && Y == 0)
+                                                {
+                                                        continue;
+                                                }
+                                                ivec2 Neighbor = clamp(Pixel + ivec2(X, Y), ivec2(0), Size - ivec2(1));
+                                                vec3 Color = texelFetch(CurrentSampler, Neighbor, 0).rgb;
+                                                Min = min(Min, Color);
+                                                Max = max(Max, Color);
+                                        }
+                                }
+                                vec3 History = clamp(texture(HistorySampler, PrevUv).rgb, Min, Max);
+                                Result = mix(Current, History, Frame.TaaParams.x);
+                        }
+                }
+        }
+        imageStore(ResolveImage, Pixel, vec4(Result, 1.0));
+}

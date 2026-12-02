@@ -20,8 +20,9 @@
 #include <math.h>
 
 // Timestamps written per frame slot: frame start, after the G-buffer pass,
-// after light binning, after lighting, after composition.
-#define RENDERER_TIMESTAMP_QUERIES 5
+// after light binning, after lighting, after the TAA resolve, after
+// composition.
+#define RENDERER_TIMESTAMP_QUERIES 6
 
 // Bounded surface format enumeration; a surface with more formats than this
 // is scanned truncated (the bounded query returns VK_INCOMPLETE).
@@ -200,6 +201,9 @@ typedef struct RendererGpuFrame
         F32 SunDirection[4]; // xyz view space, w unused
         F32 SunColor[4]; // rgb, w unused
         F32 Params[4]; // x: light count, y: exposure, z: output width, w: output height
+        F32 Reproject[16]; // view space to the previous frame's unjittered clip space (the TAA reprojection)
+        F32 Jitter[4]; // x,y: current subpixel jitter, z,w: previous (texels; 0 without antialiasing)
+        F32 TaaParams[4]; // x: history feedback (0 disables), y: history valid, z,w unused
 } RendererGpuFrame;
 
 typedef struct RendererGpuLight
@@ -241,13 +245,14 @@ typedef struct RendererTexture
 
 typedef struct RendererFrame
 {
-        VkCommandBuffer Command; // G-buffer, binning and lighting: never waits on the acquire
+        VkCommandBuffer Command; // G-buffer, binning, lighting and the TAA resolve: never waits on the acquire
         VkCommandBuffer CompositionCommand; // swapchain transition and composition: waits on the acquire
         VkFence Fence;
         VkSemaphore AcquireSemaphore;
         VkDescriptorSet FrameSet; // set 0 of the frame uniform
         RendererBuffer FrameUniform; // mapped
         RendererBuffer LightBuffer; // mapped
+        U32 ToneMap; // RendererToneMap* of this frame, pushed to the composition
         Bool TimestampsWritten; // false until the slot's command buffer (which resets and writes its queries) has been submitted at least once
 } RendererFrame;
 
@@ -313,20 +318,30 @@ struct RendererOutput
         RendererImage Normal;
         RendererImage Depth;
         RendererImage Hdr;
+        RendererImage Resolve[2]; // the TAA ping-pong: ResolveIndex is written, the other is the history
+        U32 ResolveIndex; // the resolve image of the current frame; flipped at EndFrame
+        Bool AntiAliasing; // TAA on: subpixel jitter + history blend (off: the resolve becomes a copy)
+        Bool HistoryValid; // a resolved frame exists for the current size (false after a resize)
+        F32 PrevViewProj[16]; // the previous frame's unjittered ViewProj (the reprojection base)
+        F32 PrevJitter[2]; // the previous frame's jitter, in texels
         VkSampler PointSampler;
         VkSampler LinearSampler;
         VkDescriptorSetLayout FrameSetLayout; // set 0: frame uniform
         VkDescriptorSetLayout ComputeSetLayout; // set 1: g-buffer, lights, clusters, hdr
-        VkDescriptorSetLayout CompositionSetLayout; // set 0: hdr sampler
+        VkDescriptorSetLayout TaaSetLayout; // set 1 of the resolve: hdr, history, depth, resolve
+        VkDescriptorSetLayout CompositionSetLayout; // set 0: resolve sampler
         VkDescriptorPool DescriptorPool;
         VkDescriptorSet ComputeSets[RENDERER_MAX_FRAMES]; // set 1 per frame (lights binding differs)
-        VkDescriptorSet CompositionSet;
+        VkDescriptorSet TaaSets[2]; // parity of the resolve: 0 writes Resolve[0], 1 writes Resolve[1]
+        VkDescriptorSet CompositionSets[2]; // parity of the resolve: samples the just-resolved image
         VkPipelineLayout GBufferPipelineLayout;
         VkPipelineLayout LightingPipelineLayout;
+        VkPipelineLayout TaaPipelineLayout;
         VkPipelineLayout CompositionPipelineLayout;
         VkPipeline GBufferPipelines[SHADER_MAX_VARIANTS]; // one per compiled G-buffer variant
         VkPipeline BinningPipeline;
         VkPipeline LightingPipeline;
+        VkPipeline TaaPipeline;
         VkPipeline CompositionPipeline;
         VkCommandPool CommandPool;
         U32 FrameSlotCount; // frames in flight
@@ -506,9 +521,9 @@ void RendererCluster_Destroy(RendererOutput* Output);
 
 // RendererFrame.c
 
-/* Record the G-buffer pass, the light binning and the lighting into the
- * frame's command buffer. Returns false when recording fails (the frame is
- * not submitted then). */
+/* Record the G-buffer pass, the light binning, the lighting and the TAA
+ * resolve into the frame's command buffer. Returns false when recording
+ * fails (the frame is not submitted then). */
 Bool RendererFrame_Record(RendererOutput* Output);
 
 /* Record the swapchain transition and the composition into the frame's

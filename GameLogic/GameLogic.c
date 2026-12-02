@@ -69,10 +69,11 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->SunColor[0] = 0.25f;
         Environment->SunColor[1] = 0.23f;
         Environment->SunColor[2] = 0.2f;
-        Environment->AmbientColor[0] = 0.03f;
+        Environment->AmbientColor[0] = 0.03f; // a rough stand-in for Blender's world lighting (glTF carries no environment)
         Environment->AmbientColor[1] = 0.03f;
         Environment->AmbientColor[2] = 0.04f;
-        Environment->Exposure = 1.1f;
+        Environment->Exposure = 1.0f; // Blender's default exposure (0 EV): the tone map below matches the viewport
+        Environment->ToneMapping = RendererToneMapAgX; // Blender 4.x's default view transform
         DevTools_Reset();
         Scenes_RegisterLogic("StartGame", GameLogicStartGame, NULL);
         Scenes_RegisterLogic("MainMenu", GameLogicMainMenu, NULL);

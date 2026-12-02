@@ -284,6 +284,10 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
                 || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage(&Output->Resolve[0], Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage(&Output->Resolve[1], Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
         {
                 RendererSwapchain_DestroyTargets(Output);
@@ -293,6 +297,9 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer normal + roughness");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Resolve[0].Image, "taa resolve 0");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Resolve[1].Image, "taa resolve 1");
+        Output->HistoryValid = false; // the new size has no resolved frame yet
 
         if (!RendererCluster_Create(Output))
         {
@@ -311,6 +318,8 @@ void RendererSwapchain_DestroyTargets(RendererOutput* Output)
         U32 I;
 
         RendererCluster_Destroy(Output);
+        RendererMemory_DestroyImage(&Output->Resolve[1]);
+        RendererMemory_DestroyImage(&Output->Resolve[0]);
         RendererMemory_DestroyImage(&Output->Hdr);
         RendererMemory_DestroyImage(&Output->Depth);
         RendererMemory_DestroyImage(&Output->Normal);
@@ -377,6 +386,7 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                 Output->FrameSlotCount = 1;
         }
         Output->PresentModeHasVsync = Params->Vsync;
+        Output->AntiAliasing = Params->AntiAliasing; // the resolve runs either way; off turns it into a copy
         Output->Width = (U32)WindowWidth;
         Output->Height = (U32)WindowHeight;
 

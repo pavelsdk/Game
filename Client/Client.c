@@ -35,6 +35,7 @@ typedef struct ClientSettings
         U32 WindowVsync; // the output presents with FIFO vsync
         U32 RendererDebug; // Renderer section: validation layer and debug messenger
         U32 FramesInFlight; // swapchain frame slots
+        U32 AntiAliasing; // temporal antialiasing (subpixel jitter + history resolve)
 } ClientSettings;
 
 static ClientSettings ClientVideo;
@@ -55,6 +56,7 @@ static void ClientRegisterSettings()
         ClientVideo.WindowVsync = Settings_RegisterBool("Video", "Vsync", true);
         ClientVideo.RendererDebug = Settings_RegisterBool("Renderer", "Debug", true);
         ClientVideo.FramesInFlight = Settings_RegisterInt("Renderer", "FramesInFlight", CLIENT_FRAMES_IN_FLIGHT_DEFAULT);
+        ClientVideo.AntiAliasing = Settings_RegisterBool("Renderer", "AntiAliasing", true);
 }
 
 // Full path of a game root sub path; a missing executable directory keeps
@@ -361,6 +363,7 @@ int main()
         OutputParams.Window = Window;
         OutputParams.FramesInFlight = (U32)Settings_GetInt(ClientVideo.FramesInFlight); // the renderer clamps it into [1, RENDERER_MAX_FRAMES]
         OutputParams.Vsync = Settings_GetBool(ClientVideo.WindowVsync);
+        OutputParams.AntiAliasing = Settings_GetBool(ClientVideo.AntiAliasing); // the TAA resolve runs either way, this toggles jitter + history
         Output = RendererOutput_Create(&OutputParams);
         if (Output == NULL)
         {

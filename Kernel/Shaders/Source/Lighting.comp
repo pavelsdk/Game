@@ -2,7 +2,11 @@
 
 // Clustered deferred lighting: one invocation per pixel, reconstructs the
 // view position from depth, evaluates the lights of the pixel's cluster
-// (GGX + Lambert) plus the sun, and writes the HDR color.
+// (GGX + Lambert) plus the sun, and writes the HDR color. The point light
+// falloff follows KHR_lights_punctual: the intensity is candela, the energy
+// falls off with the squared distance and a quartic window fades the light
+// to zero at its range (the units and falloff of Blender's point lights, so
+// a scene lit in Blender renders with comparable brightness).
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -18,7 +22,10 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 Ambient; // rgb ambient color, w unused
         vec4 SunDirection; // xyz view space, w unused
         vec4 SunColor; // rgb, w unused
-        vec4 Params; // x: light count, y: exposure, z,w unused
+        vec4 Params; // x: light count, y: exposure, z: width, w: height
+        mat4 Reproject; // view space to the previous frame's unjittered clip space
+        vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
+        vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
 } Frame;
 
 struct Light
@@ -122,8 +129,9 @@ void main()
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        float Window = clamp(1.0 - Distance / PositionRadius.w, 0.0, 1.0);
-                        float Attenuation = Window * Window / (Distance * Distance + 1.0);
+                        // glTF attenuation: (1 - (d/range)^4)^2 / d^2
+                        float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
+                        float Attenuation = Window * Window / (Distance * Distance);
                         Color += Shade(Albedo, Metallic, Roughness, Normal, View, Direction,
                                 ColorIntensity.rgb * ColorIntensity.w * Attenuation);
                 }

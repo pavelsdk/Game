@@ -779,6 +779,9 @@
     <None Include="Shaders\Source\Lighting.comp">
       <Filter>Shaders\Source</Filter>
     </None>
+    <None Include="Shaders\Source\Taa.comp">
+      <Filter>Shaders\Source</Filter>
+    </None>
     <None Include="Shaders\Source\Composition.vert">
       <Filter>Shaders\Source</Filter>
     </None>
