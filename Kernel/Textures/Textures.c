@@ -1,0 +1,358 @@
+/*
+        Textures.c - the texture store (see Textures.h).
+*/
+
+#include "Textures.h"
+
+#include "../Hash/Hash.h"
+#include "../Containers/Containers.h"
+#include "../Utils/Utils.h"
+
+#include <string.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "../ThirdParty/Stb/stb_image.h"
+
+// The largest name copied into a record (NUL included).
+#define TEXTURES_NAME_CHARS 64
+
+typedef struct TextureRecord
+{
+        U32 ReferenceCount;
+        U64 ContentHash; // of the decoded RGBA8 bytes
+        Bool Srgb;
+        RendererTextureHandle RendererTexture;
+        TextureSampler Sampler;
+        C8 Name[TEXTURES_NAME_CHARS];
+} TextureRecord;
+
+typedef struct TexturesState
+{
+        Bool Initialized;
+        MemoryGp* Gp;
+        HandlePool* Records; // TextureRecord objects, generational TextureHandle
+        ContainerMap* ByContent; // content key -> TextureHandle
+        ContainerArray* LiveRecords; // TextureHandle elements (a released slot holds TEXTURE_INVALID, reused by the next create)
+        U32 LiveCount; // records with a reference (the live entries of LiveRecords)
+        U32 ReferenceTotal; // sum of every record's reference count
+} TexturesState;
+
+static TexturesState GlobalTextures;
+
+// Lifetime
+
+Bool Textures_Initialize(const TexturesParams* Params)
+{
+        MemoryGpParams GpParams;
+
+        if (GlobalTextures.Initialized)
+        {
+                return true;
+        }
+        if (!Memory_IsInitialized())
+        {
+                return false;
+        }
+        memset(&GlobalTextures, 0, sizeof(GlobalTextures));
+        memset(&GpParams, 0, sizeof(GpParams));
+        GpParams.Name = Params && Params->Name ? Params->Name : "textures";
+        GlobalTextures.Gp = MemoryGp_Create(&GpParams);
+        GlobalTextures.Records = HandlePool_Create(GlobalTextures.Gp, (ISize)sizeof(TextureRecord), 16, MemoryTagAssets);
+        GlobalTextures.ByContent = ContainerMap_Create(GlobalTextures.Gp, sizeof(TextureHandle), 64, MemoryTagAssets);
+        GlobalTextures.LiveRecords = ContainerArray_Create(GlobalTextures.Gp, sizeof(TextureHandle), MemoryTagAssets);
+        if (GlobalTextures.Gp == NULL || GlobalTextures.Records == NULL || GlobalTextures.ByContent == NULL || GlobalTextures.LiveRecords == NULL)
+        {
+                Textures_Shutdown();
+                return false;
+        }
+        GlobalTextures.Initialized = true;
+        return true;
+}
+
+void Textures_Shutdown()
+{
+        TextureHandle* Live;
+        U32 Count;
+        U32 I;
+
+        if (GlobalTextures.LiveRecords != NULL)
+        {
+                Live = (TextureHandle*)ContainerArray_GetBuffer(GlobalTextures.LiveRecords);
+                Count = ContainerArray_GetCount(GlobalTextures.LiveRecords);
+                for (I = 0; I < Count; ++I)
+                {
+                        TextureRecord* Record = (TextureRecord*)HandlePool_Resolve(GlobalTextures.Records, Live[I]);
+
+                        if (Record != NULL && Record->RendererTexture != RENDERER_TEXTURE_INVALID)
+                        {
+                                RendererTexture_Destroy(Record->RendererTexture); // deferred retire inside the renderer
+                                Record->RendererTexture = RENDERER_TEXTURE_INVALID;
+                        }
+                }
+        }
+        HandlePool_Destroy(GlobalTextures.Records);
+        ContainerMap_Destroy(GlobalTextures.ByContent);
+        ContainerArray_Destroy(GlobalTextures.LiveRecords);
+        if (GlobalTextures.Gp != NULL)
+        {
+                MemoryGp_Destroy(GlobalTextures.Gp);
+        }
+        memset(&GlobalTextures, 0, sizeof(GlobalTextures));
+}
+
+Bool Textures_IsInitialized()
+{
+        return GlobalTextures.Initialized;
+}
+
+// Decode (worker thread safe)
+
+Bool Textures_Decode(const void* SourceData, ISize SourceSize, TexturePixels* OutPixels)
+{
+        ISize Bytes;
+        U8* Pixels;
+        int Width;
+        int Height;
+        int Channels;
+
+        if (OutPixels == NULL)
+        {
+                return false;
+        }
+        memset(OutPixels, 0, sizeof(*OutPixels));
+        if (SourceData == NULL || SourceSize <= 0 || !GlobalTextures.Initialized)
+        {
+                return false;
+        }
+        // stb_image's scratch allocations are CRT internal and balanced before
+        // the call returns; the long-lived pixel buffer below is the only
+        // allocation that outlives the decode, so it goes through the module gp
+        Pixels = (U8*)stbi_load_from_memory((const stbi_uc*)SourceData, (int)SourceSize, &Width, &Height, &Channels, 4);
+        if (Pixels == NULL || Width <= 0 || Height <= 0)
+        {
+                return false;
+        }
+        Bytes = (ISize)Width * Height * 4;
+        OutPixels->Data = (U8*)MemoryGp_Alloc(GlobalTextures.Gp, Bytes, MemoryTagAssets);
+        if (OutPixels->Data == NULL)
+        {
+                STBI_FREE(Pixels);
+                return false;
+        }
+        memcpy(OutPixels->Data, Pixels, (USize)Bytes);
+        STBI_FREE(Pixels);
+        OutPixels->Width = (U32)Width;
+        OutPixels->Height = (U32)Height;
+        OutPixels->ContentHash = Hash_Data64(OutPixels->Data, Bytes);
+        return true;
+}
+
+void Textures_FreePixels(TexturePixels* Pixels)
+{
+        if (Pixels == NULL || Pixels->Data == NULL)
+        {
+                return;
+        }
+        MemoryGp_Free(GlobalTextures.Gp, Pixels->Data);
+        memset(Pixels, 0, sizeof(*Pixels));
+}
+
+// Records (main thread only)
+
+/* The content key of a decode: the pixel hash, the color space role and
+ * the sampler shape (the same pixels with another wrap or filter mode are a
+ * distinct renderer texture). */
+static U64 Textures_ContentKey(U64 ContentHash, Bool Srgb, const TextureSampler* Sampler)
+{
+        U64 Fields[4];
+
+        Fields[0] = ContentHash;
+        Fields[1] = Srgb ? 1 : 0;
+        Fields[2] = ((U64)Sampler->NearestFilter << 32) | (U64)Sampler->AddressModeU;
+        Fields[3] = (U64)Sampler->AddressModeV;
+        return Hash_Data64(Fields, sizeof(Fields));
+}
+
+/* The live-record slot of a fresh create: a released slot when one exists,
+ * a pushed one otherwise. Returns -1 when the slot cannot be found. */
+static I32 Textures_FindFreeSlot()
+{
+        TextureHandle* Live = (TextureHandle*)ContainerArray_GetBuffer(GlobalTextures.LiveRecords);
+        U32 Count = ContainerArray_GetCount(GlobalTextures.LiveRecords);
+        U32 I;
+
+        for (I = 0; I < Count; ++I)
+        {
+                if (Live[I] == TEXTURE_INVALID)
+                {
+                        return (ISize)I;
+                }
+        }
+        return -1;
+}
+
+TextureHandle Textures_Create(const TextureParams* Params)
+{
+        TextureRecord* Record;
+        TextureHandle Handle;
+        TextureHandle Existing;
+        U64 Key;
+        RendererTextureParams RendererArguments;
+        ISize Slot;
+
+        if (!GlobalTextures.Initialized || Params == NULL || Params->Pixels.Data == NULL
+                || Params->Pixels.Width == 0 || Params->Pixels.Height == 0 || !Renderer_IsInitialized())
+        {
+                return TEXTURE_INVALID;
+        }
+        Key = Textures_ContentKey(Params->Pixels.ContentHash, Params->Srgb, &Params->Sampler);
+        if (Key != 0)
+        {
+                Existing = TEXTURE_INVALID;
+                TextureHandle* Mapped = (TextureHandle*)ContainerMap_Find(GlobalTextures.ByContent, Key);
+                if (Mapped != NULL)
+                {
+                        Existing = *Mapped;
+                }
+                Record = (TextureRecord*)HandlePool_Resolve(GlobalTextures.Records, Existing);
+                if (Record != NULL && Record->ContentHash == Params->Pixels.ContentHash && Record->Srgb == Params->Srgb
+                        && Record->Sampler.NearestFilter == Params->Sampler.NearestFilter
+                        && Record->Sampler.AddressModeU == Params->Sampler.AddressModeU
+                        && Record->Sampler.AddressModeV == Params->Sampler.AddressModeV)
+                {
+                        ++Record->ReferenceCount;
+                        ++GlobalTextures.ReferenceTotal;
+                        return Existing;
+                }
+                // a genuine hash collision (different content, same key): fall
+                // through to a fresh record without touching the map entry
+        }
+        memset(&RendererArguments, 0, sizeof(RendererArguments));
+        RendererArguments.Pixels = Params->Pixels.Data;
+        RendererArguments.Width = Params->Pixels.Width;
+        RendererArguments.Height = Params->Pixels.Height;
+        RendererArguments.Srgb = Params->Srgb;
+        RendererArguments.Mipmaps = Params->Mipmaps;
+        RendererArguments.NearestFilter = Params->Sampler.NearestFilter;
+        RendererArguments.AddressModeU = Params->Sampler.AddressModeU;
+        RendererArguments.AddressModeV = Params->Sampler.AddressModeV;
+        Record = (TextureRecord*)HandlePool_Acquire(GlobalTextures.Records, &Handle);
+        if (Record == NULL)
+        {
+                return TEXTURE_INVALID;
+        }
+        Record->RendererTexture = RendererTexture_Create(&RendererArguments);
+        if (Record->RendererTexture == RENDERER_TEXTURE_INVALID)
+        {
+                HandlePool_Release(GlobalTextures.Records, Handle);
+                return TEXTURE_INVALID;
+        }
+        Record->ReferenceCount = 1;
+        Record->ContentHash = Params->Pixels.ContentHash;
+        Record->Srgb = Params->Srgb;
+        Record->Sampler = Params->Sampler;
+        Utils_CopyString(Record->Name, Params->Name != NULL ? Params->Name : "", (ISize)sizeof(Record->Name));
+        Slot = Textures_FindFreeSlot();
+        if (Slot >= 0)
+        {
+                *(TextureHandle*)ContainerArray_Get(GlobalTextures.LiveRecords, (U32)Slot) = Handle;
+        }
+        else if (ContainerArray_Push(GlobalTextures.LiveRecords, &Handle) == NULL)
+        {
+                RendererTexture_Destroy(Record->RendererTexture);
+                HandlePool_Release(GlobalTextures.Records, Handle);
+                return TEXTURE_INVALID;
+        }
+        if (Key != 0)
+        {
+                ContainerMap_Insert(GlobalTextures.ByContent, Key, &Handle);
+        }
+        ++GlobalTextures.LiveCount;
+        ++GlobalTextures.ReferenceTotal;
+        return Handle;
+}
+
+TextureHandle Textures_Retain(TextureHandle Texture)
+{
+        TextureRecord* Record = (TextureRecord*)HandlePool_Resolve(GlobalTextures.Records, Texture);
+
+        if (Record == NULL)
+        {
+                return TEXTURE_INVALID;
+        }
+        ++Record->ReferenceCount;
+        ++GlobalTextures.ReferenceTotal;
+        return Texture;
+}
+
+void Textures_Release(TextureHandle Texture)
+{
+        TextureRecord* Record = (TextureRecord*)HandlePool_Resolve(GlobalTextures.Records, Texture);
+        U64 Key;
+
+        if (Record == NULL)
+        {
+                return;
+        }
+        if (Record->ReferenceCount > 1)
+        {
+                --Record->ReferenceCount;
+                --GlobalTextures.ReferenceTotal;
+                return;
+        }
+        Key = Textures_ContentKey(Record->ContentHash, Record->Srgb, &Record->Sampler);
+        if (Key != 0)
+        {
+                ContainerMap_Remove(GlobalTextures.ByContent, Key);
+        }
+        RendererTexture_Destroy(Record->RendererTexture); // deferred retire inside the renderer
+        {
+                TextureHandle* Live = (TextureHandle*)ContainerArray_GetBuffer(GlobalTextures.LiveRecords);
+                U32 Count = ContainerArray_GetCount(GlobalTextures.LiveRecords);
+                U32 I;
+
+                for (I = 0; I < Count; ++I)
+                {
+                        if (Live[I] == Texture)
+                        {
+                                Live[I] = TEXTURE_INVALID; // a tombstone the next create reuses
+                                break;
+                        }
+                }
+        }
+        HandlePool_Release(GlobalTextures.Records, Texture);
+        --GlobalTextures.LiveCount;
+        --GlobalTextures.ReferenceTotal;
+}
+
+RendererTextureHandle Textures_GetRendererTexture(TextureHandle Texture)
+{
+        TextureRecord* Record = (TextureRecord*)HandlePool_Resolve(GlobalTextures.Records, Texture);
+
+        if (Record == NULL)
+        {
+                return RENDERER_TEXTURE_INVALID;
+        }
+        return Record->RendererTexture;
+}
+
+STR Textures_GetName(TextureHandle Texture)
+{
+        TextureRecord* Record = (TextureRecord*)HandlePool_Resolve(GlobalTextures.Records, Texture);
+
+        if (Record == NULL)
+        {
+                return NULL;
+        }
+        return Record->Name;
+}
+
+void Textures_GetStats(TexturesStats* Out)
+{
+        if (Out == NULL)
+        {
+                return;
+        }
+        Out->TextureCount = GlobalTextures.Initialized ? GlobalTextures.LiveCount : 0;
+        Out->ReferenceCount = GlobalTextures.Initialized ? GlobalTextures.ReferenceTotal : 0;
+}

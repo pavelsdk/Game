@@ -26,6 +26,9 @@
     <ClInclude Include="Memory\MemoryInternal.h" />
     <ClInclude Include="Threading\Threading.h" />
     <ClInclude Include="Jobs\Jobs.h" />
+    <ClInclude Include="Textures\Textures.h" />
+    <ClInclude Include="Materials\Materials.h" />
+    <ClInclude Include="Gltf\Gltf.h" />
     <ClInclude Include="Utils\Types.h" />
     <ClInclude Include="Utils\Utils.h" />
     <ClInclude Include="Utils\Math.h" />
@@ -49,6 +52,7 @@
     <ClInclude Include="ThirdParty\Stb\stb_ds.h" />
     <ClInclude Include="ThirdParty\Stb\stb_sprintf.h" />
     <ClInclude Include="ThirdParty\Json\json.h" />
+    <ClInclude Include="ThirdParty\Cgltf\cgltf.h" />
     <ClInclude Include="ThirdParty\Utf8\utf8.h" />
     <ClInclude Include="ThirdParty\Utest\utest.h" />
     <ClInclude Include="ThirdParty\Miniz\miniz.h" />
@@ -253,6 +257,7 @@
     <None Include="ThirdParty\Stb\LICENSE_STB_IMAGE_RESIZE" />
     <None Include="ThirdParty\Stb\LICENSE_STB_SPRINTF" />
     <None Include="ThirdParty\Json\LICENSE" />
+    <None Include="ThirdParty\Cgltf\LICENSE" />
     <None Include="ThirdParty\Utf8\LICENSE" />
     <None Include="ThirdParty\Utest\LICENSE" />
     <None Include="ThirdParty\Miniz\LICENSE" />
@@ -278,6 +283,9 @@
     <ClCompile Include="Memory\MemorySlab.c" />
     <ClCompile Include="Threading\Threading.c" />
     <ClCompile Include="Jobs\Jobs.c" />
+    <ClCompile Include="Textures\Textures.c" />
+    <ClCompile Include="Materials\Materials.c" />
+    <ClCompile Include="Gltf\Gltf.c" />
     <ClCompile Include="UI\UI.c" />
     <ClCompile Include="Renderer\RendererCore.c" />
     <ClCompile Include="Renderer\RendererDispatch.c" />

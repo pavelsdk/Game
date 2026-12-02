@@ -1,6 +1,8 @@
 {
     "Flags": [
-        "AlphaTest"
+        "AlphaTest",
+        "Textures",
+        "DoubleSided"
     ],
     "Shaders": [
         {
@@ -9,7 +11,13 @@
             "Fragment": "GBuffer.frag",
             "Variants": [
                 "",
-                "AlphaTest"
+                "AlphaTest",
+                "Textures",
+                "Textures AlphaTest",
+                "DoubleSided",
+                "DoubleSided AlphaTest",
+                "DoubleSided Textures",
+                "DoubleSided Textures AlphaTest"
             ]
         },
         {

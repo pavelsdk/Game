@@ -598,14 +598,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 {
                         const RendererDraw* Draw = &Draws[I];
                         const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
-                        F32 PushConstants[24]; // model matrix, base color, material params
+                        F32 PushConstants[24]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff)
                         VkDeviceSize Offset = 0;
 
                         if (Mesh == NULL)
                         {
                                 continue; // the handle went stale (a destroy after the draw was queued): skip the draw
                         }
-                        if ((Mesh->Flags & ShaderFlagAlphaTest) != 0 && Mesh->Alpha < 0.5f)
+                        if ((Mesh->Flags & ShaderFlagAlphaTest) != 0 && Mesh->Alpha < Mesh->AlphaCutoff)
                         {
                                 continue; // the per-mesh alpha test would discard every fragment: skip the whole draw
                         }
@@ -621,9 +621,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         PushConstants[19] = Mesh->Alpha;
                         PushConstants[20] = Mesh->Roughness;
                         PushConstants[21] = Mesh->Metallic;
-                        PushConstants[22] = 0.0f;
-                        PushConstants[23] = 0.0f;
+                        PushConstants[22] = Mesh->NormalScale;
+                        PushConstants[23] = Mesh->AlphaCutoff;
                         Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 24, PushConstants);
+                        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Mesh->MaterialSet, 0, NULL);
                         Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
                         Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
                         Vk.CmdDrawIndexed(Command, Mesh->IndexCount, 1, 0, 0, 0);

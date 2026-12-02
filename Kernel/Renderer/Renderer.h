@@ -13,8 +13,9 @@
                         is only needed before RendererOutput_Create (outputs bind to live windows).
         - The whole module is main thread only: initialize, create/destroy meshes
                         and outputs, and run the frame functions from the initializing thread.
-        - Every mesh and every output must be destroyed before Renderer_Shutdown();
-                        survivors are leaked to the memory module's shutdown report.
+        - Every mesh, every texture and every output must be destroyed before
+                        Renderer_Shutdown(); survivors are leaked to the memory module's
+                        shutdown report.
         - One frame is: RendererOutput_BeginFrame, any number of DrawMesh calls,
                         then RendererOutput_EndFrame. A missing EndFrame (or a second one) is
                         undefined, like a double free. Camera and lights are copied at BeginFrame.
@@ -40,6 +41,15 @@
                         (a destroyed mesh's handle goes stale: draws and destroys with it
                         are ignored) and RendererMesh_Destroy retires the buffers a few
                         frames later without stalling the device.
+        - Textures are RGBA8 (an sRGB or a linear view) with an optional mip
+                        chain, uploaded through the same blocking staging path; the
+                        textured G-buffer variants sample the base color (sRGB), the
+                        normal map (a derivative TBN, no tangent attribute needed) and
+                        the glTF metallic-roughness packing (g roughness, b metallic).
+                        The renderer owns no image decoding: hand it decoded pixels.
+                        Textures follow the mesh shape (generational handles, deferred
+                        retire) and must outlive every mesh whose material set binds
+                        them.
         - vulkan-1.dll is resolved dynamically; nothing links vulkan-1.lib.
         - RendererOutput_BeginFrame handles resizing (recreates swapchain, targets
                         and cluster storage only) and minimization (skips frames); a failed
@@ -140,6 +150,15 @@ typedef struct RendererAdapter
 
 void Renderer_GetAdapter(RendererAdapter* Out);
 
+/* Generational texture handle, the same shape as the mesh handle:
+* RENDERER_TEXTURE_INVALID after a failed create; a stale handle is ignored
+* by every function instead of referencing a freed texture. Defined here
+* because RendererMeshParams carries texture references. */
+typedef U64 RendererTextureHandle;
+
+// The invalid texture handle: a failed create or an unknown / stale reference.
+#define RENDERER_TEXTURE_INVALID 0
+
 // Meshes (device-local vertex/index buffers plus inline material values)
 
 typedef struct RendererMeshParams
@@ -153,6 +172,12 @@ typedef struct RendererMeshParams
         F32 Metallic; // 0..1, clamped, default 0 when zero
         ShaderFlags Flags; // ShaderFlag* bits; masked to the flags the G-buffer shader supports
         F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
+        RendererTextureHandle BaseColorTexture; // optional, sRGB view; its presence selects the textured variants
+        RendererTextureHandle NormalTexture; // optional, UNORM, tangent space (glTF / Blender packing)
+        RendererTextureHandle MetallicRoughnessTexture; // optional, UNORM: g roughness * Roughness, b metallic * Metallic
+        F32 NormalScale; // normal map strength of the textured variants, 0 -> 1
+        F32 AlphaCutoff; // alpha test threshold of the AlphaTest variants, 0 -> 0.5
+        Bool DoubleSided; // the DoubleSided variants cull nothing and flip back-face normals (Blender's Backface Culling off)
 } RendererMeshParams;
 
 /* Generational mesh handle (index and generation packed into one U64, the
@@ -174,6 +199,40 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params);
 /* Retire the buffers (a few frames later, without stalling the device) and
 * release the handle. A stale or unknown handle is ignored. */
 void RendererMesh_Destroy(RendererMeshHandle Mesh);
+
+// Textures (device-local RGBA8 images sampled by the textured G-buffer variants)
+
+// Wrap modes of a texture (the glTF sampler semantics, Blender's exporter defaults to repeat).
+enum
+{
+        RendererTextureAddressRepeat = 0, // tile the texture (the default and the glTF fallback)
+        RendererTextureAddressClampToEdge = 1, // clamp to the edge texels
+        RendererTextureAddressMirroredRepeat = 2 // tile mirrored
+};
+
+typedef struct RendererTextureParams
+{
+        const U8* Pixels; // required, Width * Height * 4 bytes RGBA8, row-major, top row first (the stb_image / glTF order)
+        U32 Width; // required, > 0
+        U32 Height; // required, > 0
+        Bool Srgb; // the view decodes sRGB (color data); false keeps raw UNORM (non-color data)
+        Bool Mipmaps; // generate the full mip chain (linear filtered blits)
+        Bool NearestFilter; // point sampling (pixel art); linear otherwise
+        U32 AddressModeU; // RendererTextureAddress*, out-of-range maps to repeat
+        U32 AddressModeV;
+} RendererTextureParams;
+
+/* Upload the pixels (a synchronous staging copy that blocks until the
+* transfer and the optional mip blits finished) and return the texture
+* handle, or RENDERER_TEXTURE_INVALID before initialization or on a bad or
+* failed upload. */
+RendererTextureHandle RendererTexture_Create(const RendererTextureParams* Params);
+
+/* Retire the image and sampler (a few frames later, without stalling the
+* device) and release the handle. Every mesh whose material set still binds
+* the texture must be destroyed first. A stale or unknown handle is
+* ignored. */
+void RendererTexture_Destroy(RendererTextureHandle Texture);
 
 // Per-frame values
 

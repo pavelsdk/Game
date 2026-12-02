@@ -34,6 +34,17 @@ Note: `stbtt_PackFontRange` and friends already use an embedded copy of the rect
 #include "ThirdParty/Json/json.h"
 ```
 
+## Cgltf
+
+`cgltf.h` (jkuhlmann, v1.14) — single-file glTF 2.0 / GLB parser written in C99: the whole scene graph (nodes, meshes, accessors, buffer views), materials, PBR parameters and the common `KHR_*` material extensions as plain structs. No image decoding, no upload, no dependency - the Kernel's `Textures` module owns image decoding and the renderer owns the GPU side, so the parser stays the parser. MIT, see `Cgltf/LICENSE`.
+
+```c
+#define CGLTF_IMPLEMENTATION
+#include "ThirdParty/Cgltf/cgltf.h"
+```
+
+The implementation lives in `Kernel/Gltf/Gltf.c` (exactly one translation unit). The module routes cgltf's allocations through the engine memory module via the `cgltf_options` memory callbacks, so parse trees join the leak report.
+
 ## Utf8
 
 `utf8.h` (sheredom) — single-header UTF-8 string library (codepoint iteration, case conversion, validation). Useful together with `stb_truetype.h` when rendering text. Unlicense (public domain), see `Utf8/LICENSE`.
@@ -113,9 +124,10 @@ Self-contained; the optional `constant_fast_div.h` and its generated 16-bit tabl
 ## Adoption plan
 
 `Json` is vendored and adopted by the Settings module; `Xxhash` is vendored and adopted by the Hash module;
+`Cgltf` is vendored and adopted by the Gltf module; `Stb/stb_image.h` is vendored and adopted by the Textures module;
 `Miniz` is vendored and compiled but not yet referenced. Everything else below is vendored but intentionally not yet included by any Kernel or GameLogic source file; each library is adopted when its workstream lands, not before (an unused seam today is a bug surface tomorrow). The plan, by trigger:
 
-- glTF content pipeline (Blender modular kits, `.gltf` / `.glb`): `Json/json.h` for the scene graph and extension blocks, `Stb/stb_image.h` for textures, `Miniz` for the archive side of asset packs.
+- glTF content pipeline (Blender modular kits, `.gltf` / `.glb`): landed. `Cgltf/cgltf.h` parses the scene graph and material blocks (`Kernel/Gltf`), `Stb/stb_image.h` decodes the textures (`Kernel/Textures`), `Miniz` still waits for the archive side of asset packs.
 - Optimized binary format: `Hash` for content-hash cache keys and chunk checksums (through `Hash_Data64Seeded`), `Miniz` deflate for optional chunk compression.
 - In-game developer tools (text overlays): `Stb/stb_truetype.h` and `Stb/stb_rect_pack.h` for glyph atlases, `Utf8/utf8.h` for codepoint iteration, later `Stb/stb_image_write.h` for screenshot and debug-dump features.
 - GameLogic scene code (once world transforms land): `Cglm` with `CGLM_FORCE_DEPTH_ZERO_TO_ONE`; the Kernel's hand-rolled `Utils/Math.h` stays as is - it encodes the Vulkan y-down / 0..1 depth conventions directly and is tested hot-path code, so swapping it for a vendored equivalent is not a clear gain.

@@ -1,13 +1,188 @@
 /*
-        RendererPipeline.c - the size-independent pipeline objects (samplers,
-        descriptor set layouts and pool, the descriptor sets, the pipeline
-        layouts and the pipelines: one G-buffer pipeline per compiled shader
-        variant, plus light binning compute, lighting compute and composition
-        graphics), created once per output, and the size-dependent descriptor
-        writes redone whenever the render targets are recreated.
+        RendererPipeline.c - the module-level material set layout and pool
+        chain, the size-independent pipeline objects (samplers, descriptor set
+        layouts and pool, the descriptor sets, the pipeline layouts and the
+        pipelines: one G-buffer pipeline per compiled shader variant, plus
+        light binning compute, lighting compute and composition graphics),
+        created once per output, and the size-dependent descriptor writes
+        redone whenever the render targets are recreated.
 */
 
 #include "RendererInternal.h"
+
+// Material sets of one descriptor pool of the module chain (a new pool joins
+// the chain whenever every set of the previous one is allocated).
+#define RENDERER_MATERIAL_SETS_PER_POOL 256
+
+// Module-level objects (shared by every output)
+
+Bool RendererPipeline_CreateModuleObjects()
+{
+        VkDescriptorSetLayoutBinding MaterialBindings[3];
+        VkDescriptorSetLayoutCreateInfo LayoutInfo;
+
+        memset(MaterialBindings, 0, sizeof(MaterialBindings));
+        MaterialBindings[0].binding = 0; // base color (sRGB view)
+        MaterialBindings[1].binding = 1; // normal map
+        MaterialBindings[2].binding = 2; // metallic (b) roughness (g)
+        MaterialBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        MaterialBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        MaterialBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        MaterialBindings[0].descriptorCount = 1;
+        MaterialBindings[1].descriptorCount = 1;
+        MaterialBindings[2].descriptorCount = 1;
+        MaterialBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        MaterialBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        MaterialBindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        memset(&LayoutInfo, 0, sizeof(LayoutInfo));
+        LayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        LayoutInfo.bindingCount = 3;
+        LayoutInfo.pBindings = MaterialBindings;
+        if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &LayoutInfo, NULL, &GlobalRenderer.MaterialSetLayout) != VK_SUCCESS)
+        {
+                return false;
+        }
+        GlobalRenderer.SetPools = ContainerArray_Create(GlobalRenderer.Gp, sizeof(VkDescriptorPool), MemoryTagRenderer);
+        if (GlobalRenderer.SetPools == NULL)
+        {
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, GlobalRenderer.MaterialSetLayout, NULL);
+                GlobalRenderer.MaterialSetLayout = VK_NULL_HANDLE;
+                return false;
+        }
+        return true;
+}
+
+void RendererPipeline_DestroyModuleObjects()
+{
+        VkDescriptorPool* Pools;
+        U32 Count;
+        U32 I;
+
+        if (GlobalRenderer.SetPools != NULL)
+        {
+                Pools = (VkDescriptorPool*)ContainerArray_GetBuffer(GlobalRenderer.SetPools);
+                Count = ContainerArray_GetCount(GlobalRenderer.SetPools);
+                for (I = 0; I < Count; ++I)
+                {
+                        Vk.DestroyDescriptorPool(GlobalRenderer.Device, Pools[I], NULL);
+                }
+                ContainerArray_Destroy(GlobalRenderer.SetPools);
+                GlobalRenderer.SetPools = NULL;
+        }
+        GlobalRenderer.DefaultMaterialSet = VK_NULL_HANDLE;
+        Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, GlobalRenderer.MaterialSetLayout, NULL);
+        GlobalRenderer.MaterialSetLayout = VK_NULL_HANDLE;
+}
+
+/* One fresh pool of the chain: free-able sets so the mesh retire path can
+ * return them. Returns VK_NULL_HANDLE when the pool cannot be created. */
+static VkDescriptorPool RendererPipeline_NewSetPool()
+{
+        VkDescriptorPoolSize Sizes[1];
+        VkDescriptorPoolCreateInfo PoolInfo;
+        VkDescriptorPool Pool;
+
+        memset(Sizes, 0, sizeof(Sizes));
+        Sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        Sizes[0].descriptorCount = RENDERER_MATERIAL_SETS_PER_POOL * 3;
+        memset(&PoolInfo, 0, sizeof(PoolInfo));
+        PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        PoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        PoolInfo.maxSets = RENDERER_MATERIAL_SETS_PER_POOL;
+        PoolInfo.poolSizeCount = 1;
+        PoolInfo.pPoolSizes = Sizes;
+        if (Vk.CreateDescriptorPool(GlobalRenderer.Device, &PoolInfo, NULL, &Pool) != VK_SUCCESS)
+        {
+                return VK_NULL_HANDLE;
+        }
+        if (ContainerArray_Push(GlobalRenderer.SetPools, &Pool) == NULL)
+        {
+                Vk.DestroyDescriptorPool(GlobalRenderer.Device, Pool, NULL);
+                return VK_NULL_HANDLE;
+        }
+        return Pool;
+}
+
+Bool RendererPipeline_AllocateMaterialSet(VkDescriptorSet* OutSet, VkDescriptorPool* OutPool, const RendererTexture* Albedo, const RendererTexture* Normal, const RendererTexture* MetallicRoughness)
+{
+        VkDescriptorPool Pool;
+        VkDescriptorSetAllocateInfo AllocInfo;
+        VkDescriptorSet Set;
+        VkDescriptorImageInfo ImageInfos[3];
+        VkWriteDescriptorSet Writes[3];
+        U32 I;
+
+        if (OutSet == NULL || OutPool == NULL || Albedo == NULL || Normal == NULL || MetallicRoughness == NULL)
+        {
+                return false;
+        }
+        Pool = VK_NULL_HANDLE;
+        if (GlobalRenderer.SetPools != NULL && ContainerArray_GetCount(GlobalRenderer.SetPools) > 0)
+        {
+                VkDescriptorPool* Pools = (VkDescriptorPool*)ContainerArray_GetBuffer(GlobalRenderer.SetPools);
+                U32 PoolCount = ContainerArray_GetCount(GlobalRenderer.SetPools);
+                U32 PoolIndex;
+
+                // walk newest first: a freed set returns its pool's capacity,
+                // so an earlier pool may serve the next create (the chain only
+                // grows when every pool is full)
+                for (PoolIndex = PoolCount; PoolIndex > 0; --PoolIndex)
+                {
+                        Pool = Pools[PoolIndex - 1];
+                        memset(&AllocInfo, 0, sizeof(AllocInfo));
+                        AllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                        AllocInfo.descriptorPool = Pool;
+                        AllocInfo.descriptorSetCount = 1;
+                        AllocInfo.pSetLayouts = &GlobalRenderer.MaterialSetLayout;
+                        if (Vk.AllocateDescriptorSets(GlobalRenderer.Device, &AllocInfo, &Set) == VK_SUCCESS)
+                        {
+                                break;
+                        }
+                        Pool = VK_NULL_HANDLE; // full: try the next older pool
+                }
+        }
+        if (Pool == VK_NULL_HANDLE)
+        {
+                Pool = RendererPipeline_NewSetPool();
+                if (Pool == VK_NULL_HANDLE)
+                {
+                        return false;
+                }
+                memset(&AllocInfo, 0, sizeof(AllocInfo));
+                AllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                AllocInfo.descriptorPool = Pool;
+                AllocInfo.descriptorSetCount = 1;
+                AllocInfo.pSetLayouts = &GlobalRenderer.MaterialSetLayout;
+                if (Vk.AllocateDescriptorSets(GlobalRenderer.Device, &AllocInfo, &Set) != VK_SUCCESS)
+                {
+                        return false;
+                }
+        }
+        memset(ImageInfos, 0, sizeof(ImageInfos));
+        ImageInfos[0].sampler = Albedo->Sampler;
+        ImageInfos[0].imageView = Albedo->Image.View;
+        ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageInfos[1].sampler = Normal->Sampler;
+        ImageInfos[1].imageView = Normal->Image.View;
+        ImageInfos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageInfos[2].sampler = MetallicRoughness->Sampler;
+        ImageInfos[2].imageView = MetallicRoughness->Image.View;
+        ImageInfos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        memset(Writes, 0, sizeof(Writes));
+        for (I = 0; I < 3; ++I)
+        {
+                Writes[I].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                Writes[I].dstSet = Set;
+                Writes[I].dstBinding = I;
+                Writes[I].descriptorCount = 1;
+                Writes[I].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                Writes[I].pImageInfo = &ImageInfos[I];
+        }
+        Vk.UpdateDescriptorSets(GlobalRenderer.Device, 3, Writes, 0, NULL);
+        *OutSet = Set;
+        *OutPool = Pool;
+        return true;
+}
 
 // Samplers
 
@@ -273,20 +448,23 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 {
         VkPushConstantRange PushRanges[1];
+        VkDescriptorSetLayout GBufferSets[2];
         VkDescriptorSetLayout LightingSets[2];
         VkPipelineLayoutCreateInfo Info;
 
-        // both stages declare the whole 96 byte block, so one range must cover it
-        // for both; vkCmdPushConstants must then update the full block with both
-        // stage flags (VUID-vkCmdPushConstants-offset-01796)
+        // both stages declare the whole 96 byte block, so one range must cover
+        // it for both; vkCmdPushConstants must then update the full block with
+        // both stage flags (VUID-vkCmdPushConstants-offset-01796)
         memset(PushRanges, 0, sizeof(PushRanges));
         PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         PushRanges[0].offset = 0;
-        PushRanges[0].size = sizeof(F32) * 24; // model matrix, base color, material params
+        PushRanges[0].size = sizeof(F32) * 24; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff)
+        GBufferSets[0] = Output->FrameSetLayout;
+        GBufferSets[1] = GlobalRenderer.MaterialSetLayout; // set 1: the three material textures, output independent
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        Info.setLayoutCount = 1;
-        Info.pSetLayouts = &Output->FrameSetLayout;
+        Info.setLayoutCount = 2;
+        Info.pSetLayouts = GBufferSets;
         Info.pushConstantRangeCount = 1;
         Info.pPushConstantRanges = PushRanges;
         if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->GBufferPipelineLayout) != VK_SUCCESS)
@@ -606,8 +784,15 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         {
                 C8 Name[48];
 
-                if (!Shaders_GetVariantByIndex(ShaderGBuffer, I, &Variant)
-                        || !RendererPipeline_CreateGBufferPipeline(Output, &Variant, &Output->GBufferPipelines[I], &VertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &ColorBlend, &DynamicState))
+                if (!Shaders_GetVariantByIndex(ShaderGBuffer, I, &Variant))
+                {
+                        Success = false;
+                        break;
+                }
+                // the DoubleSided variants cull nothing (Blender's Backface
+                // Culling off); the shader flips the back-face normals
+                Rasterization.cullMode = (Variant.Flags & ShaderFlagDoubleSided) != 0 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+                if (!RendererPipeline_CreateGBufferPipeline(Output, &Variant, &Output->GBufferPipelines[I], &VertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DepthStencil, &ColorBlend, &DynamicState))
                 {
                         Success = false;
                         break;

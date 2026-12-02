@@ -126,6 +126,8 @@ typedef struct RendererDispatch
         PFN_vkCmdDrawIndexed CmdDrawIndexed;
         PFN_vkCmdDispatch CmdDispatch;
         PFN_vkCmdCopyBuffer CmdCopyBuffer;
+        PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
+        PFN_vkCmdBlitImage CmdBlitImage;
         PFN_vkCreateQueryPool CreateQueryPool;
         PFN_vkDestroyQueryPool DestroyQueryPool;
         PFN_vkCmdResetQueryPool CmdResetQueryPool;
@@ -161,7 +163,13 @@ typedef struct RendererState
         VkPipelineCache PipelineCache; // shared by every pipeline creation
         RendererOutput* Outputs; // every live output, for deferred delete progress tracking
         HandlePool* MeshPool; // the live meshes, generational handles (a stale handle resolves to NULL)
-        ContainerArray* DeferredDeletes; // RendererDeferredDelete* elements, mesh buffers waiting for their last frame to retire
+        HandlePool* TexturePool; // the live textures, generational handles (same shape as the meshes)
+        VkDescriptorSetLayout MaterialSetLayout; // set 1 of every G-buffer pipeline: three combined image samplers, output independent
+        ContainerArray* SetPools; // VkDescriptorPool elements: the growable pool chain of the mesh material sets
+        VkDescriptorSet DefaultMaterialSet; // the shared set of the untextured meshes (binds the two module defaults), never freed individually
+        RendererTextureHandle DefaultWhiteTexture; // 1x1 white, the albedo / metallic-roughness fallback
+        RendererTextureHandle DefaultNormalTexture; // 1x1 (128,128,255), the neutral normal map fallback
+        ContainerArray* DeferredDeletes; // RendererDeferredDelete* elements, mesh and texture resources waiting for their last frame to retire
         VkFormat AlbedoFormat; // R8G8B8A8_UNORM
         VkFormat NormalFormat; // R16G16B16A16_SFLOAT
         VkFormat DepthFormat; // D32_SFLOAT or D24_UNORM_S8_UINT
@@ -218,7 +226,15 @@ typedef struct RendererImage
         VkFormat Format;
         U32 Width;
         U32 Height;
+        U32 MipLevels; // 1 for every render target; textures carry their full mip chain
 } RendererImage;
+
+// One sampled texture: the image (with its mip chain) plus its own sampler.
+struct RendererTexture
+{
+        RendererImage Image;
+        VkSampler Sampler;
+};
 
 // Internal types (defined here because the frame and output structs are
 // shared across the Renderer*.c files)
@@ -263,6 +279,13 @@ struct RendererMesh
         F32 Roughness;
         F32 Metallic;
         F32 Alpha; // opacity pushed to alpha tested G-buffer variants
+        F32 NormalScale; // normal map strength pushed to the textured G-buffer variants
+        F32 AlphaCutoff; // alpha test threshold pushed to the alpha tested G-buffer variants
+        RendererTextureHandle BaseColorTexture; // resolved: a real texture or the module default (a stale input handle maps to the default)
+        RendererTextureHandle NormalTexture;
+        RendererTextureHandle MetallicRoughnessTexture;
+        VkDescriptorSet MaterialSet; // set 1: the three material textures
+        VkDescriptorPool MaterialSetPool; // the pool the set was allocated from, freed at the deferred retire
         ShaderFlags Flags; // ShaderFlag* bits of the mesh material
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
 };
@@ -367,10 +390,14 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
 
 void RendererMemory_DestroyBuffer(RendererBuffer* Buffer);
 
-/* Create a 2D image with one dedicated allocation, its view and the given
+/* Create a 2D image with one dedicated allocation and its view, with the
  * initial layout left undefined (barriers handle the transitions). Returns
  * false on a Vulkan failure. */
 Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
+
+/* The mip chain variant: the view covers all MipLevels (the render target
+ * path stays at one level through RendererMemory_CreateImage above). */
+Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
 
 void RendererMemory_DestroyImage(RendererImage* Image);
 
@@ -393,11 +420,16 @@ typedef struct RendererUploadRegion
  * the staging buffer). Returns false on a bad input or a failed upload. */
 Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count);
 
-/* Defer the destruction of a mesh's buffers until every submission that
- * was in flight at the call can no longer reference it; retires at the
- * frame flush points instead of stalling the device. The mesh object
- * lives in the module pool and is released by the caller. */
-void RendererMemory_DeferMesh(RendererMesh* Mesh);
+/* Defer the destruction of a mesh's buffers (and its material descriptor
+ * set) until every submission that was in flight at the call can no longer
+ * reference it; retires at the frame flush points instead of stalling the
+ * device. The mesh object lives in the module pool and is released by the
+ * caller. Set may be VK_NULL_HANDLE with its pool when the mesh never got
+ * one. */
+void RendererMemory_DeferMesh(RendererMesh* Mesh, VkDescriptorSet Set, VkDescriptorPool SetPool);
+
+/* Same retirement for a texture's image and sampler. */
+void RendererMemory_DeferTexture(RendererTexture* Texture);
 
 /* Retire the deferred deletions whose frames finished on the device. */
 void RendererMemory_FlushDeferred();
@@ -431,6 +463,20 @@ void RendererSwapchain_DestroyTargets(RendererOutput* Output);
 void RendererSwapchain_DestroySurface(RendererOutput* Output);
 
 // RendererPipeline.c
+
+/* Create the module-level material set layout and the material set pool
+ * chain (shared by every output; combined image samplers only, so nothing
+ * depends on the swapchain format). Returns false on failure. */
+Bool RendererPipeline_CreateModuleObjects();
+
+/* Destroy them (the device must be idle). */
+void RendererPipeline_DestroyModuleObjects();
+
+/* Allocate one material descriptor set from the pool chain and bind the
+ * three textures (they must be resolved, non-NULL texture objects). Returns
+ * false when no set can be allocated; OutPool receives the owning pool so
+ * the retire path can free the set back into it. */
+Bool RendererPipeline_AllocateMaterialSet(VkDescriptorSet* OutSet, VkDescriptorPool* OutPool, const RendererTexture* Albedo, const RendererTexture* Normal, const RendererTexture* MetallicRoughness);
 
 /* Create the size-independent objects (samplers, set layouts, descriptor
  * pool and sets, pipeline layouts and the pipelines, one G-buffer pipeline

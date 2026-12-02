@@ -639,6 +639,70 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 return false;
         }
 
+        // the material set layout, its pool chain and the texture pool: the
+        // shared objects of the textured G-buffer variants
+        if (!RendererPipeline_CreateModuleObjects())
+        {
+                RendererCore_SetError("the material set objects could not be created");
+                HandlePool_Destroy(GlobalRenderer.MeshPool);
+                ContainerArray_Destroy(GlobalRenderer.DeferredDeletes);
+                GlobalRenderer.MeshPool = NULL;
+                GlobalRenderer.DeferredDeletes = NULL;
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, UploadCommand, UploadFence);
+                return false;
+        }
+        GlobalRenderer.TexturePool = HandlePool_Create(GlobalRenderer.Gp, (ISize)sizeof(RendererTexture), 16, MemoryTagRenderer);
+        if (GlobalRenderer.TexturePool == NULL)
+        {
+                RendererCore_SetError("the texture pool could not be created");
+                RendererPipeline_DestroyModuleObjects();
+                HandlePool_Destroy(GlobalRenderer.MeshPool);
+                ContainerArray_Destroy(GlobalRenderer.DeferredDeletes);
+                GlobalRenderer.MeshPool = NULL;
+                GlobalRenderer.DeferredDeletes = NULL;
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, UploadCommand, UploadFence);
+                return false;
+        }
+
+        // the neutral fallback textures of the material slots: white passes
+        // the factors through (albedo, metallic-roughness), (128,128,255) is
+        // the neutral tangent-space normal
+        {
+                RendererTextureParams TextureArguments;
+                VkDescriptorPool DefaultSetPool; // scratch: the shared default set is never freed individually
+                U8 White[4] = { 255, 255, 255, 255 };
+                U8 NeutralNormal[4] = { 128, 128, 255, 255 };
+
+                memset(&TextureArguments, 0, sizeof(TextureArguments));
+                TextureArguments.Pixels = White;
+                TextureArguments.Width = 1;
+                TextureArguments.Height = 1;
+                GlobalRenderer.DefaultWhiteTexture = RendererTexture_Create(&TextureArguments);
+                TextureArguments.Pixels = NeutralNormal;
+                GlobalRenderer.DefaultNormalTexture = RendererTexture_Create(&TextureArguments);
+                if (GlobalRenderer.DefaultWhiteTexture == RENDERER_TEXTURE_INVALID
+                        || GlobalRenderer.DefaultNormalTexture == RENDERER_TEXTURE_INVALID
+                        || !RendererPipeline_AllocateMaterialSet(&GlobalRenderer.DefaultMaterialSet, &DefaultSetPool,
+                                (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultWhiteTexture),
+                                (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultNormalTexture),
+                                (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultWhiteTexture)))
+                {
+                        RendererCore_SetError("the fallback material textures could not be created");
+                        RendererTexture_Destroy(GlobalRenderer.DefaultWhiteTexture);
+                        RendererTexture_Destroy(GlobalRenderer.DefaultNormalTexture);
+                        RendererMemory_FlushAllDeferred();
+                        HandlePool_Destroy(GlobalRenderer.TexturePool);
+                        GlobalRenderer.TexturePool = NULL;
+                        RendererPipeline_DestroyModuleObjects();
+                        HandlePool_Destroy(GlobalRenderer.MeshPool);
+                        ContainerArray_Destroy(GlobalRenderer.DeferredDeletes);
+                        GlobalRenderer.MeshPool = NULL;
+                        GlobalRenderer.DeferredDeletes = NULL;
+                        RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, UploadCommand, UploadFence);
+                        return false;
+                }
+        }
+
         // the persistent messenger needs the instance commands loaded above and cannot fail the module
         if (DebugUtils && Vk.CreateDebugUtilsMessengerEXT != NULL)
         {
@@ -662,11 +726,16 @@ void Renderer_Shutdown()
                 return;
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
-        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh deletion
+        RendererTexture_Destroy(GlobalRenderer.DefaultWhiteTexture); // queued, retired by the flush below
+        RendererTexture_Destroy(GlobalRenderer.DefaultNormalTexture);
+        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh and texture deletion
         HandlePool_Destroy(GlobalRenderer.MeshPool);
         ContainerArray_Destroy(GlobalRenderer.DeferredDeletes);
         GlobalRenderer.MeshPool = NULL;
         GlobalRenderer.DeferredDeletes = NULL;
+        HandlePool_Destroy(GlobalRenderer.TexturePool);
+        GlobalRenderer.TexturePool = NULL;
+        RendererPipeline_DestroyModuleObjects(); // the material set pools and the shared layout (the sets go with the pools)
         // persist the compiled pipelines for the next start (best effort)
         if (Vk.GetPipelineCacheData != NULL)
         {

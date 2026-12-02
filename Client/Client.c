@@ -11,6 +11,9 @@
 #include "../Kernel/Threading/Threading.h"
 #include "../Kernel/Jobs/Jobs.h"
 #include "../Kernel/Renderer/Renderer.h"
+#include "../Kernel/Textures/Textures.h"
+#include "../Kernel/Materials/Materials.h"
+#include "../Kernel/Gltf/Gltf.h"
 #include "../GameLogic/GameLogic.h"
 
 #include <stdio.h>
@@ -36,6 +39,9 @@ static ClientSettings ClientVideo;
 static C8 ClientSettingsPath[512];
 static C8 ClientLogPath[512];
 static Bool ClientSettingsCreated; // first run: rewritten once the GameLogic player section is registered
+static TexturesParams ClientTexturesArguments;
+static MaterialsParams ClientMaterialsArguments;
+static GltfParams ClientGltfArguments;
 
 static void ClientRegisterSettings()
 {
@@ -126,6 +132,9 @@ static void ClientShutdown(UiWindow* Window, RendererOutput* Output)
         RendererOutput_Destroy(Output);
         Io_Shutdown(); // detaches the window and restores its previous callback
         UiWindow_Destroy(Window);
+        Gltf_Shutdown(); // destroys every scene and pending load before its modules go away
+        Materials_Shutdown();
+        Textures_Shutdown();
         Renderer_Shutdown();
         Ui_Shutdown();
         Shaders_Shutdown();
@@ -271,6 +280,29 @@ int main()
         Renderer_GetAdapter(&Adapter);
         Logging_Write(LoggingLevelInfo, LoggingCategoryRenderer, "renderer adapter: %s", Adapter.Name);
         Crash_Mark("renderer module initialized");
+        memset(&ClientTexturesArguments, 0, sizeof(ClientTexturesArguments));
+        if (!Textures_Initialize(&ClientTexturesArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryAssets, "textures module failed to initialize");
+                ClientShutdown(Window, Output);
+                return 1;
+        }
+        Crash_Mark("textures module initialized");
+        memset(&ClientMaterialsArguments, 0, sizeof(ClientMaterialsArguments));
+        if (!Materials_Initialize(&ClientMaterialsArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryAssets, "materials module failed to initialize");
+                ClientShutdown(Window, Output);
+                return 1;
+        }
+        memset(&ClientGltfArguments, 0, sizeof(ClientGltfArguments));
+        if (!Gltf_Initialize(&ClientGltfArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryAssets, "gltf module failed to initialize");
+                ClientShutdown(Window, Output);
+                return 1;
+        }
+        Crash_Mark("content pipeline modules initialized");
 
         WindowWidth = Settings_GetInt(ClientVideo.WindowWidth);
         WindowHeight = Settings_GetInt(ClientVideo.WindowHeight);

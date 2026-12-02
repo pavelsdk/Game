@@ -4,7 +4,8 @@
 // goes through the inverse transpose of the model matrix, so non-uniform
 // scales keep it perpendicular to the surface; the position transform
 // applies the model first (two vector-matrix products, no matrix-matrix
-// product per vertex).
+// product per vertex). SHADER_TEXTURES additionally feeds the fragment
+// stage the view-space position (the derivative TBN of the normal map).
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -25,7 +26,7 @@ layout(push_constant) uniform PushData
 {
         mat4 Model;
         vec4 BaseColor;
-        vec4 MaterialParams; // x: roughness, y: metallic
+        vec4 MaterialParams; // x: roughness, y: metallic, z: normal scale, w: alpha cutoff
 } Push;
 
 layout(location = 0) in vec3 InPosition;
@@ -34,12 +35,22 @@ layout(location = 2) in vec2 InUv;
 
 layout(location = 0) out vec3 OutNormal;
 layout(location = 1) out vec2 OutUv;
+#ifdef SHADER_TEXTURES
+layout(location = 2) out vec3 OutViewPosition;
+#endif
 
 void main()
 {
         mat3 NormalMatrix = transpose(inverse(mat3(Push.Model)));
 
+#ifdef SHADER_TEXTURES
+        vec4 ViewPosition = Frame.View * (Push.Model * vec4(InPosition, 1.0));
+
+        gl_Position = Frame.Proj * ViewPosition;
+        OutViewPosition = ViewPosition.xyz;
+#else
         gl_Position = Frame.ViewProj * (Push.Model * vec4(InPosition, 1.0));
+#endif
         OutNormal = mat3(Frame.View) * (NormalMatrix * InNormal);
         OutUv = InUv;
 }
