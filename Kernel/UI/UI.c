@@ -877,6 +877,11 @@ void UiWindow_SetEventCallback(UiWindow* Window, UiEventFn EventFn)
 	Window->EventFn = EventFn;
 }
 
+UiEventFn UiWindow_GetEventCallback(const UiWindow* Window)
+{
+	return (Window != NULL) ? Window->EventFn : NULL;
+}
+
 void UiWindow_SetUserData(UiWindow* Window, void* UserData)
 {
 	if (Window == NULL)

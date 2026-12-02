@@ -6,6 +6,8 @@
 
 #if DEVTOOLS_COMPILED
 
+#include "../Kernel/IO/IO.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -19,8 +21,6 @@ typedef struct DevToolsState
 {
         Bool Active;
         Bool Vsync; // the launcher creates outputs with vsync on
-        Bool ToggleKey;
-        Bool VsyncKey;
         F32 StatsSeconds;
 } DevToolsState;
 
@@ -45,33 +45,28 @@ void DevTools_Reset()
 void DevTools_Update(const DevToolsFrame* Frame)
 {
         RendererStats Stats;
-        Bool KeyNow;
 
         if (Frame == NULL || Frame->Output == NULL || Frame->Player == NULL)
         {
                 return;
         }
 
-        KeyNow = Ui_IsKeyDown(DevToolsKeyToggle);
-        if (KeyNow && !GlobalDevTools.ToggleKey)
+        if (Io_IsKeyPressed(DevToolsKeyToggle))
         {
                 GlobalDevTools.Active = !GlobalDevTools.Active;
                 printf("dev tools %s\n", GlobalDevTools.Active ? "on (F1 toggles, V vsync)" : "off");
         }
-        GlobalDevTools.ToggleKey = KeyNow;
         if (!GlobalDevTools.Active)
         {
                 return;
         }
 
-        KeyNow = Ui_IsKeyDown(DevToolsKeyVsync);
-        if (KeyNow && !GlobalDevTools.VsyncKey)
+        if (Io_IsKeyPressed(DevToolsKeyVsync))
         {
                 GlobalDevTools.Vsync = !GlobalDevTools.Vsync;
                 RendererOutput_SetVsync(Frame->Output, GlobalDevTools.Vsync);
                 printf("vsync %s\n", GlobalDevTools.Vsync ? "on (FIFO)" : "off (mailbox / immediate)");
         }
-        GlobalDevTools.VsyncKey = KeyNow;
 
         GlobalDevTools.StatsSeconds += Frame->DeltaSeconds;
         if (GlobalDevTools.StatsSeconds >= 1.0f)

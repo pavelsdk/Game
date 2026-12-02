@@ -27,7 +27,7 @@ Note: `stbtt_PackFontRange` and friends already use an embedded copy of the rect
 
 ## Json
 
-`json.h` (sheredom) — single-header JSON parser/encoder for configuration files and data interchange. Unlicense (public domain), see `Json/LICENSE`.
+`json.h` (sheredom) — single-header JSON parser/encoder. In use by `Kernel/Settings/Settings.c` (`JSON_IMPLEMENTATION`, parse-tree allocation backed by the module's gp); also the JSON side of the future glTF content pipeline. Unlicense (public domain), see `Json/LICENSE`.
 
 ```c
 #define JSON_IMPLEMENTATION
@@ -111,7 +111,7 @@ Self-contained; the optional `constant_fast_div.h` and its generated 16-bit tabl
 
 ## Adoption plan
 
-Everything above is vendored but intentionally not yet included by any Kernel or GameLogic source file; each library is adopted when its workstream lands, not before (an unused seam today is a bug surface tomorrow). The plan, by trigger:
+`Json` is vendored and adopted by the Settings module; `Miniz` is vendored and compiled but not yet referenced. Everything else below is vendored but intentionally not yet included by any Kernel or GameLogic source file; each library is adopted when its workstream lands, not before (an unused seam today is a bug surface tomorrow). The plan, by trigger:
 
 - glTF content pipeline (Blender modular kits, `.gltf` / `.glb`): `Json/json.h` for the scene graph and extension blocks, `Stb/stb_image.h` for textures, `Miniz` for the archive side of asset packs.
 - Optimized binary format: `Xxhash/xxhash.h` for content-hash cache keys and chunk checksums, `Miniz` deflate for optional chunk compression.

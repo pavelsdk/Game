@@ -188,6 +188,11 @@ Bool UiWindow_ShouldClose(const UiWindow* Window);
 void UiWindow_RequestClose(UiWindow* Window);
 
 void UiWindow_SetEventCallback(UiWindow* Window, UiEventFn EventFn);
+
+/* The window's current event callback (NULL for a NULL window or when none
+* is set); chains the next consumer behind an existing one. */
+UiEventFn UiWindow_GetEventCallback(const UiWindow* Window);
+
 void UiWindow_SetUserData(UiWindow* Window, void* UserData);
 void* UiWindow_GetUserData(const UiWindow* Window);
 

@@ -7,6 +7,7 @@
 
 #include "Player/Player.h"
 #include "DevTools/DevTools.h"
+#include "../Kernel/Settings/Settings.h"
 
 #include <windows.h>
 #include <string.h>
@@ -50,6 +51,11 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         memset(&GlobalGameLogic, 0, sizeof(GlobalGameLogic));
         memset(&PlayerArguments, 0, sizeof(PlayerArguments));
         Player_Reset(&GlobalGameLogic.Player, &PlayerArguments);
+        if (Params != NULL && Params->SettingsPath != NULL)
+        {
+                Settings_Load(Params->SettingsPath); // picks up the player entries registered above
+                Player_ApplySettings(&GlobalGameLogic.Player);
+        }
         Environment = &GlobalGameLogic.Environment;
         Environment->SunDirection[0] = 0.4f;
         Environment->SunDirection[1] = -0.8f;
@@ -106,7 +112,7 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
         Tools.Output = Frame->Output;
         Tools.Player = &State->Player;
         DevTools_Update(&Tools);
-        Player_Update(&State->Player, Frame->Window, Tools.DeltaSeconds);
+        Player_Update(&State->Player, Tools.DeltaSeconds);
         Player_GetCamera(&State->Player, &Camera);
         if (!RendererOutput_BeginFrame(Frame->Output, &Camera, &State->Environment, NULL, 0))
         {

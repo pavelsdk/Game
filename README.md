@@ -10,9 +10,11 @@ Proprietary modular game engine developed with a focus on performance, scalabili
 See LICENSE for more informations.
 
 # Projects
-- `Kernel` - the engine library: memory managers, file system, crash logging, threading, windowing, Vulkan renderer, shaders. No game code lives here.
+- `Kernel` - the engine library: memory managers, file system, settings, crash logging, threading, windowing, player input, Vulkan renderer, shaders. No game code lives here.
 - `GameLogic` - the game-oriented library on top of the Kernel: player, developer tools, world. Same modular architecture and coding rules as the Kernel.
 - `Client` - the thin launcher: kernel module ladder, window, output, game loop.
+
+Player-oriented settings (video, camera) live in `Settings.json` next to the executable (written with defaults on first `Settings_Save`, editable by hand); a missing or malformed file falls back to the code defaults. Player input is handled by the Kernel IO module: named actions with key binds plus the mouse grab mode for camera look.
 
 # Development Workflow
 There is no standalone map or game editor. Content is authored in Blender as modular kits (Bethesda-style: reusable kit pieces assembled into levels) and exported through glTF, the primary interchange format; a highly optimized proprietary binary format replaces glTF for shipping builds later. The game itself is the editor: the developer tools are compiled into the executable when the `GAMELOGIC_DEV_TOOLS` preprocessor flag is set (the Debug configurations of `GameLogic.vcxproj` define it, the Release configurations do not) and run in-game - F1 toggles them, V toggles vsync, the stats line prints once a second while active. See `Kernel/ThirdParty/README.md` for the vendored library adoption plan of the content pipeline.

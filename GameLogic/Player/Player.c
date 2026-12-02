@@ -3,33 +3,78 @@
 */
 
 #include "Player.h"
+#include "../Kernel/IO/IO.h"
+#include "../Kernel/Settings/Settings.h"
 
 #include <math.h>
 #include <string.h>
 
-enum
-{
-        PlayerKeyForward = 0x57, // W
-        PlayerKeyBackward = 0x53, // S
-        PlayerKeyLeft = 0x41, // A
-        PlayerKeyRight = 0x44, // D
-        PlayerKeyDown = 0x51, // Q
-        PlayerKeyUp = 0x45, // E
-        PlayerKeyShift = 0x10,
-        PlayerKeyControl = 0x11,
-        PlayerKeySpeedDown = 0xDB, // Oem_4, '['
-        PlayerKeySpeedUp = 0xDC, // Oem_5, ']'
-        PlayerKeyLook = 0x05 // Vk_RButton
-};
+// PlayerKeyLook: hold the right mouse button to look.
+#define PLAYER_KEY_LOOK 0x05 // VK_RBUTTON
 
 #define PLAYER_PI 3.14159265f
 #define PLAYER_TWO_PI 6.28318531f
 #define PLAYER_PITCH_LIMIT 1.55334306f // just under 90 degrees
-#define PLAYER_FOV_Y 1.04719755f // 60 degrees
+#define PLAYER_FOV_Y_DEGREES 60.0f
+#define PLAYER_FOV_Y_MIN 1.0f
+#define PLAYER_FOV_Y_MAX 170.0f
 #define PLAYER_NEAR_Z 0.1f
 #define PLAYER_FAR_Z 8192.0f
 #define PLAYER_SPEED_MIN 0.1f
 #define PLAYER_SPEED_MAX 100000.0f
+#define PLAYER_SPEED_DEFAULT 10.0f
+#define PLAYER_SPEED_MULTIPLIER_DEFAULT 4.0f
+#define PLAYER_SPEED_DIVISOR_DEFAULT 4.0f
+#define PLAYER_MOUSE_SENSITIVITY_DEFAULT 0.0025f
+
+enum
+{
+        PlayerActionMoveForward = 0,
+        PlayerActionMoveBackward = 1,
+        PlayerActionMoveLeft = 2,
+        PlayerActionMoveRight = 3,
+        PlayerActionMoveUp = 4,
+        PlayerActionMoveDown = 5,
+        PlayerActionSpeedUp = 6,
+        PlayerActionSpeedDown = 7,
+        PlayerActionSprint = 8,
+        PlayerActionPrecision = 9,
+        PlayerActionCount = 10
+};
+
+// Action binds: name, Win32 virtual-key code.
+typedef struct PlayerBind
+{
+        STR Name;
+        U32 Key;
+} PlayerBind;
+
+static const PlayerBind PlayerBinds[PlayerActionCount] =
+{
+        { "MoveForward", 0x57 }, // W
+        { "MoveBackward", 0x53 }, // S
+        { "MoveLeft", 0x41 }, // A
+        { "MoveRight", 0x44 }, // D
+        { "MoveUp", 0x45 }, // E
+        { "MoveDown", 0x51 }, // Q
+        { "SpeedUp", 0xDC }, // Oem_5, ']'
+        { "SpeedDown", 0xDB }, // Oem_4, '['
+        { "Sprint", 0x10 }, // Shift
+        { "Precision", 0x11 } // Control
+};
+
+static U32 PlayerActions[PlayerActionCount];
+
+typedef struct PlayerSettingIds
+{
+        U32 FovYDegrees;
+        U32 MouseSensitivity;
+        U32 SpeedUnitsPerSecond;
+        U32 SpeedMultiplier;
+        U32 SpeedDivisor;
+} PlayerSettingIds;
+
+static PlayerSettingIds PlayerSettings;
 
 // The view basis of the current angles: Forward (yaw 0 towards -Z) and Right.
 static void PlayerBasis(const Player* P, F32 Forward[3], F32 Right[3])
@@ -46,6 +91,22 @@ static void PlayerBasis(const Player* P, F32 Forward[3], F32 Right[3])
         Right[2] = SinYaw;
 }
 
+static void PlayerRegisterControls()
+{
+        U32 I;
+
+        for (I = 0; I < PlayerActionCount; I++)
+        {
+                PlayerActions[I] = Io_RegisterAction(PlayerBinds[I].Name);
+                Io_BindActionKey(PlayerActions[I], PlayerBinds[I].Key);
+        }
+        PlayerSettings.FovYDegrees = Settings_RegisterFloat("Player", "FovYDegrees", PLAYER_FOV_Y_DEGREES);
+        PlayerSettings.MouseSensitivity = Settings_RegisterFloat("Player", "MouseSensitivity", PLAYER_MOUSE_SENSITIVITY_DEFAULT);
+        PlayerSettings.SpeedUnitsPerSecond = Settings_RegisterFloat("Player", "SpeedUnitsPerSecond", PLAYER_SPEED_DEFAULT);
+        PlayerSettings.SpeedMultiplier = Settings_RegisterFloat("Player", "SpeedMultiplier", PLAYER_SPEED_MULTIPLIER_DEFAULT);
+        PlayerSettings.SpeedDivisor = Settings_RegisterFloat("Player", "SpeedDivisor", PLAYER_SPEED_DIVISOR_DEFAULT);
+}
+
 void Player_Reset(Player* P, const PlayerParams* Params)
 {
         PlayerParams Defaults;
@@ -54,6 +115,7 @@ void Player_Reset(Player* P, const PlayerParams* Params)
         {
                 return;
         }
+        PlayerRegisterControls();
         if (Params == NULL)
         {
                 memset(&Defaults, 0, sizeof(Defaults));
@@ -78,26 +140,67 @@ void Player_Reset(Player* P, const PlayerParams* Params)
         {
                 P->Pitch = -PLAYER_PITCH_LIMIT;
         }
-        P->Speed = Params->SpeedUnitsPerSecond > 0.0f ? Params->SpeedUnitsPerSecond : 10.0f;
-        P->SpeedMultiplier = Params->SpeedMultiplier > 0.0f ? Params->SpeedMultiplier : 4.0f;
-        P->SpeedDivisor = Params->SpeedDivisor > 0.0f ? Params->SpeedDivisor : 4.0f;
-        P->MouseSensitivity = Params->MouseSensitivity > 0.0f ? Params->MouseSensitivity : 0.0025f;
+        P->FovYRadians = (Params->FovYDegrees >= PLAYER_FOV_Y_MIN && Params->FovYDegrees <= PLAYER_FOV_Y_MAX ? Params->FovYDegrees : PLAYER_FOV_Y_DEGREES) * (PLAYER_PI / 180.0f);
+        P->Speed = Params->SpeedUnitsPerSecond > 0.0f ? Params->SpeedUnitsPerSecond : PLAYER_SPEED_DEFAULT;
+        P->SpeedMultiplier = Params->SpeedMultiplier > 0.0f ? Params->SpeedMultiplier : PLAYER_SPEED_MULTIPLIER_DEFAULT;
+        P->SpeedDivisor = Params->SpeedDivisor > 0.0f ? Params->SpeedDivisor : PLAYER_SPEED_DIVISOR_DEFAULT;
+        P->MouseSensitivity = Params->MouseSensitivity > 0.0f ? Params->MouseSensitivity : PLAYER_MOUSE_SENSITIVITY_DEFAULT;
 }
 
-void Player_Update(Player* P, UiWindow* Window, F32 DeltaSeconds)
+void Player_ApplySettings(Player* P)
+{
+        F32 Fov;
+        F32 Sensitivity;
+        F32 Speed;
+        F32 Multiplier;
+        F32 Divisor;
+
+        if (P == NULL || !Settings_IsInitialized())
+        {
+                return;
+        }
+        Fov = Settings_GetFloat(PlayerSettings.FovYDegrees);
+        if (Fov >= PLAYER_FOV_Y_MIN && Fov <= PLAYER_FOV_Y_MAX)
+        {
+                P->FovYRadians = Fov * (PLAYER_PI / 180.0f);
+        }
+        Sensitivity = Settings_GetFloat(PlayerSettings.MouseSensitivity);
+        if (Sensitivity > 0.0f)
+        {
+                P->MouseSensitivity = Sensitivity;
+        }
+        Speed = Settings_GetFloat(PlayerSettings.SpeedUnitsPerSecond);
+        if (Speed > 0.0f)
+        {
+                P->Speed = Speed;
+        }
+        Multiplier = Settings_GetFloat(PlayerSettings.SpeedMultiplier);
+        if (Multiplier > 0.0f)
+        {
+                P->SpeedMultiplier = Multiplier;
+        }
+        Divisor = Settings_GetFloat(PlayerSettings.SpeedDivisor);
+        if (Divisor > 0.0f)
+        {
+                P->SpeedDivisor = Divisor;
+        }
+}
+
+void Player_Update(Player* P, F32 DeltaSeconds)
 {
         F32 Forward[3];
         F32 Right[3];
         F32 Move[3];
-        F32 ForwardAxis;
-        F32 StrafeAxis;
-        F32 VerticalAxis;
         F32 Length;
         F32 Speed;
         F32 Scale;
-        Bool KeyNow;
+        I32 ForwardAxis;
+        I32 StrafeAxis;
+        I32 VerticalAxis;
+        I32 DeltaX;
+        I32 DeltaY;
 
-        if (P == NULL || Window == NULL)
+        if (P == NULL)
         {
                 return;
         }
@@ -106,34 +209,11 @@ void Player_Update(Player* P, UiWindow* Window, F32 DeltaSeconds)
                 DeltaSeconds = 0.0f;
         }
 
-        // Look with the recentered cursor while the right mouse button is held.
-        KeyNow = Ui_IsMouseDown(PlayerKeyLook);
-        if (KeyNow)
-        {
-                I32 Width;
-                I32 Height;
-                I32 MouseX;
-                I32 MouseY;
-                I32 WindowX;
-                I32 WindowY;
-
-                if (!P->MouseLook)
-                {
-                        P->MouseLook = true;
-                        UiWindow_SetCursor(Window, UiCursorHidden);
-                }
-                UiWindow_GetSize(Window, &Width, &Height);
-                UiWindow_GetMousePosition(Window, &MouseX, &MouseY);
-                P->Yaw += (F32)(MouseX - Width / 2) * P->MouseSensitivity;
-                P->Pitch -= (F32)(MouseY - Height / 2) * P->MouseSensitivity;
-                UiWindow_GetPosition(Window, &WindowX, &WindowY);
-                Ui_SetCursorPosition(WindowX + Width / 2, WindowY + Height / 2);
-        }
-        else if (P->MouseLook)
-        {
-                P->MouseLook = false;
-                UiWindow_SetCursor(Window, UiCursorArrow);
-        }
+        // Look through the grab mode while the right mouse button is held.
+        Io_SetMouseGrabbed(Io_IsMouseDown(PLAYER_KEY_LOOK));
+        Io_GetMouseDelta(&DeltaX, &DeltaY);
+        P->Yaw += (F32)DeltaX * P->MouseSensitivity;
+        P->Pitch -= (F32)DeltaY * P->MouseSensitivity;
         if (P->Pitch > PLAYER_PITCH_LIMIT)
         {
                 P->Pitch = PLAYER_PITCH_LIMIT;
@@ -144,19 +224,15 @@ void Player_Update(Player* P, UiWindow* Window, F32 DeltaSeconds)
         }
         P->Yaw -= PLAYER_TWO_PI * floorf((P->Yaw + PLAYER_PI) / PLAYER_TWO_PI); // wrapped into [-pi, pi)
 
-        // Step the base speed on the [ and ] key edges.
-        KeyNow = Ui_IsKeyDown(PlayerKeySpeedDown);
-        if (KeyNow && !P->SpeedDownKey)
+        // Step the base speed on the [ and ] action presses.
+        if (Io_ActionPressed(PlayerActions[PlayerActionSpeedDown]))
         {
                 P->Speed *= 0.8f;
         }
-        P->SpeedDownKey = KeyNow;
-        KeyNow = Ui_IsKeyDown(PlayerKeySpeedUp);
-        if (KeyNow && !P->SpeedUpKey)
+        if (Io_ActionPressed(PlayerActions[PlayerActionSpeedUp]))
         {
                 P->Speed *= 1.25f;
         }
-        P->SpeedUpKey = KeyNow;
         if (P->Speed < PLAYER_SPEED_MIN)
         {
                 P->Speed = PLAYER_SPEED_MIN;
@@ -168,21 +244,21 @@ void Player_Update(Player* P, UiWindow* Window, F32 DeltaSeconds)
 
         // Fly along the view basis; the diagonal is normalized to full speed.
         PlayerBasis(P, Forward, Right);
-        ForwardAxis = (Ui_IsKeyDown(PlayerKeyForward) ? 1.0f : 0.0f) - (Ui_IsKeyDown(PlayerKeyBackward) ? 1.0f : 0.0f);
-        StrafeAxis = (Ui_IsKeyDown(PlayerKeyRight) ? 1.0f : 0.0f) - (Ui_IsKeyDown(PlayerKeyLeft) ? 1.0f : 0.0f);
-        VerticalAxis = (Ui_IsKeyDown(PlayerKeyUp) ? 1.0f : 0.0f) - (Ui_IsKeyDown(PlayerKeyDown) ? 1.0f : 0.0f);
-        Move[0] = Forward[0] * ForwardAxis + Right[0] * StrafeAxis;
-        Move[1] = Forward[1] * ForwardAxis + VerticalAxis;
-        Move[2] = Forward[2] * ForwardAxis + Right[2] * StrafeAxis;
+        ForwardAxis = Io_ActionAxis(PlayerActions[PlayerActionMoveBackward], PlayerActions[PlayerActionMoveForward]);
+        StrafeAxis = Io_ActionAxis(PlayerActions[PlayerActionMoveLeft], PlayerActions[PlayerActionMoveRight]);
+        VerticalAxis = Io_ActionAxis(PlayerActions[PlayerActionMoveDown], PlayerActions[PlayerActionMoveUp]);
+        Move[0] = Forward[0] * (F32)ForwardAxis + Right[0] * (F32)StrafeAxis;
+        Move[1] = Forward[1] * (F32)ForwardAxis + (F32)VerticalAxis;
+        Move[2] = Forward[2] * (F32)ForwardAxis + Right[2] * (F32)StrafeAxis;
         Length = sqrtf(Move[0] * Move[0] + Move[1] * Move[1] + Move[2] * Move[2]);
         if (Length > 1e-6f)
         {
                 Speed = P->Speed;
-                if (Ui_IsKeyDown(PlayerKeyShift))
+                if (Io_ActionDown(PlayerActions[PlayerActionSprint]))
                 {
                         Speed *= P->SpeedMultiplier;
                 }
-                if (Ui_IsKeyDown(PlayerKeyControl))
+                if (Io_ActionDown(PlayerActions[PlayerActionPrecision]))
                 {
                         Speed /= P->SpeedDivisor;
                 }
@@ -209,7 +285,7 @@ void Player_GetCamera(const Player* P, RendererCamera* Out)
         Out->Target[0] = P->Position[0] + Forward[0];
         Out->Target[1] = P->Position[1] + Forward[1];
         Out->Target[2] = P->Position[2] + Forward[2];
-        Out->FovYRadians = PLAYER_FOV_Y;
+        Out->FovYRadians = P->FovYRadians;
         Out->NearZ = PLAYER_NEAR_Z;
         Out->FarZ = PLAYER_FAR_Z;
 }

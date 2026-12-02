@@ -49,6 +49,12 @@
     <Filter Include="Shaders\Source">
       <UniqueIdentifier>{8E1A5C3B-1F4E-4A2D-9C6B-5D7EA4F2C918}</UniqueIdentifier>
     </Filter>
+    <Filter Include="IO">
+      <UniqueIdentifier>{9DC0E5C1-46AF-47F7-AA42-0B56B873EF1A}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Settings">
+      <UniqueIdentifier>{ACD543BD-271D-49EA-8B77-55E0BA5395F3}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Kernel.h">
@@ -666,6 +672,12 @@
     <ClInclude Include="UI\UI.h">
       <Filter>Hlavičkové soubory</Filter>
     </ClInclude>
+    <ClInclude Include="IO\IO.h">
+      <Filter>IO</Filter>
+    </ClInclude>
+    <ClInclude Include="Settings\Settings.h">
+      <Filter>Settings</Filter>
+    </ClInclude>
     <ClInclude Include="Renderer\Renderer.h">
       <Filter>Renderer</Filter>
     </ClInclude>
@@ -753,6 +765,12 @@
     </ClCompile>
     <ClCompile Include="FileSystem\FileSystem.c">
       <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="IO\IO.c">
+      <Filter>IO</Filter>
+    </ClCompile>
+    <ClCompile Include="Settings\Settings.c">
+      <Filter>Settings</Filter>
     </ClCompile>
     <ClCompile Include="Memory\MemoryBuddy.c">
       <Filter>Zdrojové soubory</Filter>
