@@ -251,19 +251,11 @@ static Bool RendererCore_PickPhysicalDevice()
 static Bool RendererCore_CachePath(C8* Dst, ISize Capacity)
 {
         C8 ExePath[512];
-        C8* Cut;
 
-        ExePath[0] = '\0';
-        if (GetModuleFileNameA(NULL, ExePath, (DWORD)sizeof(ExePath)) == 0 || ExePath[0] == '\0')
+        if (!FileSystem_ExeDirectory(ExePath, (ISize)sizeof(ExePath)))
         {
                 return false;
         }
-        Cut = strrchr(ExePath, '\\');
-        if (Cut == NULL)
-        {
-                return false;
-        }
-        *Cut = '\0';
         return FileSystem_PathJoin(Dst, Capacity, ExePath, RENDERER_CACHE_FILE) != (ISize)-1;
 }
 

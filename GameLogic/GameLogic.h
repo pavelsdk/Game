@@ -11,9 +11,9 @@
         - The module is main thread only and owns the frame: one GameLogic_Update
                         call starts with the input state of the frame (the client pumps the
                         events after Io_NewFrame), updates the player and the developer
-                        tools and renders one frame into the output. The frame delta is
-                        measured internally and clamped, so a hitch never teleports the
-                        player.
+                        tools and renders one frame into the output. The frame delta comes
+                                from the Time module (clamped), so a hitch never teleports the
+                                player.
         - Params.SettingsPath is re-loaded over the registered player settings
                         so their file values land in the player.
         - The developer tools are compiled in only when GAMELOGIC_DEV_TOOLS is

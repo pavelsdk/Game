@@ -5,10 +5,11 @@
 
         Rules
         ================================================================================
-        - Call Memory_Initialize(), Shaders_Initialize() and
-                        FileSystem_Initialize() first (the pipeline cache is persisted through
-                        the file system module), then Renderer_Initialize(), from the main
-                        thread. Renderer_Shutdown() before those modules shut down. Ui_Initialize()
+        - Call Memory_Initialize(), Shaders_Initialize(),
+                        Time_Initialize() and FileSystem_Initialize() first (the pipeline cache
+                        is persisted through the file system module, the CPU frame stats are
+                        stamped through the time module), then Renderer_Initialize(), from the
+                        main thread. Renderer_Shutdown() before those modules shut down. Ui_Initialize()
                         is only needed before RendererOutput_Create (outputs bind to live windows).
         - The whole module is main thread only: initialize, create/destroy meshes
                         and outputs, and run the frame functions from the initializing thread.

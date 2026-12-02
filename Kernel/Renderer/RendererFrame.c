@@ -6,27 +6,9 @@
 
 #include "RendererInternal.h"
 #include "../Utils/Math.h"
+#include "../Time/Time.h"
 
 // Helpers
-
-static F64 RendererFrame_Clock()
-{
-        LARGE_INTEGER Counter;
-        QueryPerformanceCounter(&Counter);
-        return (F64)Counter.QuadPart;
-}
-
-static F64 RendererFrame_ClockFrequency()
-{
-        LARGE_INTEGER Frequency;
-        QueryPerformanceFrequency(&Frequency);
-        return (F64)Frequency.QuadPart;
-}
-
-static F32 RendererFrame_ClockMs(F64 Start)
-{
-        return (F32)((RendererFrame_Clock() - Start) * 1000.0 / RendererFrame_ClockFrequency());
-}
 
 // Exponential smoothing for the frame time stats: the first sample seeds it.
 
@@ -323,7 +305,7 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
                 LightCount = 0; // a NULL array with a nonzero count must not reach WriteUniforms
         }
         Output->Stats.LightCount = LightCount;
-        Output->LastFrameStart = RendererFrame_Clock(); // before the waits, so the CPU time includes frame pacing
+        Output->LastFrameStart = Time_NowSeconds(); // before the waits, so the CPU time includes frame pacing
 
         UiWindow_GetFramebufferSize(Output->Window, &WindowWidth, &WindowHeight);
         if (WindowWidth <= 0 || WindowHeight <= 0)
@@ -343,12 +325,12 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         }
 
         Frame = &Output->Frames[Output->FrameIndex];
-        WaitStart = RendererFrame_Clock();
+        WaitStart = Time_NowSeconds();
         if (!RendererCore_WaitFenceBounded(Frame->Fence))
         {
                 return false;
         }
-        Output->Stats.LastCpuFenceWaitMs = RendererFrame_ClockMs(WaitStart);
+        Output->Stats.LastCpuFenceWaitMs = Time_ElapsedMilliseconds(WaitStart);
         Output->Stats.SmoothedCpuFenceWaitMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuFenceWaitMs, Output->Stats.LastCpuFenceWaitMs);
         // One queue, submissions execute in order: the slot fence that just
         // signaled was last used by the submission FrameSlotCount frames ago,
@@ -367,7 +349,7 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         Vk.ResetFences(GlobalRenderer.Device, 1, &Frame->Fence);
         RendererFrame_WriteUniforms(Output, Camera, Environment, Lights, LightCount);
 
-        WaitStart = RendererFrame_Clock();
+        WaitStart = Time_NowSeconds();
         Result = Vk.AcquireNextImageKHR(GlobalRenderer.Device, Output->Swapchain, UINT64_MAX, Frame->AcquireSemaphore, VK_NULL_HANDLE, &Output->ImageIndex);
         if (Result == VK_ERROR_OUT_OF_DATE_KHR)
         {
@@ -378,7 +360,7 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
                 }
                 Result = Vk.AcquireNextImageKHR(GlobalRenderer.Device, Output->Swapchain, UINT64_MAX, Frame->AcquireSemaphore, VK_NULL_HANDLE, &Output->ImageIndex);
         }
-        Output->Stats.LastCpuAcquireWaitMs = RendererFrame_ClockMs(WaitStart);
+        Output->Stats.LastCpuAcquireWaitMs = Time_ElapsedMilliseconds(WaitStart);
         Output->Stats.SmoothedCpuAcquireWaitMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuAcquireWaitMs, Output->Stats.LastCpuAcquireWaitMs);
         if (Result != VK_SUCCESS && Result != VK_SUBOPTIMAL_KHR)
         {
@@ -460,7 +442,7 @@ Bool RendererOutput_EndFrame(RendererOutput* Output)
         Output->Stats.DrawCalls = Output->DrawCount;
         Output->Stats.FrameCount = Success ? Output->Stats.FrameCount + 1 : Output->Stats.FrameCount;
         Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
-        Output->Stats.LastCpuFrameMs = RendererFrame_ClockMs(Output->LastFrameStart);
+        Output->Stats.LastCpuFrameMs = Time_ElapsedMilliseconds(Output->LastFrameStart);
         Output->Stats.SmoothedCpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuFrameMs, Output->Stats.LastCpuFrameMs);
         Output->FrameIndex = (Output->FrameIndex + 1) % Output->FrameSlotCount;
         return Success;

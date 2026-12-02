@@ -552,3 +552,32 @@ STR FileSystem_PathExtension(STR Path)
 	}
 	return Dot + 1;
 }
+
+
+/* The directory of the running executable, without the trailing separator
+(GetModuleFileNameA, one OS call). Empty when the executable lives in the
+drive root; false for bad arguments or when the path does not fit. */
+Bool FileSystem_ExeDirectory(C8* Dst, ISize Capacity)
+{
+	DWORD Size;
+	STR Cut;
+
+	if (Dst == NULL || Capacity <= 0)
+	{
+		return false;
+	}
+	Size = GetModuleFileNameA(NULL, Dst, (DWORD)Capacity);
+	if (Size == 0 || Size >= (DWORD)Capacity)
+	{
+		Dst[0] = 0;
+		return false; // the path does not fit
+	}
+	Cut = FileSystem_PathFileName(Dst);
+	if (Cut != Dst)
+	{
+		Cut[-1] = 0; // cut the file name together with its separator
+		return true;
+	}
+	Dst[0] = 0; // no separator: the executable lives in the drive root
+	return true;
+}

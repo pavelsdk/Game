@@ -1,35 +1,35 @@
 #pragma once
 
 /*
-	Central FileSystem Module
+        Central FileSystem Module
 
-	Rules
-	================================================================================
-	- Call Memory_Initialize() first, then FileSystem_Initialize(), from the
-			main thread. FileSystem_Shutdown() before Memory_Shutdown().
-	- Every buffer this module hands out comes from the memory module and is
-			freed with the matching allocator free (documented per function).
-	- All functions are thread safe (synchronous Win32 I/O); a single handle
-			must not be used from two threads at once (as with the OS handles).
-	- Paths are plain ANSI, at most MAX_PATH-1 characters; '\' and '/' are
-			both accepted as separators on input, path helpers emit '\'.
-	- Failures never crash: NULL / false / 0. The module is silent.
+        Rules
+        ================================================================================
+        - Call Memory_Initialize() first, then FileSystem_Initialize(), from the
+                        main thread. FileSystem_Shutdown() before Memory_Shutdown().
+        - Every buffer this module hands out comes from the memory module and is
+                        freed with the matching allocator free (documented per function).
+        - All functions are thread safe (synchronous Win32 I/O); a single handle
+                        must not be used from two threads at once (as with the OS handles).
+        - Paths are plain ANSI, at most MAX_PATH-1 characters; '\' and '/' are
+                        both accepted as separators on input, path helpers emit '\'.
+        - Failures never crash: NULL / false / 0. The module is silent.
 
-	Notes
-	================================================================================
-	- Whole-file reads allocate exactly the file size through the caller's
-			MemoryGp and tag it for the leak report; free the buffer with
-			MemoryGp_Free. An empty file succeeds with a NULL buffer.
-	- Streaming handles and directory iterators live in one internal gp; they
-			are returned by FileSystem_Close / FileSystem_End.
-	- Directory iteration never yields "." and "..".
-	- Writes are plain overwrites (CREATE_ALWAYS), not atomic renames.
-	- Path helpers are pure string functions: no initialization, no I/O.
+        Notes
+        ================================================================================
+        - Whole-file reads allocate exactly the file size through the caller's
+                        MemoryGp and tag it for the leak report; free the buffer with
+                        MemoryGp_Free. An empty file succeeds with a NULL buffer.
+        - Streaming handles and directory iterators live in one internal gp; they
+                        are returned by FileSystem_Close / FileSystem_End.
+        - Directory iteration never yields "." and "..".
+        - Writes are plain overwrites (CREATE_ALWAYS), not atomic renames.
+        - Path helpers are pure string functions: no initialization, no I/O.
 
-	Build
-	================================================================================
-	- Part of the Kernel project (Kernel\FileSystem\FileSystem.c), built as
-			the static Kernel.lib.
+        Build
+        ================================================================================
+        - Part of the Kernel project (Kernel\FileSystem\FileSystem.c), built as
+                        the static Kernel.lib.
 */
 
 
@@ -38,14 +38,14 @@
 // Open modes for FileSystem_Open.
 enum
 {
-	FileSystemModeRead = 0, // existing file only
-	FileSystemModeWrite = 1, // truncate or create
-	FileSystemModeAppend = 2 // create when missing; position at the end
+        FileSystemModeRead = 0, // existing file only
+        FileSystemModeWrite = 1, // truncate or create
+        FileSystemModeAppend = 2 // create when missing; position at the end
 };
 
 typedef struct FileSystemParams
 {
-	STR Name; // optional, copied into memory reports ("fs" when NULL)
+        STR Name; // optional, copied into memory reports ("fs" when NULL)
 } FileSystemParams;
 
 /* Create the module's internal gp allocator. Returns false when the memory
@@ -135,9 +135,9 @@ Bool FileSystem_DeleteDirectory(STR Path);
 
 typedef struct FileSystemEntry
 {
-	C8 Name[264]; // NUL-terminated base name
-	ISize Size; // file size in bytes, 0 for directories
-	Bool Directory;
+        C8 Name[264]; // NUL-terminated base name
+        ISize Size; // file size in bytes, 0 for directories
+        Bool Directory;
 } FileSystemEntry;
 
 typedef struct FileSystemIter FileSystemIter;
@@ -168,3 +168,11 @@ STR FileSystem_PathFileName(STR Path);
 * Returns NULL when there is none; a leading dot alone (".gitignore") is a
 * name, not an extension. Never fails for a non-NULL path. */
 STR FileSystem_PathExtension(STR Path);
+
+// Process paths (one OS call each, no initialization required)
+
+/* The directory of the running executable, without the trailing separator
+* ("C:\Game\Bin" for "C:\Game\Bin\Client.exe"). Empty when the executable
+* lives in the drive root; false for bad arguments or when the path does not
+* fit. */
+Bool FileSystem_ExeDirectory(C8* Dst, ISize Capacity);

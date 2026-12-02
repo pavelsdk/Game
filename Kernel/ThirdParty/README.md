@@ -82,7 +82,8 @@ The pair is the official release amalgamation (not the split repo sources). Trim
 
 `xxhash.h` (Cyan4973, v0.8.2) — extremely fast non-cryptographic hash (XXH32/XXH64/XXH3_64/XXH3_128) for asset hashing, cache keys and checksums. BSD 2-Clause, see `Xxhash/LICENSE`.
 
-Two integration styles, pick one per program:
+The Kernel adopts it through `Kernel/Hash` (`Hash_String32` / `Hash_String64` / `Hash_Data64` / `Hash_Combine64`),
+compiled with `XXH_INLINE_ALL` in `Hash.c`. Two integration styles otherwise, pick one per program:
 
 ```c
 #define XXH_IMPLEMENTATION /* plus XXH_STATIC_LINKING_ONLY for the unstable APIs */
@@ -111,11 +112,12 @@ Self-contained; the optional `constant_fast_div.h` and its generated 16-bit tabl
 
 ## Adoption plan
 
-`Json` is vendored and adopted by the Settings module; `Miniz` is vendored and compiled but not yet referenced. Everything else below is vendored but intentionally not yet included by any Kernel or GameLogic source file; each library is adopted when its workstream lands, not before (an unused seam today is a bug surface tomorrow). The plan, by trigger:
+`Json` is vendored and adopted by the Settings module; `Xxhash` is vendored and adopted by the Hash module;
+`Miniz` is vendored and compiled but not yet referenced. Everything else below is vendored but intentionally not yet included by any Kernel or GameLogic source file; each library is adopted when its workstream lands, not before (an unused seam today is a bug surface tomorrow). The plan, by trigger:
 
 - glTF content pipeline (Blender modular kits, `.gltf` / `.glb`): `Json/json.h` for the scene graph and extension blocks, `Stb/stb_image.h` for textures, `Miniz` for the archive side of asset packs.
-- Optimized binary format: `Xxhash/xxhash.h` for content-hash cache keys and chunk checksums, `Miniz` deflate for optional chunk compression.
+- Optimized binary format: `Hash` for content-hash cache keys and chunk checksums (through `Hash_Data64Seeded`), `Miniz` deflate for optional chunk compression.
 - In-game developer tools (text overlays): `Stb/stb_truetype.h` and `Stb/stb_rect_pack.h` for glyph atlases, `Utf8/utf8.h` for codepoint iteration, later `Stb/stb_image_write.h` for screenshot and debug-dump features.
 - GameLogic scene code (once world transforms land): `Cglm` with `CGLM_FORCE_DEPTH_ZERO_TO_ONE`; the Kernel's hand-rolled `Utils/Math.h` stays as is - it encodes the Vulkan y-down / 0..1 depth conventions directly and is tested hot-path code, so swapping it for a vendored equivalent is not a clear gain.
 - Kernel unit tests: `Utest/utest.h` (and a `Tests` project in the solution).
-- Revisited later, no trigger yet: `Stb/stb_sprintf.h` (all formatting is Windows CRT `snprintf` on cold diagnostic paths), `Stb/stb_ds.h`, `Stb/stb_image_resize2.h`, `Libdivide/libdivide.h` (no hot non-constant integer division exists; the cluster tile math is compile-time constants).
+- Revisited later, no trigger yet: `Stb/stb_sprintf.h` (all formatting is Windows CRT `snprintf` on cold diagnostic paths), `Stb/stb_image_resize2.h`, `Libdivide/libdivide.h` (no hot non-constant integer division exists; the cluster tile math is compile-time constants). `Stb/stb_ds.h` stays vendored but will not be adopted: it reallocates internally, which bypasses the memory module's leak tracking; the hand-rolled `Kernel/Containers` (typed array, U64 key map, generational handle pool on the gp allocators) owns that role instead.

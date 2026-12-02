@@ -31,6 +31,10 @@
     <ClInclude Include="UI\UI.h" />
     <ClInclude Include="IO\IO.h" />
     <ClInclude Include="Settings\Settings.h" />
+    <ClInclude Include="Logging\Logging.h" />
+    <ClInclude Include="Time\Time.h" />
+    <ClInclude Include="Hash\Hash.h" />
+    <ClInclude Include="Containers\Containers.h" />
     <ClInclude Include="Renderer\Renderer.h" />
     <ClInclude Include="Renderer\RendererInternal.h" />
     <ClInclude Include="Shaders\Shaders.h" />
@@ -260,6 +264,10 @@
     <ClCompile Include="FileSystem\FileSystem.c" />
     <ClCompile Include="IO\IO.c" />
     <ClCompile Include="Settings\Settings.c" />
+    <ClCompile Include="Logging\Logging.c" />
+    <ClCompile Include="Time\Time.c" />
+    <ClCompile Include="Hash\Hash.c" />
+    <ClCompile Include="Containers\Containers.c" />
     <ClCompile Include="Logging\Crash.c" />
     <ClCompile Include="Memory\MemoryBuddy.c" />
     <ClCompile Include="Memory\MemoryCore.c" />

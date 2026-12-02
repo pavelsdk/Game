@@ -8,8 +8,8 @@
 #include "Player/Player.h"
 #include "DevTools/DevTools.h"
 #include "../Kernel/Settings/Settings.h"
+#include "../Kernel/Time/Time.h"
 
-#include <windows.h>
 #include <string.h>
 
 typedef struct GameLogicState
@@ -17,32 +17,14 @@ typedef struct GameLogicState
         Bool Initialized;
         Player Player;
         RendererEnvironment Environment;
-        I64 Frequency; // QueryPerformanceCounter ticks per second
-        I64 LastCounter; // ticks of the previous update, 0 before the first
 } GameLogicState;
 
 static GameLogicState GlobalGameLogic;
-
-static F32 GameLogicDelta(I64 Now, I64 Last, I64 Frequency)
-{
-        F64 Seconds = (F64)(Now - Last) / (F64)Frequency;
-
-        if (Seconds < 0.0)
-        {
-                return 0.0f;
-        }
-        if (Seconds > 0.25) // one clamp for hitches, sleep and breakpoints
-        {
-                return 0.25f;
-        }
-        return (F32)Seconds;
-}
 
 Bool GameLogic_Initialize(const GameLogicParams* Params)
 {
         PlayerParams PlayerArguments;
         RendererEnvironment* Environment;
-        LARGE_INTEGER Frequency;
 
         if (GlobalGameLogic.Initialized)
         {
@@ -68,11 +50,6 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->AmbientColor[2] = 0.04f;
         Environment->Exposure = 1.1f;
         DevTools_Reset();
-        if (QueryPerformanceFrequency(&Frequency) == 0 || Frequency.QuadPart <= 0)
-        {
-                return false;
-        }
-        GlobalGameLogic.Frequency = Frequency.QuadPart;
         GlobalGameLogic.Initialized = true;
         return true;
 }
@@ -92,22 +69,13 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
         GameLogicState* State = &GlobalGameLogic;
         DevToolsFrame Tools;
         RendererCamera Camera;
-        LARGE_INTEGER Counter;
 
         if (!State->Initialized || Frame == NULL || Frame->Window == NULL || Frame->Output == NULL)
         {
                 return false;
         }
-        QueryPerformanceCounter(&Counter);
-        if (State->LastCounter != 0)
-        {
-                Tools.DeltaSeconds = GameLogicDelta(Counter.QuadPart, State->LastCounter, State->Frequency);
-        }
-        else
-        {
-                Tools.DeltaSeconds = 0.0f; // the first frame has no previous one
-        }
-        State->LastCounter = Counter.QuadPart;
+        Time_NewFrame();
+        Tools.DeltaSeconds = Time_FrameDelta(); // clamped, a hitch never teleports the player
 
         Tools.Output = Frame->Output;
         Tools.Player = &State->Player;

@@ -3,35 +3,117 @@
 #include "../Kernel/Shaders/Shaders.h"
 #include "../Kernel/UI/UI.h"
 #include "../Kernel/FileSystem/FileSystem.h"
-#include "../Kernel/Renderer/Renderer.h"
+#include "../Kernel/Logging/Logging.h"
 #include "../Kernel/Logging/Crash.h"
 #include "../Kernel/IO/IO.h"
 #include "../Kernel/Settings/Settings.h"
+#include "../Kernel/Time/Time.h"
+#include "../Kernel/Renderer/Renderer.h"
 #include "../GameLogic/GameLogic.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define CLIENT_SETTINGS_PATH "Settings.json"
+#define CLIENT_SETTINGS_SUBPATH "Bin\\Settings\\Settings.json" // under the game root (the executable's directory)
+#define CLIENT_LOG_SUBPATH "Bin\\Logs\\Engine.log"
 #define CLIENT_WINDOW_WIDTH_DEFAULT 1600 // windowed restore size, fullscreen overrides it
 #define CLIENT_WINDOW_HEIGHT_DEFAULT 900
+#define CLIENT_FRAMES_IN_FLIGHT_DEFAULT 2
 
-typedef struct ClientVideoSettings
+typedef struct ClientSettings
 {
-        U32 Width; // windowed client width, Video section
-        U32 Height;
-        U32 Fullscreen; // start borderless fullscreen
-        U32 Vsync; // the output presents with FIFO vsync
-} ClientVideoSettings;
+        U32 WindowWidth; // Video section
+        U32 WindowHeight;
+        U32 WindowFullscreen; // start borderless fullscreen
+        U32 WindowVsync; // the output presents with FIFO vsync
+        U32 RendererDebug; // Renderer section: validation layer and debug messenger
+        U32 FramesInFlight; // swapchain frame slots
+} ClientSettings;
 
-static ClientVideoSettings ClientVideo;
+static ClientSettings ClientVideo;
+static C8 ClientSettingsPath[512];
+static C8 ClientLogPath[512];
+static Bool ClientSettingsCreated; // first run: rewritten once the GameLogic player section is registered
 
-static void ClientRegisterVideoSettings()
+static void ClientRegisterSettings()
 {
-        ClientVideo.Width = Settings_RegisterInt("Video", "Width", CLIENT_WINDOW_WIDTH_DEFAULT);
-        ClientVideo.Height = Settings_RegisterInt("Video", "Height", CLIENT_WINDOW_HEIGHT_DEFAULT);
-        ClientVideo.Fullscreen = Settings_RegisterBool("Video", "Fullscreen", true);
-        ClientVideo.Vsync = Settings_RegisterBool("Video", "Vsync", true);
+        ClientVideo.WindowWidth = Settings_RegisterInt("Video", "Width", CLIENT_WINDOW_WIDTH_DEFAULT);
+        ClientVideo.WindowHeight = Settings_RegisterInt("Video", "Height", CLIENT_WINDOW_HEIGHT_DEFAULT);
+        ClientVideo.WindowFullscreen = Settings_RegisterBool("Video", "Fullscreen", true);
+        ClientVideo.WindowVsync = Settings_RegisterBool("Video", "Vsync", true);
+        ClientVideo.RendererDebug = Settings_RegisterBool("Renderer", "Debug", true);
+        ClientVideo.FramesInFlight = Settings_RegisterInt("Renderer", "FramesInFlight", CLIENT_FRAMES_IN_FLIGHT_DEFAULT);
+}
+
+// Full path of a game root sub path; a missing executable directory keeps
+// the plain relative sub path (the working directory).
+static void ClientBuildPath(C8* Dst, ISize Capacity, STR SubPath)
+{
+        C8 Root[384];
+
+        if (FileSystem_ExeDirectory(Root, (ISize)sizeof(Root)) && FileSystem_PathJoin(Dst, Capacity, Root, SubPath) != (ISize)-1)
+        {
+                return;
+        }
+        if (SubPath != NULL && strlen(SubPath) < (USize)Capacity)
+        {
+                strcpy(Dst, SubPath);
+        }
+}
+
+// Create every missing directory level of the parent of the file path.
+static void ClientCreateDirectories(STR FilePath)
+{
+        C8 Dir[512];
+        ISize I;
+        ISize Length;
+
+        if (FilePath == NULL)
+        {
+                return;
+        }
+        Length = (ISize)strlen(FilePath);
+        if (Length <= 0 || Length >= (ISize)sizeof(Dir))
+        {
+                return;
+        }
+        memcpy(Dir, FilePath, (USize)Length + 1);
+        for (I = 0; I < Length; I++)
+        {
+                if (Dir[I] == '\\' || Dir[I] == '/')
+                {
+                        C8 Separator = Dir[I];
+
+                        Dir[I] = '\0';
+                        FileSystem_CreateDirectory(Dir); // an existing level just fails, ignored
+                        Dir[I] = Separator;
+                }
+        }
+}
+
+/* Load the settings file over the registry; on the first run (like the
+* renderer pipeline cache) create it with the code defaults so the player
+* can edit it. A malformed file keeps the defaults. */
+static void ClientLoadSettings()
+{
+        if (FileSystem_Exists(ClientSettingsPath))
+        {
+                if (!Settings_Load(ClientSettingsPath))
+                {
+                        Logging_Write(LoggingLevelWarning, LoggingCategoryEngine, "settings file is malformed, the defaults stay");
+                }
+                return;
+        }
+        ClientCreateDirectories(ClientSettingsPath);
+        if (Settings_Save(ClientSettingsPath))
+        {
+                ClientSettingsCreated = true;
+                Logging_Write(LoggingLevelInfo, LoggingCategoryEngine, "settings file created with the defaults: %s", ClientSettingsPath);
+        }
+        else
+        {
+                Logging_Write(LoggingLevelWarning, LoggingCategoryEngine, "settings file cannot be created, the defaults stay");
+        }
 }
 
 // Reverse of the startup ladder from whatever stage was reached; the
@@ -45,9 +127,12 @@ static void ClientShutdown(UiWindow* Window, RendererOutput* Output)
         Renderer_Shutdown();
         Ui_Shutdown();
         Shaders_Shutdown();
-        Crash_Shutdown();
         Settings_Shutdown();
         FileSystem_Shutdown();
+        Time_Shutdown();
+        Memory_SetReportSink(NULL); // back to the default sink before Logging goes away
+        Logging_Shutdown();
+        Crash_Shutdown();
         Memory_Shutdown();
 }
 
@@ -55,6 +140,8 @@ int main()
 {
         MemoryInitParams MemoryParams;
         CrashParams CrashArguments;
+        LoggingParams LoggingArguments;
+        TimeParams TimeArguments;
         FileSystemParams FileSystemArguments;
         SettingsParams SettingsArguments;
         UiParams UiArguments;
@@ -72,8 +159,6 @@ int main()
         Bool WindowFullscreen;
         Bool Running = true;
 
-        printf("kernel version is %s\n", Kernel_GetVersion());
-
         memset(&MemoryParams, 0, sizeof(MemoryParams));
         if (!Memory_Initialize(&MemoryParams))
         {
@@ -84,14 +169,35 @@ int main()
         if (!Crash_Initialize(&CrashArguments))
         {
                 printf("crash module failed to initialize\n");
-                ClientShutdown(NULL, NULL);
                 return 1;
         }
         Crash_Mark("engine startup");
         // Crash_Test(); // uncomment to verify the crash handler end to end
+        ClientBuildPath(ClientSettingsPath, (ISize)sizeof(ClientSettingsPath), CLIENT_SETTINGS_SUBPATH);
+        ClientBuildPath(ClientLogPath, (ISize)sizeof(ClientLogPath), CLIENT_LOG_SUBPATH);
+        memset(&LoggingArguments, 0, sizeof(LoggingArguments));
+        LoggingArguments.Path = ClientLogPath;
+        LoggingArguments.Console = true;
+        if (!Logging_Initialize(&LoggingArguments))
+        {
+                printf("logging module failed to initialize\n");
+                ClientShutdown(NULL, NULL);
+                return 1;
+        }
+        Memory_SetReportSink(Logging_MemorySink); // memory reports join the log file
+        Logging_Write(LoggingLevelInfo, LoggingCategoryEngine, "kernel version is %s", Kernel_GetVersion());
+        Crash_Mark("logging module initialized");
+        memset(&TimeArguments, 0, sizeof(TimeArguments));
+        if (!Time_Initialize(&TimeArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "time module failed to initialize");
+                ClientShutdown(NULL, NULL);
+                return 1;
+        }
+        Crash_Mark("time module initialized");
         if (!Shaders_Initialize())
         {
-                printf("shaders module failed to initialize: %s\n", Shaders_GetLastError());
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "shaders module failed to initialize: %s", Shaders_GetLastError());
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
@@ -99,7 +205,7 @@ int main()
         memset(&FileSystemArguments, 0, sizeof(FileSystemArguments));
         if (!FileSystem_Initialize(&FileSystemArguments))
         {
-                printf("file system module failed to initialize\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "file system module failed to initialize");
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
@@ -107,20 +213,17 @@ int main()
         memset(&SettingsArguments, 0, sizeof(SettingsArguments));
         if (!Settings_Initialize(&SettingsArguments))
         {
-                printf("settings module failed to initialize\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "settings module failed to initialize");
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
-        ClientRegisterVideoSettings();
-        if (!Settings_Load(CLIENT_SETTINGS_PATH))
-        {
-                printf("settings file is malformed, the defaults stay\n");
-        }
+        ClientRegisterSettings();
+        ClientLoadSettings();
         Crash_Mark("settings module initialized");
         memset(&UiArguments, 0, sizeof(UiArguments));
         if (!Ui_Initialize(&UiArguments))
         {
-                printf("ui module failed to initialize\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "ui module failed to initialize");
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
@@ -128,32 +231,32 @@ int main()
         memset(&IoArguments, 0, sizeof(IoArguments));
         if (!Io_Initialize(&IoArguments))
         {
-                printf("io module failed to initialize\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "io module failed to initialize");
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
         Crash_Mark("io module initialized");
         memset(&RendererArguments, 0, sizeof(RendererArguments));
-        RendererArguments.Debug = true;
+        RendererArguments.Debug = Settings_GetBool(ClientVideo.RendererDebug);
         if (!Renderer_Initialize(&RendererArguments))
         {
-                printf("renderer module failed to initialize: %s\n", Renderer_GetLastError());
+                Logging_Write(LoggingLevelError, LoggingCategoryRenderer, "renderer module failed to initialize: %s", Renderer_GetLastError());
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
         memset(&Adapter, 0, sizeof(Adapter));
         Renderer_GetAdapter(&Adapter);
-        printf("renderer adapter: %s\n", Adapter.Name);
+        Logging_Write(LoggingLevelInfo, LoggingCategoryRenderer, "renderer adapter: %s", Adapter.Name);
         Crash_Mark("renderer module initialized");
 
-        WindowWidth = Settings_GetInt(ClientVideo.Width);
-        WindowHeight = Settings_GetInt(ClientVideo.Height);
+        WindowWidth = Settings_GetInt(ClientVideo.WindowWidth);
+        WindowHeight = Settings_GetInt(ClientVideo.WindowHeight);
         if (WindowWidth <= 0 || WindowHeight <= 0) // a broken file keeps the defaults
         {
                 WindowWidth = CLIENT_WINDOW_WIDTH_DEFAULT;
                 WindowHeight = CLIENT_WINDOW_HEIGHT_DEFAULT;
         }
-        WindowFullscreen = Settings_GetBool(ClientVideo.Fullscreen);
+        WindowFullscreen = Settings_GetBool(ClientVideo.WindowFullscreen);
 
         memset(&WindowParams, 0, sizeof(WindowParams));
         WindowParams.Title = "Phosphor";
@@ -167,38 +270,42 @@ int main()
         Window = UiWindow_Create(&WindowParams);
         if (Window == NULL)
         {
-                printf("window creation failed\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "window creation failed");
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
         Crash_Mark("window created");
         if (!Io_AttachWindow(Window))
         {
-                printf("window attach failed\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "window attach failed");
                 ClientShutdown(Window, NULL);
                 return 1;
         }
 
         memset(&OutputParams, 0, sizeof(OutputParams));
         OutputParams.Window = Window;
-        OutputParams.FramesInFlight = 2;
-        OutputParams.Vsync = Settings_GetBool(ClientVideo.Vsync);
+        OutputParams.FramesInFlight = (U32)Settings_GetInt(ClientVideo.FramesInFlight); // the renderer clamps it into [1, RENDERER_MAX_FRAMES]
+        OutputParams.Vsync = Settings_GetBool(ClientVideo.WindowVsync);
         Output = RendererOutput_Create(&OutputParams);
         if (Output == NULL)
         {
-                printf("renderer output creation failed\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryRenderer, "renderer output creation failed");
                 ClientShutdown(Window, NULL);
                 return 1;
         }
         Crash_Mark("renderer output created");
 
         memset(&GameLogicArguments, 0, sizeof(GameLogicArguments));
-        GameLogicArguments.SettingsPath = CLIENT_SETTINGS_PATH;
+        GameLogicArguments.SettingsPath = ClientSettingsPath;
         if (!GameLogic_Initialize(&GameLogicArguments))
         {
-                printf("game logic failed to initialize\n");
+                Logging_Write(LoggingLevelError, LoggingCategoryGame, "game logic failed to initialize");
                 ClientShutdown(Window, Output);
                 return 1;
+        }
+        if (ClientSettingsCreated)
+        {
+                Settings_Save(ClientSettingsPath); // the player section registered above joins the created file
         }
         Crash_Mark("game logic initialized");
 

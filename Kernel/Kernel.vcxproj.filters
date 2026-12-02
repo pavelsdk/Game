@@ -55,6 +55,18 @@
     <Filter Include="Settings">
       <UniqueIdentifier>{ACD543BD-271D-49EA-8B77-55E0BA5395F3}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Logging">
+      <UniqueIdentifier>{3B7E1C2A-5D8F-4E9A-8C4B-1F6D2E7A8C31}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Time">
+      <UniqueIdentifier>{4C8F2D3B-6E9A-4F0B-9D5C-2A7E3F8B9D42}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Hash">
+      <UniqueIdentifier>{5D9E3E4C-7F0A-4A1C-8E6D-3B8F4A9C0E53}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Containers">
+      <UniqueIdentifier>{6EAF4F5D-8A1B-4B2D-9F7E-4C9A5B0D1F64}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Kernel.h">
@@ -678,6 +690,18 @@
     <ClInclude Include="Settings\Settings.h">
       <Filter>Settings</Filter>
     </ClInclude>
+    <ClInclude Include="Logging\Logging.h">
+      <Filter>Logging</Filter>
+    </ClInclude>
+    <ClInclude Include="Time\Time.h">
+      <Filter>Time</Filter>
+    </ClInclude>
+    <ClInclude Include="Hash\Hash.h">
+      <Filter>Hash</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers\Containers.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
     <ClInclude Include="Renderer\Renderer.h">
       <Filter>Renderer</Filter>
     </ClInclude>
@@ -771,6 +795,18 @@
     </ClCompile>
     <ClCompile Include="Settings\Settings.c">
       <Filter>Settings</Filter>
+    </ClCompile>
+    <ClCompile Include="Logging\Logging.c">
+      <Filter>Logging</Filter>
+    </ClCompile>
+    <ClCompile Include="Time\Time.c">
+      <Filter>Time</Filter>
+    </ClCompile>
+    <ClCompile Include="Hash\Hash.c">
+      <Filter>Hash</Filter>
+    </ClCompile>
+    <ClCompile Include="Containers\Containers.c">
+      <Filter>Containers</Filter>
     </ClCompile>
     <ClCompile Include="Memory\MemoryBuddy.c">
       <Filter>Zdrojové soubory</Filter>
