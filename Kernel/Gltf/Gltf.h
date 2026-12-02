@@ -38,7 +38,12 @@
         - Failures never crash the process: functions return NULL / false / 0
                         and the module is silent. A failed load produces an empty
                         scene or an invalid handle; a failed texture decodes to a
-                        skipped texture (the material renders with its factors).
+                        skipped texture (the material renders with its factors,
+                        and a failed metallic-roughness texture also drops the
+                        metallic factor to 0, because the exporter writes 1.0
+                        factors next to a connected texture - a fully metallic
+                        surface must not be the failure look; the failures count
+                        in GltfSceneStats.FailedTextureCount).
 
         Notes
         ================================================================================
@@ -148,6 +153,7 @@ typedef struct GltfSceneStats
         U32 VertexCount; // vertices across every instance
         U32 IndexCount; // indices across every instance
         U32 TextureCount; // textures referenced by the scene's materials
+        U32 FailedTextureCount; // referenced images that failed to read or decode (those material slots render with the factors)
         U32 MaterialCount; // deduped material records of the scene
         U32 SkippedPrimitiveCount; // primitives skipped (non-triangles, Draco, bad data)
 } GltfSceneStats;
@@ -155,6 +161,7 @@ typedef struct GltfSceneStats
 typedef struct GltfParams
 {
         STR Name; // optional, copied into memory reports ("gltf" when NULL)
+        ISize LargeArenaSize; // optional, the gp buddy arena of the load buffers (source files, geometry), 0 -> 512 MiB, (ISize)-1 disables the large path
 } GltfParams;
 
 /* Create the module's internal gp allocator and containers. Returns false

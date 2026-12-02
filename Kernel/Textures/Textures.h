@@ -73,6 +73,7 @@ typedef U64 TextureHandle;
 typedef struct TexturesParams
 {
         STR Name; // optional, copied into memory reports ("textures" when NULL)
+        ISize LargeArenaSize; // optional, the gp buddy arena of the decode buffers, 0 -> 512 MiB, (ISize)-1 disables the large path
 } TexturesParams;
 
 /* Create the module's internal gp allocator and containers. Returns false

@@ -56,6 +56,11 @@ Bool Textures_Initialize(const TexturesParams* Params)
         memset(&GlobalTextures, 0, sizeof(GlobalTextures));
         memset(&GpParams, 0, sizeof(GpParams));
         GpParams.Name = Params && Params->Name ? Params->Name : "textures";
+        // the decode buffers are large and transient (a 2K image is 16 MiB of
+        // RGBA8, a 4K is 64 MiB, every one a buddy block of the next power of
+        // two), so the arena dwarfs the gp's 64 MiB default: the pages commit
+        // on use, the reservation is address space only
+        GpParams.LargeArenaSize = Params && Params->LargeArenaSize ? Params->LargeArenaSize : (ISize)512 << 20;
         GlobalTextures.Gp = MemoryGp_Create(&GpParams);
         GlobalTextures.Records = HandlePool_Create(GlobalTextures.Gp, (ISize)sizeof(TextureRecord), 16, MemoryTagAssets);
         GlobalTextures.ByContent = ContainerMap_Create(GlobalTextures.Gp, sizeof(TextureHandle), 64, MemoryTagAssets);

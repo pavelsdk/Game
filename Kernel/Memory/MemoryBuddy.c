@@ -313,11 +313,11 @@ static void* BuddyAllocImpl(MemoryBuddy* B, ISize Size, ISize Alignment, U32 Tag
 
 	if (B->Val[1] == MEMORY_BUDDY_NONE || B->Val[1] < K)
 	{
-		U32 Largest = (B->Val[1] == MEMORY_BUDDY_NONE) ? 0 : B->Val[1];
+		U64 Largest = B->Val[1] == MEMORY_BUDDY_NONE ? 0 : ((U64)1 << B->Val[1]);
 		ReleaseSRWLockExclusive(&B->Lock);
 		Memory_Report("[MEMORY][BUDDY] '%s' out of space for %llu bytes (largest free block: %llu) loc=%s:%d",
 			B->Node.Name, (unsigned long long)Eff,
-			(unsigned long long)((U64)1 << Largest),
+			(unsigned long long)Largest,
 			File ? File : "?", Line);
 		return NULL;
 	}

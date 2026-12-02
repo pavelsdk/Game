@@ -69,6 +69,7 @@ typedef struct GltfRequest
         GltfImageSource* ImageSources;
         U32 ImageCount;
         TexturePixels* ImagePixels; // one per image, Data NULL until decoded (a failed decode stays NULL)
+        U8* ImageUsed; // one flag per image, set when a material references it (the failed-load count counts referenced images only)
         GltfPrimitive* Primitives;
         U32 PrimitiveCount;
         U32 SkippedPrimitiveCount;
@@ -168,6 +169,12 @@ Bool Gltf_Initialize(const GltfParams* Params)
         memset(&GlobalGltf, 0, sizeof(GlobalGltf));
         memset(&GpParams, 0, sizeof(GpParams));
         GpParams.Name = Params && Params->Name ? Params->Name : "gltf";
+        // a load holds the source image files, the parse tree and the decoded
+        // geometry in the gp until its assembly ends (tens to hundreds of MiB
+        // of a real Blender scene), so the arena dwarfs the gp's 64 MiB
+        // default: the pages commit on use, the reservation is address space
+        // only
+        GpParams.LargeArenaSize = Params && Params->LargeArenaSize ? Params->LargeArenaSize : (ISize)512 << 20;
         GlobalGltf.Gp = MemoryGp_Create(&GpParams);
         GlobalGltf.Scenes = HandlePool_Create(GlobalGltf.Gp, (ISize)sizeof(GltfSceneRecord), 16, MemoryTagAssets);
         GlobalGltf.LiveScenes = ContainerArray_Create(GlobalGltf.Gp, sizeof(GltfSceneHandle), MemoryTagAssets);
@@ -318,6 +325,10 @@ static void GltfFreeRequest(GltfRequest* Request)
                         Textures_FreePixels(&Request->ImagePixels[I]);
                 }
                 MemoryGp_Free(GlobalGltf.Gp, Request->ImagePixels);
+        }
+        if (Request->ImageUsed != NULL)
+        {
+                MemoryGp_Free(GlobalGltf.Gp, Request->ImageUsed);
         }
         if (Request->Primitives != NULL)
         {
@@ -1034,12 +1045,14 @@ static Bool GltfParseStage(GltfRequest* Request)
         {
                 Request->ImageSources = (GltfImageSource*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(GltfImageSource), MemoryTagAssets);
                 Request->ImagePixels = (TexturePixels*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(TexturePixels), MemoryTagAssets);
-                if (Request->ImageSources == NULL || Request->ImagePixels == NULL)
+                Request->ImageUsed = (U8*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(U8), MemoryTagAssets);
+                if (Request->ImageSources == NULL || Request->ImagePixels == NULL || Request->ImageUsed == NULL)
                 {
                         Request->Failed = true;
                         return false;
                 }
                 memset(Request->ImagePixels, 0, (USize)Request->ImageCount * sizeof(TexturePixels));
+                memset(Request->ImageUsed, 0, (USize)Request->ImageCount);
                 for (I = 0; I < Request->Data->images_count; ++I)
                 {
                         // a failed source keeps an empty slot: that texture is
@@ -1192,7 +1205,12 @@ static TextureHandle GltfTextureForView(GltfRequest* Request, const cgltf_textur
                 return TEXTURE_INVALID;
         }
         ImageIndex = cgltf_image_index(Request->Data, View->texture->image);
-        if (ImageIndex >= Request->ImageCount || Request->ImagePixels[ImageIndex].Data == NULL)
+        if (ImageIndex >= Request->ImageCount)
+        {
+                return TEXTURE_INVALID;
+        }
+        Request->ImageUsed[ImageIndex] = 1; // a referenced image that fails to load counts in the scene stats
+        if (Request->ImagePixels[ImageIndex].Data == NULL)
         {
                 return TEXTURE_INVALID;
         }
@@ -1268,6 +1286,15 @@ static MaterialHandle GltfMaterialForPrimitive(GltfRequest* Request, const cgltf
                 Params.MetallicRoughnessTexture = GltfTextureForView(Request, &Material->pbr_metallic_roughness.metallic_roughness_texture, false, SceneTextures, SceneTextureCount);
                 Params.NormalTexture = GltfTextureForView(Request, &Material->normal_texture, false, SceneTextures, SceneTextureCount);
                 Params.EmissiveTexture = GltfTextureForView(Request, &Material->emissive_texture, true, SceneTextures, SceneTextureCount);
+                // a connected metallic-roughness texture that failed to load must
+                // not stay fully metallic under the renderer's white fallback: the
+                // exporter writes 1.0 factors next to a connected texture, so the
+                // factor itself cannot carry the loss
+                if (Params.MetallicRoughnessTexture == TEXTURE_INVALID
+                        && Material->pbr_metallic_roughness.metallic_roughness_texture.texture != NULL)
+                {
+                        Params.Metallic = 0.0f;
+                }
         }
         return Materials_Create(&Params);
 }
@@ -1444,6 +1471,13 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                 Scene->Stats.TextureCount = Scene->TextureCount;
                 Scene->Stats.MaterialCount = Scene->MaterialCount;
                 Scene->Stats.SkippedPrimitiveCount = Request->SkippedPrimitiveCount;
+                for (I = 0; I < Request->ImageCount; ++I) // a referenced image without pixels failed to read or decode
+                {
+                        if (Request->ImageUsed[I] && Request->ImagePixels[I].Data == NULL)
+                        {
+                                ++Scene->Stats.FailedTextureCount;
+                        }
+                }
         }
         GltfUnregisterRequest(Request);
         GltfFreeRequest(Request);

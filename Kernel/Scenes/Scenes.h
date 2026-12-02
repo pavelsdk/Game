@@ -173,6 +173,8 @@ typedef struct ScenesInfo
         Bool SwitchPending; // a switch is loading
         Bool MainFailed; // the main scene load completed without a scene (missing or broken)
         U32 InstanceCount; // instances of the active scene
+        U32 TextureCount; // textures the active scene's materials loaded
+        U32 FailedTextureCount; // referenced images of the active scene that failed to read or decode
 } ScenesInfo;
 
 void Scenes_GetInfo(ScenesInfo* Out);

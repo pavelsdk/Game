@@ -568,5 +568,13 @@ void Scenes_GetInfo(ScenesInfo* Out)
         Utils_CopyString(Out->PendingPath, GlobalScenes.PendingPath, (ISize)sizeof(Out->PendingPath));
         Out->SwitchPending = GlobalScenes.SwitchPending;
         Out->MainFailed = GlobalScenes.MainFailed;
-        Out->InstanceCount = GlobalScenes.Active != GLTF_SCENE_INVALID ? GltfScene_GetInstanceCount(GlobalScenes.Active) : 0;
+        if (GlobalScenes.Active != GLTF_SCENE_INVALID)
+        {
+                GltfSceneStats Stats;
+
+                GltfScene_GetStats(GlobalScenes.Active, &Stats);
+                Out->InstanceCount = Stats.MeshInstanceCount;
+                Out->TextureCount = Stats.TextureCount;
+                Out->FailedTextureCount = Stats.FailedTextureCount;
+        }
 }

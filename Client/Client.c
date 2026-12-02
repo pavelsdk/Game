@@ -185,6 +185,7 @@ int main()
         Bool Running = true;
 
         memset(&MemoryParams, 0, sizeof(MemoryParams));
+        MemoryParams.ReserveBytes = (ISize)8 << 30; // the content pipeline arenas are 512 MiB each; the reservation is address space only, pages commit on use
         if (!Memory_Initialize(&MemoryParams))
         {
                 printf("memory module failed to initialize\n");
