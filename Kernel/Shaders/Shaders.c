@@ -5,12 +5,11 @@
 
 #include "Shaders.h"
 
+#include "../Utils/Utils.h"
 #include <string.h>
 #include <stdio.h>
 
 #include "ShadersGeneratedData.h"
-
-#define SHADERS_ARRAY_COUNT(A) (sizeof(A) / sizeof((A)[0]))
 
 typedef struct ShadersState
 {
@@ -40,7 +39,7 @@ Bool Shaders_Initialize()
         GlobalShaders.Error[0] = '\0';
         memset(PerShaderCounts, 0, sizeof(PerShaderCounts));
         PreviousKey = 0;
-        for (I = 0; I < SHADERS_ARRAY_COUNT(ShaderVariantRecords); ++I)
+        for (I = 0; I < UTILS_ARRAY_COUNT(ShaderVariantRecords); ++I)
         {
                 const ShaderVariantRecord* Record = &ShaderVariantRecords[I];
                 U64 Key = ((U64)Record->Shader << 32) | Record->Flags;
@@ -124,7 +123,7 @@ static const ShaderVariantRecord* Shaders_FindRecord(U32 Shader, ShaderFlags Fla
         U32 I;
         U32 Index = 0;
 
-        for (I = 0; I < SHADERS_ARRAY_COUNT(ShaderVariantRecords); ++I)
+        for (I = 0; I < UTILS_ARRAY_COUNT(ShaderVariantRecords); ++I)
         {
                 const ShaderVariantRecord* Record = &ShaderVariantRecords[I];
 
@@ -181,7 +180,7 @@ U32 Shaders_GetVariantCount(U32 Shader)
         {
                 return 0;
         }
-        for (I = 0; I < SHADERS_ARRAY_COUNT(ShaderVariantRecords); ++I)
+        for (I = 0; I < UTILS_ARRAY_COUNT(ShaderVariantRecords); ++I)
         {
                 if (ShaderVariantRecords[I].Shader == Shader)
                 {
@@ -200,7 +199,7 @@ Bool Shaders_GetVariantByIndex(U32 Shader, U32 Index, ShaderVariantInfo* Out)
         {
                 return false;
         }
-        for (I = 0; I < SHADERS_ARRAY_COUNT(ShaderVariantRecords); ++I)
+        for (I = 0; I < UTILS_ARRAY_COUNT(ShaderVariantRecords); ++I)
         {
                 const ShaderVariantRecord* Record = &ShaderVariantRecords[I];
 

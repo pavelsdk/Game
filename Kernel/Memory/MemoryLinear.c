@@ -1,33 +1,22 @@
 /*
- MemoryLinear.c - linear / frame allocator (bump pointer with mark & rewind).
+	MemoryLinear.c - linear / frame allocator (bump pointer with mark & rewind).
 
- The workhorse for per-frame scratch memory: allocation is one atomic
- compare-and-swap loop that bounds-checks BEFORE committing the bump, so
- the arena can never hand out overlapping ranges (a failure never rolls
- the top back: another thread may have allocated in between). Aligned
- allocations may leave small holes below the aligned result - the standard
- trade-off of linear allocators. Memory is never returned per allocation;
- instead the owner rewinds to a mark taken with MemoryLinear_Mark(), or resets
- the whole arena.
+	Allocation is a CAS loop that bounds-checks BEFORE committing the bump, so
+	ranges never overlap; a failed loop never rolls the top back (another thread
+	may have allocated in between). Memory is returned only through
+	RewindTo/Reset: rewinding poisons the discarded range (0xDEADBEEF) so
+	use-after-rewind writes are caught by the next allocation's poison check.
+	Pages are committed lazily in 64 KiB steps (a prefix, so no bitmap); Trim()
+	decommits everything above the current top.
 
- Pages are committed lazily in 64 KiB steps (a prefix of the region, so no
- bitmap is needed) and MemoryLinear_Trim() decommits everything above the
- current top. Rewinding poisons the discarded range (0xDEADBEEF) so
- use-after-rewind writes are caught by the next allocation's poison check.
-
- The control struct lives in its own page chunk (NOT in the shared 4 MiB
- metadata region, which never frees: a per-frame create/destroy cycle
- would exhaust it after ~29k cycles) and the arena chunk is reserved
- 64 KiB aligned so that offset alignment equals address alignment for
- every alignment the allocator supports (<= 64 KiB).
-
- Thread safety: allocation is lock-free and safe from any thread. Rewind,
- reset and trim must be externally synchronized with allocations beyond
- the mark (in practice: only the owning thread rewinds/trims, at a frame
- boundary). Linear allocations are not individually tracked in the leak
- registry - a frame allocator that outlives its frame is a usage bug, and
- the allocator shows up in the shutdown report instead.
+	Allocation is lock-free and safe from any thread; rewind, reset and trim must
+	be externally synchronized with allocations beyond the mark (in practice the
+	owning thread, at a frame boundary). The control struct lives in its own page
+	chunk, and the arena is reserved 64 KiB aligned so offset alignment equals
+	address alignment. Linear allocations are not tracked in the leak registry:
+	the allocator shows up in the shutdown report instead.
 */
+
 
 #include "MemoryInternal.h"
 
@@ -109,13 +98,13 @@ MemoryLinear* MemoryLinear_Create(const MemoryLinearParams* Params)
 	{
 		Size = GlobalPageSize;
 	}
-	Size = Memory_AlignUp(Size, GlobalPageSize);
-	if (Size > (1ull << 44))
+	if (Size > (1ull << 44)) // checked before AlignUp: the round-up can wrap
 	{
 		Memory_Report("[MEMORY][LINEAR] SizeBytes %llu is unreasonable",
 			(unsigned long long)Params->SizeBytes);
 		return NULL;
 	}
+	Size = Memory_AlignUp(Size, GlobalPageSize);
 
 	// the control struct lives in its own chunk, returned at destroy
 	SelfSpan = Memory_AlignUp(sizeof(*L), GlobalPageSize);

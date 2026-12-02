@@ -33,7 +33,6 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 Proj;
         mat4 ViewProj;
         mat4 InvProj;
-        mat4 InvView;
         vec4 ClusterGrid; // x,y,z: grid dims, w: cluster count
         vec4 ClusterParams; // x: near, y: far, z: slice scale, w: unused
         vec4 ViewPosition; // xyz in world space
@@ -41,7 +40,6 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 SunDirection; // xyz view space, w unused
         vec4 SunColor; // rgb, w unused
         vec4 Params; // x: light count, y: exposure, z: width, w: height
-        mat4 SunViewProj; // world to the sun shadow clip volume
 } Frame;
 
 struct Light

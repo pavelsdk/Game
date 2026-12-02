@@ -1,35 +1,20 @@
 /*
- Power-of-two buddy allocator over one lazily-committed arena.
+	MemoryBuddy.c - power-of-two buddy allocator over one lazily-committed arena.
 
- Design: headerless blocks + a per-node "largest free block" segment tree
- (one byte per tree node, heap-indexed from 1).
+	Headerless blocks plus a per-node segment tree (one byte per node: val[i] =
+	log2 of the largest free block of node i's subtree, 255 = fully busy): zero
+	per-allocation overhead, O(log n) alloc/free with exact coalescing, and frees
+	validated exactly (bad sizes, double frees, misaligned pointers) without any
+	header. Arena, control struct, tree and page bitmap live in one chunk of the
+	central reservation and are returned together.
 
-   val[i] = log2 of the largest free block inside node i's subtree,
-			or 255 when the subtree has no free space (fully busy).
-
- Consequences:
-   * zero per-allocation overhead - the returned pointer is the raw block,
-	 aligned to its own (power-of-two) size, hence at least MinBlock bytes;
-   * O(log n) alloc/free with exact coalescing;
-   * frees can be validated exactly: the freed node must be "allocated"
-	 (val == 255 with non-busy children), catching bad sizes, double frees
-	 and misaligned pointers without any header.
-
- The whole allocator - arena, control struct, segment tree and page bitmap
- - lives in ONE chunk of the central reservation: the arena sits at the
- chunk start (aligned to the arena size, so every block is naturally
- aligned to its size) and the metadata follows it, so destroying the
- allocator returns everything at once.
-
- Memory policy: only ceil(size/page) pages are committed per allocation
- (not the power-of-two-rounded block size). A free that produces a fully
- free region of 64 KiB or more first feeds a small retention queue
- (MEMORY_BUDDY_DECOMMIT_BUDGET); the queue is decommitted in bulk once the
- budget is exceeded, so tight alloc/free loops no longer pay VirtualFree,
- recommit and zero-fill on every iteration while the footprint still
- tracks live data. Allocation picks the smallest sufficient subtree (best
- fit) so exact-fit blocks are not split needlessly.
+	Only ceil(size/page) pages are committed per allocation (not the rounded block
+	size). A free that produces a fully free region of 64 KiB or more feeds a
+	decommit retention queue (MEMORY_BUDDY_DECOMMIT_BUDGET), decommitted in bulk
+	once the budget is exceeded, so tight alloc/free loops do not pay VirtualFree
+	on every iteration. Allocation is best fit.
 */
+
 
 #include "MemoryInternal.h"
 
@@ -219,13 +204,12 @@ static void BuddyPendingCarve(MemoryBuddy* B, U64 Off, U64 Size)
 	while (I < B->PendingCount)
 	{
 		BuddyPending* E = &B->Pending[I];
-		U64 EOff = E->Off; // saved: the swap-remove below overwrites the slot
 		U64 EEnd = E->Off + E->Size;
 		U64 CEnd = Off + Size;
-		U64 LeftSize = (Off > EOff) ? Off - EOff : 0;
+		U64 LeftSize = (Off > E->Off) ? Off - E->Off : 0;
 		U64 RightSize = (EEnd > CEnd) ? EEnd - CEnd : 0;
 
-		if (EEnd <= Off || CEnd <= EOff)
+		if (EEnd <= Off || CEnd <= E->Off)
 		{
 			++I; // no overlap
 			continue;
@@ -239,11 +223,11 @@ static void BuddyPendingCarve(MemoryBuddy* B, U64 Off, U64 Size)
 			U64 LeftEnd = Off & ~((U64)GlobalPageSize - 1);
 			U64 RightStart = (CEnd + (U64)GlobalPageSize - 1) & ~((U64)GlobalPageSize - 1);
 
-			LeftSize = LeftEnd > EOff ? LeftEnd - EOff : 0;
+			LeftSize = LeftEnd > E->Off ? LeftEnd - E->Off : 0;
 			RightSize = EEnd > RightStart ? EEnd - RightStart : 0;
 			if (LeftSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 			{
-				BuddyPendingAdd(B, EOff, LeftSize);
+				BuddyPendingAdd(B, E->Off, LeftSize);
 			}
 			if (RightSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 			{

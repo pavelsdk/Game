@@ -62,21 +62,28 @@ static VkFormat RendererSwapchain_PickFormat(const VkSurfaceFormatKHR* Formats, 
         return Count > 0 ? Formats[0].format : VK_FORMAT_B8G8R8A8_SRGB;
 }
 
-Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output)
+static Bool RendererSwapchain_FillFormats(RendererOutput* Output, VkSurfaceFormatKHR* Formats, U32* Count)
 {
-        VkSurfaceFormatKHR Formats[16];
-        U32 FormatCount = RENDERER_ARRAY_COUNT(Formats);
+        VkResult Result;
 
-        if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, NULL) != VK_SUCCESS
-                || FormatCount == 0)
+        if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, Count, NULL) != VK_SUCCESS || *Count == 0)
         {
                 return false;
         }
-        if (FormatCount > RENDERER_ARRAY_COUNT(Formats))
+        if (*Count > RENDERER_MAX_FORMATS)
         {
-                FormatCount = RENDERER_ARRAY_COUNT(Formats);
+                *Count = RENDERER_MAX_FORMATS;
         }
-        if (Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &FormatCount, Formats) != VK_SUCCESS)
+        Result = Vk.GetPhysicalDeviceSurfaceFormatsKHR(GlobalRenderer.PhysicalDevice, Output->Surface, Count, Formats);
+        return Result == VK_SUCCESS || Result == VK_INCOMPLETE;
+}
+
+Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output)
+{
+        VkSurfaceFormatKHR Formats[RENDERER_MAX_FORMATS];
+        U32 FormatCount = UTILS_ARRAY_COUNT(Formats);
+
+        if (!RendererSwapchain_FillFormats(Output, Formats, &FormatCount))
         {
                 return false;
         }
@@ -92,7 +99,7 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         VkImageViewCreateInfo ViewInfo;
         VkSemaphoreCreateInfo SemaphoreInfo;
         VkImage Images[RENDERER_MAX_SWAPCHAIN_IMAGES];
-        U32 PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
+        U32 PresentCount = UTILS_ARRAY_COUNT(PresentModes);
         U32 ImageCount;
         U32 I;
         VkResult Result;
@@ -107,11 +114,12 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         {
                 return false;
         }
-        if (PresentCount > RENDERER_ARRAY_COUNT(PresentModes))
+        if (PresentCount > UTILS_ARRAY_COUNT(PresentModes))
         {
-                PresentCount = RENDERER_ARRAY_COUNT(PresentModes);
+                PresentCount = UTILS_ARRAY_COUNT(PresentModes);
         }
-        if (Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, PresentModes) != VK_SUCCESS)
+        Result = Vk.GetPhysicalDeviceSurfacePresentModesKHR(GlobalRenderer.PhysicalDevice, Output->Surface, &PresentCount, PresentModes);
+        if (Result != VK_SUCCESS && Result != VK_INCOMPLETE)
         {
                 return false;
         }
@@ -205,6 +213,10 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         if (Vk.GetSwapchainImagesKHR(GlobalRenderer.Device, Output->Swapchain, &Output->ImageCount, NULL) != VK_SUCCESS
                 || Output->ImageCount == 0 || Output->ImageCount > RENDERER_MAX_SWAPCHAIN_IMAGES)
         {
+                // no per-image object was created yet and the count may even be
+                // driver garbage: clear it so DestroyTargets only drops the
+                // swapchain handle instead of walking past the fixed arrays
+                Output->ImageCount = 0;
                 RendererSwapchain_DestroyTargets(Output);
                 return false;
         }
@@ -265,21 +277,20 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 return false;
         }
 
-        if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, 1, GlobalRenderer.AlbedoFormat,
+        if (!RendererMemory_CreateImage(&Output->Albedo, Output->Width, Output->Height, GlobalRenderer.AlbedoFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-                || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, 1, GlobalRenderer.NormalFormat,
+                || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-                || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, 1, GlobalRenderer.DepthFormat,
+                || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
-                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, 1, GlobalRenderer.HdrFormat,
+                || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
         {
                 RendererSwapchain_DestroyTargets(Output);
                 return false;
         }
-        Output->TargetsUsed = false; // the first frame's barriers start from UNDEFINED
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Albedo.Image, "g-buffer albedo + metallic");
-        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer octahedral normal + roughness + metallic");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer normal + roughness");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
 

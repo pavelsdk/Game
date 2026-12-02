@@ -300,7 +300,11 @@ void MemoryPoison_Fill(void* P, ISize N, U32 Pattern)
 	}
 }
 
-Bool MemoryPoison_Check(const void* P, ISize N, U32 Pattern, STR File, int Line, STR What)
+/* Shared poison scan: true when every 4-byte word of the span still carries
+ * Pattern. File != NULL reports the first modified offset; the silent form
+ * (NULL) is used by the slab paths that check many objects and report a
+ * batch. */
+static Bool PoisonScan(const void* P, ISize N, U32 Pattern, STR File, int Line, STR What)
 {
 	UPointer A = (UPointer)P;
 	ISize I = 0;
@@ -315,8 +319,11 @@ Bool MemoryPoison_Check(const void* P, ISize N, U32 Pattern, STR File, int Line,
 	{
 		if (*(const U32*)(A + I) != Pattern)
 		{
-			Memory_Report("[MEMORY][CORRUPT] %s poison modified at +0x%llx (use-after-free write?) loc=%s:%d",
-				What, (unsigned long long)I, File ? File : "?", Line);
+			if (File != NULL)
+			{
+				Memory_Report("[MEMORY][CORRUPT] %s poison modified at +0x%llx (use-after-free write?) loc=%s:%d",
+					What, (unsigned long long)I, File, Line);
+			}
 			return false;
 		}
 		I += 4;
@@ -333,62 +340,40 @@ Bool MemoryPoison_Check(const void* P, ISize N, U32 Pattern, STR File, int Line,
 	{
 		if (*(const U64*)(A + I) != ((U64)Pattern << 32 | Pattern))
 		{
-			ISize Off = I;
-			if (*(const U32*)(A + I) == Pattern)
+			if (File != NULL)
 			{
-				Off += 4;
+				ISize Off = I;
+				if (*(const U32*)(A + I) == Pattern)
+				{
+					Off += 4;
+				}
+				Memory_Report("[MEMORY][CORRUPT] %s poison modified at +0x%llx (use-after-free write?) loc=%s:%d",
+					What, (unsigned long long)Off, File, Line);
 			}
-			Memory_Report("[MEMORY][CORRUPT] %s poison modified at +0x%llx (use-after-free write?) loc=%s:%d",
-				What, (unsigned long long)Off, File ? File : "?", Line);
 			return false;
 		}
 		I += 8;
 	}
 	if (I < N && *(const U32*)(A + I) != Pattern)
 	{
-		Memory_Report("[MEMORY][CORRUPT] %s poison modified at +0x%llx (use-after-free write?) loc=%s:%d",
-			What, (unsigned long long)I, File ? File : "?", Line);
+		if (File != NULL)
+		{
+			Memory_Report("[MEMORY][CORRUPT] %s poison modified at +0x%llx (use-after-free write?) loc=%s:%d",
+				What, (unsigned long long)I, File, Line);
+		}
 		return false;
 	}
 	return true;
 }
 
+Bool MemoryPoison_Check(const void* P, ISize N, U32 Pattern, STR File, int Line, STR What)
+{
+	return PoisonScan(P, N, Pattern, File, Line, What);
+}
+
 Bool MemoryPoison_Valid(const void* P, ISize N, U32 Pattern)
 {
-	UPointer A = (UPointer)P;
-	ISize I = 0;
-
-	if (!GlobalFeatures.Poison || N == 0)
-	{
-		return true;
-	}
-	MEMORY_ASSERT((N & 3U) == 0 && (A & 3U) == 0);
-
-	while (I < N && ((A + I) & 7U) != 0)
-	{
-		if (*(const U32*)(A + I) != Pattern)
-		{
-			return false;
-		}
-		I += 4;
-	}
-	while (I + 16 <= N)
-	{
-		if (!MemorySimdEqual16((const void*)(A + I), ((U64)Pattern << 32) | Pattern))
-		{
-			break;
-		}
-		I += 16;
-	}
-	while (I + 8 <= N)
-	{
-		if (*(const U64*)(A + I) != ((U64)Pattern << 32 | Pattern))
-		{
-			return false;
-		}
-		I += 8;
-	}
-	return I >= N || *(const U32*)(A + I) == Pattern;
+	return PoisonScan(P, N, Pattern, NULL, 0, NULL);
 }
 
 // one 4-byte word is a legal reuse pattern?
@@ -776,7 +761,10 @@ void MemoryChunk_ReleasePartial(void* Base, ISize Size, U64 Accounted)
 
 	/* the free node must describe exactly the page-rounded extent that
 	 * was reserved, or it could never satisfy the same request again and
-	 * would not coalesce with its neighbours */
+	 * would not coalesce with its neighbours. A foreign Base would poison
+	 * the free list with a wild offset, so it is caught up front. */
+	MEMORY_ASSERT(Base >= (void*)GlobalMemory.ReserveBase
+		&& (U8*)Base < GlobalMemory.ReserveBase + GlobalMemory.ReserveSize);
 	Off = (U64)((U8*)Base - GlobalMemory.ReserveBase);
 
 	AcquireSRWLockExclusive(&GlobalMemory.ReserveLock);
@@ -1426,7 +1414,6 @@ static void RegEmitBatch(const RegEntry* Batch, ISize N, TagSum* Tags, OwnerSum*
 	}
 }
 
-// POSSIBLE REFACTOR: Dynamically assigned tags or remove tags at all, not good directly hardcoding tags!
 void MemoryReg_Report()
 {
 	static STR TagNames[MemoryTagTemp + 2] = {
@@ -1738,6 +1725,7 @@ void Memory_Shutdown()
 	ISize NSurvivors = 0;
 	MemoryAllocatorNode* Node;
 	ISize I;
+	void* MetaBase;
 
 	if (!Memory_IsInitialized())
 	{
@@ -1796,17 +1784,22 @@ void Memory_Shutdown()
 	MEMORY_REL_STORE64(&GlobalMemory.Epoch, GlobalMemory.Epoch + 1);
 	MemorySlab_GlobalReset(GlobalMemory.Epoch);
 
-	VirtualFree(GlobalMemory.MetaBase, 0, MEM_RELEASE);
+	/* null the meta span BEFORE its release: an in-flight FLS callback
+	 * that passed the unlocked epoch checks must see a dead span under
+	 * the lock, not a freed base (both epochs move together on a reset,
+	 * so only the span check stops it from reading the released holder) */
+	MetaBase = GlobalMemory.MetaBase;
+	GlobalMemory.MetaBase = NULL;
+	GlobalMemory.MetaSize = 0;
+	GlobalMemory.MetaCommitted = 0;
+	GlobalMemory.MetaBump = 0;
+	VirtualFree(MetaBase, 0, MEM_RELEASE);
 	VirtualFree(GlobalMemory.ReserveBase, 0, MEM_RELEASE);
 
 	GlobalMemory.ReserveBase = NULL;
 	GlobalMemory.ReserveSize = 0;
 	GlobalMemory.FreeList = NULL;
 	GlobalMemory.NodeCache = NULL;
-	GlobalMemory.MetaBase = NULL;
-	GlobalMemory.MetaSize = 0;
-	GlobalMemory.MetaCommitted = 0;
-	GlobalMemory.MetaBump = 0;
 	GlobalMemory.CommittedBytes = 0;
 	GlobalMemory.PeakCommittedBytes = 0;
 	GlobalMemory.AllocatorsAlive = 0;

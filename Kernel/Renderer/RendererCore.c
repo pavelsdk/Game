@@ -1,9 +1,10 @@
 /*
         RendererCore.c - module lifetime, loader bootstrap, instance and device
-        creation, format probing, upload scratch and the math helpers.
+        creation, format probing, upload scratch and the shared helpers.
 */
 
 #include "RendererInternal.h"
+#include "../FileSystem/FileSystem.h"
 
 RendererState GlobalRenderer;
 
@@ -11,9 +12,9 @@ RendererState GlobalRenderer;
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL RendererDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT Severity, VkDebugUtilsMessageTypeFlagsEXT Types, const VkDebugUtilsMessengerCallbackDataEXT* Data, void* UserData)
 {
-        RENDERER_UNUSED(Severity);
-        RENDERER_UNUSED(Types);
-        RENDERER_UNUSED(UserData);
+        UTILS_UNUSED(Severity);
+        UTILS_UNUSED(Types);
+        UTILS_UNUSED(UserData);
         fprintf(stderr, "[renderer/vulkan] %s\n", Data->pMessage);
         OutputDebugStringA("[renderer/vulkan] ");
         OutputDebugStringA(Data->pMessage);
@@ -21,21 +22,24 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL RendererDebugCallback(VkDebugUtilsMessageS
         return VK_FALSE;
 }
 
-// Instance extension / layer availability
+// Instance extension / layer availability. The bounded enumeration arrays
+// accept VK_INCOMPLETE (more entries exist than fit) and scan what they got.
 
 static Bool RendererCore_HasInstanceExtension(const C8* Name)
 {
         VkExtensionProperties Properties[64];
-        U32 Count = RENDERER_ARRAY_COUNT(Properties);
+        U32 Count = UTILS_ARRAY_COUNT(Properties);
         U32 I;
+        VkResult Result;
 
-        if (Vk.EnumerateInstanceExtensionProperties(NULL, &Count, Properties) != VK_SUCCESS)
+        Result = Vk.EnumerateInstanceExtensionProperties(NULL, &Count, Properties);
+        if (Result != VK_SUCCESS && Result != VK_INCOMPLETE)
         {
                 return false;
         }
-        if (Count > RENDERER_ARRAY_COUNT(Properties))
+        if (Count > UTILS_ARRAY_COUNT(Properties))
         {
-                Count = RENDERER_ARRAY_COUNT(Properties);
+                Count = UTILS_ARRAY_COUNT(Properties);
         }
         for (I = 0; I < Count; ++I)
         {
@@ -50,16 +54,18 @@ static Bool RendererCore_HasInstanceExtension(const C8* Name)
 static Bool RendererCore_HasInstanceLayer(const C8* Name)
 {
         VkLayerProperties Properties[32];
-        U32 Count = RENDERER_ARRAY_COUNT(Properties);
+        U32 Count = UTILS_ARRAY_COUNT(Properties);
         U32 I;
+        VkResult Result;
 
-        if (Vk.EnumerateInstanceLayerProperties(&Count, Properties) != VK_SUCCESS)
+        Result = Vk.EnumerateInstanceLayerProperties(&Count, Properties);
+        if (Result != VK_SUCCESS && Result != VK_INCOMPLETE)
         {
                 return false;
         }
-        if (Count > RENDERER_ARRAY_COUNT(Properties))
+        if (Count > UTILS_ARRAY_COUNT(Properties))
         {
-                Count = RENDERER_ARRAY_COUNT(Properties);
+                Count = UTILS_ARRAY_COUNT(Properties);
         }
         for (I = 0; I < Count; ++I)
         {
@@ -71,27 +77,13 @@ static Bool RendererCore_HasInstanceLayer(const C8* Name)
         return false;
 }
 
-// Bounded string copy (strncpy triggers the /sdl secure-CRT error).
-
-static void RendererCore_CopyString(C8* Dst, const C8* Src, ISize Capacity)
-{
-        ISize I = 0;
-
-        while (I + 1 < Capacity && Src[I] != '\0')
-        {
-                Dst[I] = Src[I];
-                ++I;
-        }
-        Dst[I] = '\0';
-}
-
 // Last initialization failure (read through Renderer_GetLastError)
 
 static C8 RendererErrorText[512];
 
 static void RendererCore_SetError(const C8* Text)
 {
-        RendererCore_CopyString(RendererErrorText, Text, (ISize)sizeof(RendererErrorText));
+        Utils_CopyString(RendererErrorText, Text, (ISize)sizeof(RendererErrorText));
 }
 
 static void RendererCore_SetResultError(const C8* Step, VkResult Result)
@@ -127,18 +119,20 @@ static Bool RendererCore_FormatSupported(VkFormat Format, VkFormatFeatureFlags R
 static Bool RendererCore_PickPhysicalDevice()
 {
         VkPhysicalDevice Devices[16];
-        U32 Count = RENDERER_ARRAY_COUNT(Devices);
+        U32 Count = UTILS_ARRAY_COUNT(Devices);
         U32 I;
+        VkResult Result;
 
         RendererErrorText[0] = '\0';
-        if (Vk.EnumeratePhysicalDevices(GlobalRenderer.Instance, &Count, Devices) != VK_SUCCESS || Count == 0)
+        Result = Vk.EnumeratePhysicalDevices(GlobalRenderer.Instance, &Count, Devices);
+        if ((Result != VK_SUCCESS && Result != VK_INCOMPLETE) || Count == 0)
         {
                 RendererCore_SetError("no Vulkan physical device is available (is the graphics driver installed?)");
                 return false;
         }
-        if (Count > RENDERER_ARRAY_COUNT(Devices))
+        if (Count > UTILS_ARRAY_COUNT(Devices))
         {
-                Count = RENDERER_ARRAY_COUNT(Devices);
+                Count = UTILS_ARRAY_COUNT(Devices);
         }
         for (I = 0; I < Count; ++I)
         {
@@ -146,7 +140,7 @@ static Bool RendererCore_PickPhysicalDevice()
                 VkPhysicalDeviceVulkan13Features Features13;
                 VkPhysicalDeviceFeatures2 Features2;
                 VkQueueFamilyProperties Families[16];
-                U32 FamilyCount = RENDERER_ARRAY_COUNT(Families);
+                U32 FamilyCount = UTILS_ARRAY_COUNT(Families);
                 U32 F;
                 U32 M;
                 Bool HasQueue = false;
@@ -181,9 +175,9 @@ static Bool RendererCore_PickPhysicalDevice()
                         continue;
                 }
                 Vk.GetPhysicalDeviceQueueFamilyProperties(Devices[I], &FamilyCount, Families);
-                if (FamilyCount > RENDERER_ARRAY_COUNT(Families))
+                if (FamilyCount > UTILS_ARRAY_COUNT(Families))
                 {
-                        FamilyCount = RENDERER_ARRAY_COUNT(Families);
+                        FamilyCount = UTILS_ARRAY_COUNT(Families);
                 }
                 for (F = 0; F < FamilyCount; ++F)
                 {
@@ -220,28 +214,14 @@ static Bool RendererCore_PickPhysicalDevice()
                 GlobalRenderer.PhysicalDevice = Devices[I];
                 GlobalRenderer.TimestampsSupported = GlobalRenderer.TimestampValidBits != 0;
                 GlobalRenderer.TimestampPeriod = (F32)Properties.limits.timestampPeriod;
-                // optional today: the shared material sampler filters anisotropically
-                GlobalRenderer.SamplerAnisotropy = Features2.features.samplerAnisotropy ? true : false;
-                GlobalRenderer.MaxAnisotropy = Properties.limits.maxSamplerAnisotropy < 16.0f
-                        ? Properties.limits.maxSamplerAnisotropy : 16.0f;
-                if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
-                        || !RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+                if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         || !RendererCore_FormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                 {
                         RendererCore_RejectAdapter(Properties.deviceName, "required color formats are not supported");
                         continue;
                 }
-                if (Properties.limits.maxPushConstantsSize < (U32)(sizeof(F32) * (RENDERER_PUSH_VERTEX_FLOATS + RENDERER_PUSH_FRAGMENT_FLOATS)))
-                {
-                        RendererCore_RejectAdapter(Properties.deviceName, "push constants below 124 bytes");
-                        continue;
-                }
-                // sRGB albedo target: an 8 bit linear albedo bands in the darks,
-                // the sRGB encoding keeps them, while the metallic (alpha)
-                // channel stays linear
-                GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_SRGB;
-                GlobalRenderer.NormalFormat = VK_FORMAT_R8G8B8A8_UNORM; // octahedral normal + roughness + metallic: half the old RGBA16F
-                GlobalRenderer.HdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // the lighting pass stores unbounded HDR colors
+                GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_UNORM;
+                GlobalRenderer.NormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
                 GlobalRenderer.DepthFormat = RendererCore_FormatSupported(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D24_UNORM_S8_UINT;
                 if (!RendererCore_FormatSupported(GlobalRenderer.DepthFormat, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
@@ -249,7 +229,7 @@ static Bool RendererCore_PickPhysicalDevice()
                         RendererCore_RejectAdapter(Properties.deviceName, "no usable depth format");
                         continue;
                 }
-                RendererCore_CopyString(GlobalRenderer.Adapter.Name, Properties.deviceName, (ISize)sizeof(GlobalRenderer.Adapter.Name));
+                Utils_CopyString(GlobalRenderer.Adapter.Name, Properties.deviceName, (ISize)sizeof(GlobalRenderer.Adapter.Name));
                 GlobalRenderer.Adapter.VendorId = Properties.vendorID;
                 GlobalRenderer.Adapter.DeviceId = Properties.deviceID;
                 GlobalRenderer.Adapter.ApiVersion = Properties.apiVersion;
@@ -260,96 +240,113 @@ static Bool RendererCore_PickPhysicalDevice()
         return false;
 }
 
-// Pipeline cache persistence: the blob next to the executable skips most
-// of the pipeline compilation of a previous run. A corrupt or foreign blob
-// is rejected by the driver, and the cache is then simply created empty.
+// Pipeline cache persistence through the file system module: the blob next
+// to the executable skips most of the pipeline compilation of a previous
+// run. A corrupt or foreign blob is rejected by the driver, and the cache is
+// then simply created empty.
 
 #define RENDERER_CACHE_FILE "phosphor_pipeline_cache.bin"
 #define RENDERER_CACHE_MAX_BYTES (64 * 1024 * 1024)
 
-// Absolute path of the cache blob: the directory of the executable plus the
-// file name (built once, on first use). The working directory - which Visual
-// Studio and shortcuts change - is never used, matching the documented
-// "next to the executable" behavior and the crash log placement.
-
-static C8 RendererCachePath[264] = "";
-
-static const C8* RendererCore_CachePath()
+static Bool RendererCore_CachePath(C8* Dst, ISize Capacity)
 {
-        C8 ExePath[264];
-        U32 Length = 0;
+        C8 ExePath[512];
+        C8* Cut;
 
-        if (RendererCachePath[0] != '\0')
-        {
-                return RendererCachePath;
-        }
         ExePath[0] = '\0';
-        if (GetModuleFileNameA(NULL, ExePath, sizeof(ExePath)) == 0 || strlen(ExePath) + 1 >= sizeof(ExePath))
+        if (GetModuleFileNameA(NULL, ExePath, (DWORD)sizeof(ExePath)) == 0 || ExePath[0] == '\0')
         {
-                return RENDERER_CACHE_FILE; // resolution failed or truncated: fall back to the working directory
+                return false;
         }
-        while (ExePath[Length] != '\0')
+        Cut = strrchr(ExePath, '\\');
+        if (Cut == NULL)
         {
-                ++Length;
+                return false;
         }
-        while (Length > 0 && ExePath[Length - 1] != '\\' && ExePath[Length - 1] != '/')
-        {
-                --Length; // cut the file name, keep the directory
-        }
-        ExePath[Length] = '\0';
-        snprintf(RendererCachePath, sizeof(RendererCachePath), "%s%s", ExePath, RENDERER_CACHE_FILE);
-        return RendererCachePath;
+        *Cut = '\0';
+        return FileSystem_PathJoin(Dst, Capacity, ExePath, RENDERER_CACHE_FILE) != (ISize)-1;
 }
 
 static void* RendererCore_LoadCacheBlob(USize* OutSize)
 {
-        FILE* File = fopen(RendererCore_CachePath(), "rb");
-        long Length = 0;
-        void* Data;
+        C8 Path[600];
+        ISize Size = 0;
+        void* Data = NULL;
 
         *OutSize = 0;
-        if (File == NULL)
+        if (!RendererCore_CachePath(Path, (ISize)sizeof(Path)))
         {
                 return NULL;
         }
-        if (fseek(File, 0, SEEK_END) != 0 || (Length = ftell(File)) <= 0 || (USize)Length > RENDERER_CACHE_MAX_BYTES)
+        if (!FileSystem_GetSize(Path, &Size) || Size <= 0 || Size > (ISize)RENDERER_CACHE_MAX_BYTES)
         {
-                fclose(File);
                 return NULL;
         }
-        rewind(File);
-        Data = MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)Length, MemoryTagRenderer); // tracked by the module allocator, like every other blob
-        if (Data == NULL || fread(Data, 1, (USize)Length, File) != (USize)Length)
+        if (!FileSystem_ReadFile(GlobalRenderer.Gp, Path, &Size, &Data, MemoryTagRenderer))
         {
-                if (Data != NULL)
-                {
-                        MemoryGp_Free(GlobalRenderer.Gp, Data);
-                }
-                fclose(File);
                 return NULL;
         }
-        fclose(File);
-        *OutSize = (USize)Length;
+        *OutSize = (USize)Size;
         return Data;
 }
 
 static void RendererCore_SaveCacheBlob(const void* Data, USize Size)
 {
-        const C8* Path = RendererCore_CachePath();
-        FILE* File = fopen(Path, "wb");
+        C8 Path[600];
 
-        if (File == NULL)
+        // a read-only directory just costs a slower next start
+        if (!RendererCore_CachePath(Path, (ISize)sizeof(Path)))
         {
-                return; // a read-only directory just costs a slower next start
+                return;
         }
-        if (fwrite(Data, 1, Size, File) != Size)
+        if (!FileSystem_WriteFile(Path, Data, (ISize)Size))
         {
-                remove(Path); // never leave a truncated blob behind
+                FileSystem_Delete(Path); // never leave a truncated blob behind
         }
-        fclose(File);
 }
 
 // Module lifetime
+
+// Teardown of a failed initialization: destroy everything created so far
+// (VK_NULL_HANDLE for the steps not reached) and reset the module state, so
+// a retry starts from zero.
+
+static void RendererCore_FailInitialize(VkInstance Instance, VkDevice Device, VkPipelineCache PipelineCache, VkCommandPool UploadPool, VkCommandBuffer UploadCommand, VkFence UploadFence)
+{
+        if (UploadFence != VK_NULL_HANDLE)
+        {
+                Vk.DestroyFence(Device, UploadFence, NULL);
+        }
+        if (UploadCommand != VK_NULL_HANDLE)
+        {
+                Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
+        }
+        if (UploadPool != VK_NULL_HANDLE)
+        {
+                Vk.DestroyCommandPool(Device, UploadPool, NULL);
+        }
+        if (PipelineCache != VK_NULL_HANDLE)
+        {
+                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
+        }
+        if (Device != VK_NULL_HANDLE && Vk.DestroyDevice)
+        {
+                Vk.DestroyDevice(Device, NULL);
+        }
+        if (Instance != VK_NULL_HANDLE)
+        {
+                Vk.DestroyInstance(Instance, NULL);
+        }
+        if (GlobalRenderer.Library != NULL)
+        {
+                FreeLibrary(GlobalRenderer.Library);
+        }
+        if (GlobalRenderer.Gp != NULL)
+        {
+                MemoryGp_Destroy(GlobalRenderer.Gp);
+        }
+        memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+}
 
 Bool Renderer_Initialize(const RendererParams* Params)
 {
@@ -363,7 +360,6 @@ Bool Renderer_Initialize(const RendererParams* Params)
         VkInstanceCreateInfo InstanceInfo;
         VkDebugUtilsMessengerCreateInfoEXT DebugInfo;
         VkPhysicalDeviceVulkan13Features Features13;
-        VkPhysicalDeviceFeatures2 DeviceFeatures; // chained only when the adapter filters anisotropically
         VkDeviceQueueCreateInfo QueueInfo;
         VkDeviceCreateInfo DeviceInfo;
         VkCommandPoolCreateInfo PoolInfo;
@@ -399,6 +395,11 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (!Shaders_IsInitialized())
         {
                 RendererCore_SetError("the shaders module is not initialized");
+                return false;
+        }
+        if (!FileSystem_IsInitialized())
+        {
+                RendererCore_SetError("the file system module is not initialized");
                 return false;
         }
         memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
@@ -467,8 +468,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetResultError("vkCreateInstance", Result);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
+                RendererCore_FailInitialize(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         GlobalRenderer.Instance = Instance;
@@ -476,22 +476,16 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (!RendererDispatch_LoadInstance())
         {
                 RendererCore_SetError("the Vulkan loader does not export the required instance commands");
-                Vk.DestroyInstance(Instance, NULL);
-                GlobalRenderer.Instance = VK_NULL_HANDLE;
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
+                RendererCore_FailInitialize(Instance, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         if (!RendererCore_PickPhysicalDevice())
         {
                 C8 Detail[sizeof(RendererErrorText)];
 
-                RendererCore_CopyString(Detail, RendererErrorText, (ISize)sizeof(Detail));
+                Utils_CopyString(Detail, RendererErrorText, (ISize)sizeof(Detail));
                 snprintf(RendererErrorText, sizeof(RendererErrorText), "no adapter with Vulkan 1.3, graphics, compute and presentation: %s", Detail);
-                Vk.DestroyInstance(Instance, NULL);
-                GlobalRenderer.Instance = VK_NULL_HANDLE;
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
+                RendererCore_FailInitialize(Instance, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
 
@@ -504,20 +498,12 @@ Bool Renderer_Initialize(const RendererParams* Params)
         // dynamic rendering and synchronization2 are used by every pass;
         // shaderDemoteToHelperInvocation is required by the alpha tested
         // G-buffer variants (discard compiles to OpDemoteToHelperInvocation
-        // with a Vulkan 1.3 target on current glslc versions); sampler
-        // anisotropy upgrades the shared material sampler when available
+        // with a Vulkan 1.3 target on current glslc versions)
         memset(&Features13, 0, sizeof(Features13));
         Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         Features13.dynamicRendering = VK_TRUE;
         Features13.synchronization2 = VK_TRUE;
         Features13.shaderDemoteToHelperInvocation = VK_TRUE;
-        if (GlobalRenderer.SamplerAnisotropy)
-        {
-                memset(&DeviceFeatures, 0, sizeof(DeviceFeatures));
-                DeviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-                DeviceFeatures.features.samplerAnisotropy = VK_TRUE;
-                Features13.pNext = &DeviceFeatures;
-        }
 
         memset(&DeviceInfo, 0, sizeof(DeviceInfo));
         DeviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -531,10 +517,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetResultError("vkCreateDevice", Result);
-                Vk.DestroyInstance(Instance, NULL);
-                GlobalRenderer.Instance = VK_NULL_HANDLE;
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
+                RendererCore_FailInitialize(Instance, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         GlobalRenderer.Device = Device;
@@ -543,14 +526,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (!RendererDispatch_LoadDevice())
         {
                 RendererCore_SetError("the driver does not expose the required Vulkan 1.3 device commands");
-                if (Vk.DestroyDevice)
-                {
-                        Vk.DestroyDevice(Device, NULL);
-                }
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                RendererCore_FailInitialize(Instance, Device, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         Vk.GetDeviceQueue(Device, GlobalRenderer.QueueFamily, 0, &Queue);
@@ -573,11 +549,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (GlobalRenderer.Gp == NULL)
         {
                 RendererCore_SetError("the renderer allocator could not be created");
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                RendererCore_FailInitialize(Instance, Device, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
 
@@ -603,12 +575,8 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetError("vkCreatePipelineCache failed");
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                // the cache handle is undefined on failure, so it is not destroyed
+                RendererCore_FailInitialize(Instance, Device, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         GlobalRenderer.PipelineCache = PipelineCache;
@@ -622,13 +590,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetResultError("vkCreateCommandPool", Result);
-                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         memset(&CommandInfo, 0, sizeof(CommandInfo));
@@ -640,14 +602,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetResultError("vkAllocateCommandBuffers", Result);
-                Vk.DestroyCommandPool(Device, UploadPool, NULL);
-                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 return false;
         }
         memset(&FenceInfo, 0, sizeof(FenceInfo));
@@ -657,15 +612,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
         if (Result != VK_SUCCESS)
         {
                 RendererCore_SetResultError("vkCreateFence", Result);
-                Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
-                Vk.DestroyCommandPool(Device, UploadPool, NULL);
-                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, UploadCommand, VK_NULL_HANDLE);
                 return false;
         }
         memset(&Staging, 0, sizeof(Staging));
@@ -674,16 +621,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
         {
                 RendererCore_SetError("the 16 MiB upload staging buffer could not be allocated");
-                Vk.DestroyFence(Device, UploadFence, NULL);
-                Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
-                Vk.DestroyCommandPool(Device, UploadPool, NULL);
-                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
+                RendererCore_FailInitialize(Instance, Device, PipelineCache, UploadPool, UploadCommand, UploadFence);
                 return false;
         }
         GlobalRenderer.UploadCommandPool = UploadPool;
@@ -693,24 +631,6 @@ Bool Renderer_Initialize(const RendererParams* Params)
         GlobalRenderer.UploadStagingBuffer = Staging.Buffer;
         GlobalRenderer.UploadStagingMemory = Staging.Memory;
         GlobalRenderer.UploadStagingMapped = Staging.Mapped;
-
-        // the shared material sampler, the material set layout and the 1x1
-        // default textures ride on the upload scratch above
-        if (!RendererTexture_CreateModuleObjects())
-        {
-                RendererCore_SetError("the material texture objects could not be created");
-                Vk.DestroyFence(Device, UploadFence, NULL);
-                Vk.FreeCommandBuffers(Device, UploadPool, 1, &UploadCommand);
-                Vk.DestroyCommandPool(Device, UploadPool, NULL);
-                Vk.DestroyPipelineCache(Device, PipelineCache, NULL);
-                MemoryGp_Destroy(GlobalRenderer.Gp);
-                Vk.DestroyDevice(Device, NULL);
-                Vk.DestroyInstance(Instance, NULL);
-                FreeLibrary(GlobalRenderer.Library);
-                GlobalRenderer.Library = NULL;
-                memset(&GlobalRenderer, 0, sizeof(GlobalRenderer));
-                return false;
-        }
 
         // the persistent messenger needs the instance commands loaded above and cannot fail the module
         if (DebugUtils && Vk.CreateDebugUtilsMessengerEXT != NULL)
@@ -734,11 +654,8 @@ void Renderer_Shutdown()
         {
                 return;
         }
-        RendererStreaming_Stop(); // join the streaming workers before any Vulkan teardown
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
-        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh and texture deletion
-        RendererTexture_DestroyModuleObjects(); // the material defaults, pools, layout and sampler follow
-        RendererMemory_DestroyPools(); // the pooled device memory blocks follow
+        RendererMemory_FlushAllDeferred(); // the idle device retired every queued mesh deletion
         // persist the compiled pipelines for the next start (best effort)
         if (Vk.GetPipelineCacheData != NULL)
         {
@@ -851,199 +768,54 @@ VkImageAspectFlags RendererCore_DepthBarrierAspect()
         return VK_IMAGE_ASPECT_DEPTH_BIT;
 }
 
-// Column-major math
-
-void RendererMathIdentity(F32 Out[16])
+Bool RendererCore_WaitFenceBounded(VkFence Fence)
 {
-        memset(Out, 0, 16 * sizeof(F32));
-        Out[0] = 1.0f;
-        Out[5] = 1.0f;
-        Out[10] = 1.0f;
-        Out[15] = 1.0f;
-}
+        U32 Attempt;
 
-void RendererMathMultiply(F32 Out[16], const F32 A[16], const F32 B[16])
-{
-        F32 Result[16];
-        U32 Column;
-        U32 Row;
-        U32 K;
-
-        for (Column = 0; Column < 4; ++Column)
+        for (Attempt = 0; Attempt < 2; ++Attempt)
         {
-                for (Row = 0; Row < 4; ++Row)
+                VkResult Result = Vk.WaitForFences(GlobalRenderer.Device, 1, &Fence, VK_TRUE, (U64)5 * 1000 * 1000 * 1000);
+
+                if (Result == VK_SUCCESS)
                 {
-                        F32 Sum = 0.0f;
-                        for (K = 0; K < 4; ++K)
-                        {
-                                Sum += A[K * 4 + Row] * B[Column * 4 + K];
-                        }
-                        Result[Column * 4 + Row] = Sum;
+                        return true;
                 }
-        }
-        memcpy(Out, Result, sizeof(Result));
-}
-
-void RendererMathLookAt(F32 Out[16], const F32 Eye[3], const F32 Target[3], const F32 Up[3])
-{
-        F32 Forward[3];
-        F32 Side[3];
-        F32 TrueUp[3];
-        F32 Length;
-        I32 I;
-
-        for (I = 0; I < 3; ++I)
-        {
-                Forward[I] = Target[I] - Eye[I];
-        }
-        Length = sqrtf(Forward[0] * Forward[0] + Forward[1] * Forward[1] + Forward[2] * Forward[2]);
-        if (Length < 1e-6f)
-        {
-                RendererMathIdentity(Out);
-                return;
-        }
-        for (I = 0; I < 3; ++I)
-        {
-                Forward[I] /= Length;
-        }
-        // Side = normalize(Forward x Up)
-        Side[0] = Forward[1] * Up[2] - Forward[2] * Up[1];
-        Side[1] = Forward[2] * Up[0] - Forward[0] * Up[2];
-        Side[2] = Forward[0] * Up[1] - Forward[1] * Up[0];
-        Length = sqrtf(Side[0] * Side[0] + Side[1] * Side[1] + Side[2] * Side[2]);
-        if (Length < 1e-6f)
-        {
-                RendererMathIdentity(Out);
-                return;
-        }
-        for (I = 0; I < 3; ++I)
-        {
-                Side[I] /= Length;
-        }
-        // TrueUp = Side x Forward
-        TrueUp[0] = Side[1] * Forward[2] - Side[2] * Forward[1];
-        TrueUp[1] = Side[2] * Forward[0] - Side[0] * Forward[2];
-        TrueUp[2] = Side[0] * Forward[1] - Side[1] * Forward[0];
-
-        memset(Out, 0, 16 * sizeof(F32));
-        Out[0] = Side[0];
-        Out[4] = Side[1];
-        Out[8] = Side[2];
-        Out[1] = TrueUp[0];
-        Out[5] = TrueUp[1];
-        Out[9] = TrueUp[2];
-        Out[2] = -Forward[0];
-        Out[6] = -Forward[1];
-        Out[10] = -Forward[2];
-        Out[12] = -(Side[0] * Eye[0] + Side[1] * Eye[1] + Side[2] * Eye[2]);
-        Out[13] = -(TrueUp[0] * Eye[0] + TrueUp[1] * Eye[1] + TrueUp[2] * Eye[2]);
-        Out[14] = Forward[0] * Eye[0] + Forward[1] * Eye[1] + Forward[2] * Eye[2];
-        Out[15] = 1.0f;
-}
-
-void RendererMathPerspective(F32 Out[16], F32 FovYRadians, F32 Aspect, F32 NearZ, F32 FarZ)
-{
-        F32 Focal = 1.0f / tanf(FovYRadians * 0.5f);
-
-        memset(Out, 0, 16 * sizeof(F32));
-        Out[0] = Focal / Aspect;
-        Out[5] = -Focal; // Vulkan NDC: y points down
-        Out[10] = FarZ / (NearZ - FarZ);
-        Out[11] = -1.0f;
-        Out[14] = NearZ * FarZ / (NearZ - FarZ);
-}
-
-void RendererMathOrtho(F32 Out[16], F32 Left, F32 Right, F32 Bottom, F32 Top, F32 NearZ, F32 FarZ)
-{
-        memset(Out, 0, 16 * sizeof(F32));
-        Out[0] = 2.0f / (Right - Left);
-        Out[5] = -2.0f / (Top - Bottom); // Vulkan NDC: y points down, like the perspective
-        Out[10] = 1.0f / (NearZ - FarZ); // view space z is negative in front (right handed)
-        Out[12] = -(Right + Left) / (Right - Left);
-        Out[13] = (Top + Bottom) / (Top - Bottom);
-        Out[14] = NearZ / (NearZ - FarZ);
-        Out[15] = 1.0f; // no w divide: the ortho clip volume is a box
-}
-
-void RendererMathNormalMatrix(F32 Out[9], const F32 Model[16])
-{
-        // cofactor matrix of the 3x3 part divided by its determinant: the
-        // cofactors of A are the transpose of the inverse, so this is exactly
-        // inverse(Model3) transposed, without inverting first
-        F32 A00 = Model[0], A01 = Model[1], A02 = Model[2];
-        F32 A10 = Model[4], A11 = Model[5], A12 = Model[6];
-        F32 A20 = Model[8], A21 = Model[9], A22 = Model[10];
-        F32 C00 = A11 * A22 - A12 * A21;
-        F32 C01 = A12 * A20 - A10 * A22;
-        F32 C02 = A10 * A21 - A11 * A20;
-        F32 Determinant = A00 * C00 + A01 * C01 + A02 * C02;
-
-        if (fabsf(Determinant) < 1e-12f)
-        {
-                Out[0] = 1.0f; Out[1] = 0.0f; Out[2] = 0.0f; // degenerate (zero scale): the
-                Out[3] = 0.0f; Out[4] = 1.0f; Out[5] = 0.0f; // identity fallback of the old
-                Out[6] = 0.0f; Out[7] = 0.0f; Out[8] = 1.0f; // per-vertex shader inverse
-                return;
-        }
-        Determinant = 1.0f / Determinant;
-        Out[0] = C00 * Determinant;
-        Out[1] = C01 * Determinant;
-        Out[2] = C02 * Determinant;
-        Out[3] = (A02 * A21 - A01 * A22) * Determinant;
-        Out[4] = (A00 * A22 - A02 * A20) * Determinant;
-        Out[5] = (A01 * A20 - A00 * A21) * Determinant;
-        Out[6] = (A01 * A12 - A02 * A11) * Determinant;
-        Out[7] = (A02 * A10 - A00 * A12) * Determinant;
-        Out[8] = (A00 * A11 - A01 * A10) * Determinant;
-}
-
-Bool RendererMathInverse(F32 Out[16], const F32 M[16])
-{
-        F32 A00 = M[0], A01 = M[1], A02 = M[2], A03 = M[3];
-        F32 A10 = M[4], A11 = M[5], A12 = M[6], A13 = M[7];
-        F32 A20 = M[8], A21 = M[9], A22 = M[10], A23 = M[11];
-        F32 A30 = M[12], A31 = M[13], A32 = M[14], A33 = M[15];
-        F32 B00 = A00 * A11 - A01 * A10;
-        F32 B01 = A00 * A12 - A02 * A10;
-        F32 B02 = A00 * A13 - A03 * A10;
-        F32 B03 = A01 * A12 - A02 * A11;
-        F32 B04 = A01 * A13 - A03 * A11;
-        F32 B05 = A02 * A13 - A03 * A12;
-        F32 B06 = A20 * A31 - A21 * A30;
-        F32 B07 = A20 * A32 - A22 * A30;
-        F32 B08 = A20 * A33 - A23 * A30;
-        F32 B09 = A21 * A32 - A22 * A31;
-        F32 B10 = A21 * A33 - A23 * A31;
-        F32 B11 = A22 * A33 - A23 * A32;
-        F32 Determinant = B00 * B11 - B01 * B10 + B02 * B09 + B03 * B08 - B04 * B07 + B05 * B06;
-
-        if (fabsf(Determinant) < 1e-12f)
-        {
+                if (Result == VK_TIMEOUT)
+                {
+                        if (Vk.DeviceWaitIdle(GlobalRenderer.Device) != VK_SUCCESS)
+                        {
+                                return false;
+                        }
+                        continue; // an idle device must have signaled the fence by now
+                }
                 return false;
         }
-        Determinant = 1.0f / Determinant;
-        Out[0] = (A11 * B11 - A12 * B10 + A13 * B09) * Determinant;
-        Out[1] = (A02 * B10 - A01 * B11 - A03 * B09) * Determinant;
-        Out[2] = (A31 * B05 - A32 * B04 + A33 * B03) * Determinant;
-        Out[3] = (A22 * B04 - A21 * B05 - A23 * B03) * Determinant;
-        Out[4] = (A12 * B08 - A10 * B11 - A13 * B07) * Determinant;
-        Out[5] = (A00 * B11 - A02 * B08 + A03 * B07) * Determinant;
-        Out[6] = (A32 * B02 - A30 * B05 - A33 * B01) * Determinant;
-        Out[7] = (A20 * B05 - A22 * B02 + A23 * B01) * Determinant;
-        Out[8] = (A10 * B10 - A11 * B08 + A13 * B06) * Determinant;
-        Out[9] = (A01 * B08 - A00 * B10 - A03 * B06) * Determinant;
-        Out[10] = (A30 * B04 - A31 * B02 + A33 * B00) * Determinant;
-        Out[11] = (A21 * B02 - A20 * B04 - A23 * B00) * Determinant;
-        Out[12] = (A11 * B07 - A10 * B09 - A12 * B06) * Determinant;
-        Out[13] = (A00 * B09 - A01 * B07 + A02 * B06) * Determinant;
-        Out[14] = (A31 * B01 - A30 * B03 - A32 * B00) * Determinant;
-        Out[15] = (A20 * B03 - A21 * B01 + A22 * B00) * Determinant;
-        return true;
+        return false;
 }
 
-void RendererMathTransformPoint(const F32 M[16], const F32 Point[3], F32 Out[3])
+Bool RendererCore_SignalFenceBounded(VkFence Fence, VkSemaphore Consume)
 {
-        Out[0] = M[0] * Point[0] + M[4] * Point[1] + M[8] * Point[2] + M[12];
-        Out[1] = M[1] * Point[0] + M[5] * Point[1] + M[9] * Point[2] + M[13];
-        Out[2] = M[2] * Point[0] + M[6] * Point[1] + M[10] * Point[2] + M[14];
+        VkCommandBufferBeginInfo BeginInfo;
+        VkSubmitInfo SubmitInfo;
+        VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        VkResult Result;
+
+        memset(&BeginInfo, 0, sizeof(BeginInfo));
+        BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo);
+        Vk.EndCommandBuffer(GlobalRenderer.UploadCommand);
+        memset(&SubmitInfo, 0, sizeof(SubmitInfo));
+        SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        if (Consume != VK_NULL_HANDLE)
+        {
+                SubmitInfo.waitSemaphoreCount = 1;
+                SubmitInfo.pWaitSemaphores = &Consume;
+                SubmitInfo.pWaitDstStageMask = &WaitStage;
+        }
+        SubmitInfo.commandBufferCount = 1;
+        SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
+        Result = Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, Fence);
+        Vk.DeviceWaitIdle(GlobalRenderer.Device); // the scratch command buffer must not stay pending
+        return Result == VK_SUCCESS;
 }

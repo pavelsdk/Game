@@ -1,18 +1,13 @@
 /*
- MemoryPool.c - fixed-capacity, fixed-object-size pool.
+	MemoryPool.c - fixed-capacity, fixed-object-size pool.
 
- Lock-free alloc/free: a Treiber free stack of object indices (side array,
- ABA-safe via a 32-bit tag packed into the 64-bit head) plus a state bitmap
- (one bit per object) that rejects double frees and foreign pointers on the
- spot. The control struct, the free-stack side array and the state bitmap
- all live inside the pool's own chunk of the central reservation and are
- returned with it.
-
- The whole object region is committed up front: the free stack hands out
- arbitrary indices, so lazy commit would fault; the cost is commit charge
- only (Windows backs committed pages lazily). The hot head/exhausted pair
- and the stats block each sit on their own cache line.
+	Lock-free Treiber free stack of object indices (ABA-safe via a 32-bit tag
+	packed into the 64-bit head) plus a state bitmap that rejects double frees
+	and foreign pointers on the spot. The object region is committed up front
+	(the free stack hands out arbitrary indices); control struct, side array
+	and bitmap live in the pool's own chunk and are returned with it.
 */
+
 
 #include "MemoryInternal.h"
 
@@ -153,13 +148,8 @@ static Bool PoolFreeImpl(MemoryPool* P, void* Obj, STR File, int Line)
 	MemoryPoison_Fill(Obj, (ISize)P->Stride, MemoryPoisonFreed);
 	MemoryStat_Free(&P->Stats, P->ObjectSize);
 
-	// re-arm the exhaustion report gate only when it actually fired: the
-	// flag sits on the hot free path, and an unconditional store dirties
-	// its cache line on every single free for nothing
-	if (MEMORY_LOAD64(&P->ExhaustedFlag) != 0)
-	{
-		MEMORY_REL_STORE64(&P->ExhaustedFlag, 0);
-	}
+	// re-arm the exhaustion report: the next full drain reports again
+	MEMORY_REL_STORE64(&P->ExhaustedFlag, 0);
 
 	// push onto the free stack
 	for (;;)
@@ -207,8 +197,8 @@ MemoryPool* MemoryPool_Create(const MemoryPoolParams* Params)
 		Params = &Local;
 	}
 
-	if (Params->ObjectSize == 0 || Params->ObjectSize > MEMORY_POOL_MAX_OBJECT
-		|| Params->Capacity == 0 || Params->Capacity >= MEMORY_POOL_EMPTY_INDEX)
+	if (Params->ObjectSize <= 0 || Params->ObjectSize > MEMORY_POOL_MAX_OBJECT
+		|| Params->Capacity <= 0 || (U64)Params->Capacity >= MEMORY_POOL_EMPTY_INDEX)
 	{
 		Memory_Report("[MEMORY][POOL] invalid ObjectSize/Capacity (max object %u)",
 			(unsigned)MEMORY_POOL_MAX_OBJECT);

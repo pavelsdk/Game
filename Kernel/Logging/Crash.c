@@ -5,6 +5,7 @@
 
 #include "Crash.h"
 #include "../Kernel.h"
+#include "../Utils/Utils.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -109,18 +110,18 @@ static CrashMarkSnapshot GlobalCrashMarkSnapshot;
 
 // Small helpers
 
-static void CrashCopyString(C8* Dst, STR Src, ISize Capacity)
+// Directory of the executable (empty string on failure)
+static void CrashExeDirectory(C8* Out, ISize Capacity)
 {
-	ISize I = 0;
-	if (Src)
+	C8* Cut;
+
+	Out[0] = '\0';
+	GetModuleFileNameA(NULL, Out, (DWORD)Capacity);
+	Cut = Out[0] != '\0' ? strrchr(Out, '\\') : NULL;
+	if (Cut)
 	{
-		while (I + 1 < Capacity && Src[I] != '\0')
-		{
-			Dst[I] = Src[I];
-			++I;
-		}
+		*Cut = '\0';
 	}
-	Dst[I] = '\0';
 }
 
 static STR CrashPathFileName(STR Path)
@@ -150,6 +151,10 @@ static ISize CrashAppend(C8* Dst, ISize Capacity, const C8* Fmt, ...)
 	if (N < 0)
 	{
 		return Length;
+	}
+	if (N > (int)(Capacity - Length - 1))
+	{
+		N = (int)(Capacity - Length - 1); // vsnprintf returns the untruncated length
 	}
 	return Length + (ISize)N;
 }
@@ -292,7 +297,7 @@ static void CrashCollectModules()
 			}
 			GlobalCrashModules[GlobalCrashModuleCount].Base = (U64)(UPointer)Entry.modBaseAddr;
 			GlobalCrashModules[GlobalCrashModuleCount].Size = (U64)Entry.modBaseSize;
-			CrashCopyString(GlobalCrashModules[GlobalCrashModuleCount].Path, ModulePath, MAX_PATH);
+			Utils_CopyString(GlobalCrashModules[GlobalCrashModuleCount].Path, ModulePath, MAX_PATH);
 			++GlobalCrashModuleCount;
 		} while (Module32Next(Snapshot, &Entry));
 	}
@@ -319,7 +324,7 @@ static void CrashDescribeModule(U64 Address, C8* Out, ISize Capacity)
 
 	if (Index < 0)
 	{
-		CrashCopyString(Out, "unknown", Capacity);
+		Utils_CopyString(Out, "unknown", Capacity);
 		return;
 	}
 	snprintf(Out, Capacity, "%s+0x%llx", CrashPathFileName(GlobalCrashModules[Index].Path),
@@ -347,7 +352,7 @@ static void CrashDescribeSymbol(U64 Address, C8* Out, ISize Capacity)
 	{
 		return;
 	}
-	CrashCopyString(Name, Sym->Name, (ISize)sizeof(Name));
+	Utils_CopyString(Name, Sym->Name, (ISize)sizeof(Name));
 	CrashAppend(Out, Capacity, "%s+0x%llx", Name, (unsigned long long)Displacement);
 	if (GlobalCrash.SymLineFromAddr != NULL)
 	{
@@ -378,15 +383,8 @@ static void CrashLog_Symbol(U64 Address)
 static void CrashLog_Header(const SYSTEMTIME* Time)
 {
 	C8 ExePath[MAX_PATH];
-	C8* Cut;
 
-	ExePath[0] = '\0';
-	GetModuleFileNameA(NULL, ExePath, MAX_PATH);
-	Cut = ExePath[0] != '\0' ? strrchr(ExePath, '\\') : NULL;
-	if (Cut)
-	{
-		*Cut = '\0'; // exe directory only
-	}
+	CrashExeDirectory(ExePath, (ISize)sizeof(ExePath));
 	CrashLog_Printf("Phosphor Engine crash log\n");
 	CrashLog_Printf("================================================================================\n");
 	CrashLog_Printf("Date        : %02u.%02u.%04u %02u:%02u:%02u (local)\n",
@@ -598,12 +596,12 @@ static void CrashLog_System()
 	Size = sizeof(Computer);
 	if (!GetComputerNameA(Computer, &Size))
 	{
-		CrashCopyString(Computer, "unknown", sizeof(Computer));
+		Utils_CopyString(Computer, "unknown", sizeof(Computer));
 	}
 	Size = sizeof(User);
 	if (!GetUserNameA(User, &Size))
 	{
-		CrashCopyString(User, "unknown", sizeof(User));
+		Utils_CopyString(User, "unknown", sizeof(User));
 	}
 	CrashLog_Printf("Machine     : %s, user %s\n", Computer, User);
 }
@@ -675,19 +673,12 @@ static Bool CrashOpenLog(const SYSTEMTIME* Time)
 	U32 Attempt;
 
 	GlobalCrash.LastLog[0] = '\0';
-	ExePath[0] = '\0';
-	GetModuleFileNameA(NULL, ExePath, MAX_PATH);
-	{
-		C8* Cut = ExePath[0] != '\0' ? strrchr(ExePath, '\\') : NULL;
-
-		if (Cut)
-		{
-			*Cut = '\0';
-		}
-	}
+	CrashExeDirectory(ExePath, (ISize)sizeof(ExePath));
 	snprintf(Directory, sizeof(Directory), "%s\\%s", ExePath, GlobalCrash.Directory);
 	CreateDirectoryA(Directory, NULL);
-	for (Attempt = 1; Attempt < 100; ++Attempt)
+	// CREATE_NEW: two processes crashing in the same minute never clobber each other
+	File = INVALID_HANDLE_VALUE;
+	for (Attempt = 1; Attempt < 100 && File == INVALID_HANDLE_VALUE; ++Attempt)
 	{
 		if (Attempt == 1)
 		{
@@ -699,13 +690,16 @@ static Bool CrashOpenLog(const SYSTEMTIME* Time)
 			snprintf(Path, sizeof(Path), "%s\\CrashLog-%02u%02u-%02u%02u%04u-%u.txt", Directory,
 				Time->wHour, Time->wMinute, Time->wDay, Time->wMonth, Time->wYear, Attempt);
 		}
-		if (GetFileAttributesA(Path) == INVALID_FILE_ATTRIBUTES)
+		File = CreateFileA(Path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (File == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS)
 		{
-			break;
+			break; // e.g. a read-only directory: every name would fail the same way
 		}
 	}
-	CrashCopyString(GlobalCrash.LastLog, Path, sizeof(GlobalCrash.LastLog));
-	File = CreateFileA(Path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File != INVALID_HANDLE_VALUE) // only report a name that exists
+	{
+		Utils_CopyString(GlobalCrash.LastLog, Path, sizeof(GlobalCrash.LastLog));
+	}
 	GlobalCrashWriter.File = File;
 	GlobalCrashWriter.Used = 0;
 	return File != INVALID_HANDLE_VALUE;
@@ -781,7 +775,6 @@ static LONG WINAPI CrashUnhandledFilter(EXCEPTION_POINTERS* Exception)
 	__except (EXCEPTION_EXECUTE_HANDLER)
 	{
 	}
-	GlobalCrash.InHandler = 0; // a later second fault still gets a log
 	return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -797,7 +790,7 @@ Bool Crash_Initialize(const CrashParams* Params)
 		return true;
 	}
 	GlobalCrash.Quiet = (Params && Params->Quiet);
-	CrashCopyString(GlobalCrash.Directory, (Params && Params->Directory) ? Params->Directory : "CrashLogs",
+	Utils_CopyString(GlobalCrash.Directory, (Params && Params->Directory) ? Params->Directory : "CrashLogs",
 		sizeof(GlobalCrash.Directory));
 	GlobalCrash.StartTick = GetTickCount64();
 	InitializeSRWLock(&GlobalCrash.MarkLock);
@@ -873,7 +866,7 @@ void Crash_Mark(STR Text)
 	}
 	AcquireSRWLockExclusive(&GlobalCrash.MarkLock);
 	Slot = GlobalCrash.MarkWrite;
-	CrashCopyString(GlobalCrash.Marks[Slot], Text, CRASH_MARK_TEXT);
+	Utils_CopyString(GlobalCrash.Marks[Slot], Text, CRASH_MARK_TEXT);
 	GlobalCrash.MarkTicks[Slot] = GetTickCount64();
 	GlobalCrash.MarkWrite = (Slot + 1) % CRASH_MARK_COUNT;
 	++GlobalCrash.MarkTotal;
@@ -889,7 +882,7 @@ void Crash_Fatal(STR Reason)
 		fprintf(stderr, "[crash] fatal: %s\n", Reason ? Reason : "?");
 		ExitProcess(1);
 	}
-	CrashCopyString(GlobalCrash.FatalReason, Reason ? Reason : "fatal engine error", sizeof(GlobalCrash.FatalReason));
+	Utils_CopyString(GlobalCrash.FatalReason, Reason ? Reason : "fatal engine error", sizeof(GlobalCrash.FatalReason));
 	RaiseException(CRASH_FATAL_CODE, EXCEPTION_NONCONTINUABLE, 0, NULL);
 }
 

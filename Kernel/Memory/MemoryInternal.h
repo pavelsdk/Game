@@ -91,9 +91,8 @@
    * plain volatile load is NOT acquire there). On MSVC/x64 an aligned plain
    * load/store already has acquire/release semantics in hardware, so the
    * wrappers below use a volatile access plus a compiler barrier only; the
-   * locked RMW forms stay for ARM64. The non-MSVC branch exists ONLY for
-   * the POSIX verification shim (scripts/shim) and mirrors the same
-   * semantics with compiler builtins so ThreadSanitizer can model them. */
+   * locked RMW forms stay for ARM64. The non-MSVC branch mirrors the
+   * same semantics with compiler builtins. */
 
 #if defined(_MSC_VER)
 #  define MEMORY_LOAD64(P) (*(volatile U64*)(P))

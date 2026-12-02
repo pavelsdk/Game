@@ -6,45 +6,38 @@
         Rules
         ================================================================================
         - Offline compiled, embedded SPIR-V only: nothing is compiled, loaded or
-                        resolved at runtime. Kernel\Shaders\BuildShaders.bat (run as the
-                        Kernel pre-build event) compiles Source\*.vert/frag/comp with glslc
-                        for every variant declared in Shaders.json and generates
-                        ShadersGenerated.h (ids, flags and counts, included below) and
-                        ShadersGeneratedData.h (the binaries, included by Shaders.c only).
+                        resolved at runtime. Kernel\Shaders\BuildShaders.bat (run as the Kernel
+                        pre-build event) compiles Source\*.vert/frag/comp with glslc for every
+                        variant declared in Shaders.json and generates ShadersGenerated.h (ids,
+                        flags and counts, included below) and ShadersGeneratedData.h (the
+                        binaries, included by Shaders.c only).
         - Call Shaders_Initialize() once at engine startup, from the main thread,
-                        after Memory_Initialize(); Shaders_Shutdown() before Memory_Shutdown()
-                        (any order relative to the other modules). Initialization allocates
-                        nothing: it only validates the generated tables, so initializing
-                        again after a shutdown is always safe.
+                        after Memory_Initialize(); Shaders_Shutdown() before Memory_Shutdown().
+                        Initialization allocates nothing: it only validates the generated
+                        tables, so initializing again after a shutdown is always safe.
         - Shaders are addressed by id (ShaderGBuffer, ..., manifest order) plus a
-                        ShaderFlags bitfield (one bit per feature, ShaderFlag*). A variant
-                        is one (shader, flags) combination compiled offline. Lookups mask
-                        the flags with the flags the shader supports (unknown bits are
-                        ignored) and fail when the masked combination has no compiled
-                        variant, which means Shaders.json and the caller disagree.
+                        ShaderFlags bitfield. Lookups mask the flags with the flags the shader
+                        supports (unknown bits are ignored) and fail when the masked
+                        combination has no compiled variant (Shaders.json and the caller
+                        disagree).
         - After initialization every query is read-only and safe from any thread.
 
         Notes
         ================================================================================
-        - The variant model follows the Creation Engine shader flags: a material
-                        carries a small flag bitfield (like the NIF SLSF1/SLSF2 bits) and
-                        the engine resolves (shader, flags) to one precompiled blob;
-                        combinations that were never compiled simply do not exist, and
-                        no runtime compilation ever happens.
+        - A variant is one (shader, flags) combination compiled offline; combinations
+                        that were never compiled simply do not exist and no runtime compilation
+                        ever happens.
         - ShadersGenerated.h / ShadersGeneratedData.h are committed: the build works
-                        without the Vulkan SDK wherever the headers exist (see BuildShaders.bat).
+                        without the Vulkan SDK wherever the headers exist.
 
         Build
         ================================================================================
-        - Part of the Kernel project (Kernel\Shaders\Shaders.c); include Shaders.h
-                        and link Kernel.lib / import Kernel.dll.
-        - Shaders compile automatically: every Kernel build runs Kernel\Shaders\
-                        BuildShaders.bat as a pre-build step. With glslc on the PATH (the
-                        Vulkan SDK adds it) it regenerates the two headers when Shaders.json
-                        or any source changed. Without glslc it keeps the generated headers
-                        and fails only when none were ever generated; the build error then
-                        says to install the SDK.
+        - Part of the Kernel project (Kernel\Shaders\Shaders.c), built as the static
+                        Kernel.lib. Shaders regenerate as a pre-build step (see Rules) whenever
+                        glslc is on the PATH; without it the committed headers are used and the
+                        build fails only when none were ever generated.
 */
+
 
 #include "../Utils/Types.h"
 

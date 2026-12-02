@@ -11,7 +11,7 @@ layout(location = 0) out vec4 OutColor;
 
 void main()
 {
-	vec3 Color = max(texture(HdrSampler, InUv).rgb, vec3(0.0)); // negative HDR (numerical noise) must not wrap the tone map
+	vec3 Color = texture(HdrSampler, InUv).rgb;
 	Color = (Color * (2.51 * Color + 0.03)) / (Color * (2.43 * Color + 0.59) + 0.14);
 	OutColor = vec4(clamp(Color, 0.0, 1.0), 1.0);
 }

@@ -7,7 +7,7 @@
 #elif defined(KERNEL_EXPORTS)
 #define KERNEL_API __declspec(dllexport)
 #else
-#define KERNEL_API 
+#define KERNEL_API __declspec(dllimport)
 #endif
 
 KERNEL_API STR Kernel_GetVersion();

@@ -1,7 +1,6 @@
 {
     "Flags": [
-        "AlphaTest",
-        "Textured"
+        "AlphaTest"
     ],
     "Shaders": [
         {
@@ -10,9 +9,7 @@
             "Fragment": "GBuffer.frag",
             "Variants": [
                 "",
-                "AlphaTest",
-                "Textured",
-                "AlphaTest Textured"
+                "AlphaTest"
             ]
         },
         {
@@ -33,23 +30,6 @@
             "Name": "Composition",
             "Vertex": "Composition.vert",
             "Fragment": "Composition.frag",
-            "Variants": [
-                ""
-            ]
-        },
-        {
-            "Name": "Shadow",
-            "Vertex": "Shadow.vert",
-            "Fragment": "Shadow.frag",
-            "Variants": [
-                "",
-                "Textured"
-            ]
-        },
-        {
-            "Name": "Ui",
-            "Vertex": "Ui.vert",
-            "Fragment": "Ui.frag",
             "Variants": [
                 ""
             ]

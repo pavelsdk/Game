@@ -5,6 +5,7 @@
 */
 
 #include "RendererInternal.h"
+#include "../Utils/Math.h"
 
 // Helpers
 
@@ -27,39 +28,6 @@ static F32 RendererFrame_ClockMs(F64 Start)
         return (F32)((RendererFrame_Clock() - Start) * 1000.0 / RendererFrame_ClockFrequency());
 }
 
-// Keep the fence invariant after a fence reset without a real submit: an
-// empty command buffer (the module upload scratch) signals the fence so the
-// next BeginFrame does not wait forever. ConsumeAcquire also retires a
-// pending acquire semaphore (record / submit failures); after a failed
-// acquire it is unsignaled and must not be waited on.
-static void RendererFrame_SignalFence(RendererFrame* Frame, Bool ConsumeAcquire)
-{
-        VkCommandBufferBeginInfo BeginInfo;
-        VkSubmitInfo SubmitInfo;
-        VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-
-        // the scratch command buffer is the upload command buffer: a pending
-        // upload batch must be retired before it is recorded into again
-        RendererMemory_WaitPendingUpload();
-        memset(&BeginInfo, 0, sizeof(BeginInfo));
-        BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo);
-        Vk.EndCommandBuffer(GlobalRenderer.UploadCommand);
-        memset(&SubmitInfo, 0, sizeof(SubmitInfo));
-        SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        if (ConsumeAcquire)
-        {
-                SubmitInfo.waitSemaphoreCount = 1;
-                SubmitInfo.pWaitSemaphores = &Frame->AcquireSemaphore;
-                SubmitInfo.pWaitDstStageMask = &WaitStage;
-        }
-        SubmitInfo.commandBufferCount = 1;
-        SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
-        Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, Frame->Fence);
-        Vk.DeviceWaitIdle(GlobalRenderer.Device);
-}
-
 // Exponential smoothing for the frame time stats: the first sample seeds it.
 
 static F32 RendererFrame_Smooth(F32 Current, F32 Value)
@@ -67,41 +35,12 @@ static F32 RendererFrame_Smooth(F32 Current, F32 Value)
         return Current <= 0.0f ? Value : Current * 0.9f + Value * 0.1f;
 }
 
-// A lost device can leave a fence unsignaled forever, so the wait is bounded:
-// on a timeout the device idle call surfaces VK_ERROR_DEVICE_LOST (and the
-// frame fails) instead of hanging the process.
-
-static Bool RendererFrame_WaitForFrameSlot(RendererFrame* Frame)
-{
-        U32 Attempt;
-
-        for (Attempt = 0; Attempt < 2; ++Attempt)
-        {
-                VkResult Result = Vk.WaitForFences(GlobalRenderer.Device, 1, &Frame->Fence, VK_TRUE, (U64)5 * 1000 * 1000 * 1000);
-
-                if (Result == VK_SUCCESS)
-                {
-                        return true;
-                }
-                if (Result == VK_TIMEOUT)
-                {
-                        if (Vk.DeviceWaitIdle(GlobalRenderer.Device) != VK_SUCCESS)
-                        {
-                                return false;
-                        }
-                        continue; // an idle device must have signaled the fence by now
-                }
-                return false;
-        }
-        return false;
-}
-
 // GPU pass times of the frame that just finished on this slot, into the stats.
 
 static void RendererFrame_ReadTimestamps(RendererOutput* Output)
 {
         U64 Ticks[RENDERER_TIMESTAMP_QUERIES];
-        U64 Diff[4];
+        U64 Diff[RENDERER_TIMESTAMP_QUERIES - 1];
         U32 First = Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES;
         F32 Scale;
         U32 I;
@@ -125,22 +64,18 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         {
                 return; // never written or not ready yet: keep the previous values
         }
-        // Pass times as pairs inside one command buffer each: 0-1 G-buffer,
-        // 1-2 binning, 2-3 lighting and 4-5 composition (4 fires only after
-        // the acquire wait of the composition batch). The gap between the two
-        // batches - the swapchain acquire stall under vsync - lands in none of
-        // them and is reported separately as LastCpuAcquireWaitMs.
-        Diff[0] = Ticks[1] - Ticks[0];
-        Diff[1] = Ticks[2] - Ticks[1];
-        Diff[2] = Ticks[3] - Ticks[2];
-        Diff[3] = Ticks[5] - Ticks[4];
-        // Mask the differences afterwards: masking each tick separately breaks
-        // the deltas whenever the counter wrapped between two queries.
+        // Subtract first and mask the difference afterwards: masking each
+        // tick separately breaks the deltas whenever the counter wrapped
+        // between two queries of one frame.
+        for (I = 0; I + 1 < RENDERER_TIMESTAMP_QUERIES; ++I)
+        {
+                Diff[I] = Ticks[I + 1] - Ticks[I];
+        }
         if (GlobalRenderer.TimestampValidBits > 0 && GlobalRenderer.TimestampValidBits < 64)
         {
                 U64 Mask = ((U64)1 << GlobalRenderer.TimestampValidBits) - 1;
 
-                for (I = 0; I < RENDERER_ARRAY_COUNT(Diff); ++I)
+                for (I = 0; I < UTILS_ARRAY_COUNT(Diff); ++I)
                 {
                         Diff[I] &= Mask;
                 }
@@ -150,8 +85,6 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         Output->Stats.GpuBinningMs = (F32)Diff[1] * Scale;
         Output->Stats.GpuLightingMs = (F32)Diff[2] * Scale;
         Output->Stats.GpuCompositionMs = (F32)Diff[3] * Scale;
-        // The GPU busy time is the sum of the pass times; the acquire stall
-        // between the batches is deliberately not part of it.
         Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3]) * Scale;
         Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
 }
@@ -166,28 +99,18 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         F32 Up[3] = { 0.0f, 1.0f, 0.0f };
         U32 I;
 
-        RendererMathLookAt(Uniform->View, Camera->Position, Camera->Target, Up);
-        RendererMathPerspective(Uniform->Proj, Camera->FovYRadians, (F32)Output->Width / (F32)Output->Height, Camera->NearZ, Camera->FarZ);
-        // a shifted projection center: the view axis projects onto
-        // +CenterOffset instead of the NDC origin (m[8] = -Ox, m[9] = -Oy of
-        // the standard perspective matrix), so an application can keep the orbit
-        // target in the middle of the visible viewport
-        Uniform->Proj[8] = -Camera->CenterOffset[0];
-        Uniform->Proj[9] = -Camera->CenterOffset[1];
+        MathLookAt(Uniform->View, Camera->Position, Camera->Target, Up);
+        MathPerspective(Uniform->Proj, Camera->FovYRadians, (F32)Output->Width / (F32)Output->Height, Camera->NearZ, Camera->FarZ);
         // ViewProj must be Proj * View: GBuffer.vert evaluates
         // ViewProj * Model * pos, so the view transform has to be applied to
         // world space first and the projection last. The previous
         // View * Proj order projected world coordinates directly and pushed
         // every vertex outside the clip volume (0/216 vertices inside), so
         // the G-buffer stayed at its clear value and the screen was black.
-        RendererMathMultiply(Uniform->ViewProj, Uniform->Proj, Uniform->View);
-        if (!RendererMathInverse(Uniform->InvProj, Uniform->Proj))
+        MathMultiply(Uniform->ViewProj, Uniform->Proj, Uniform->View);
+        if (!MathInverse(Uniform->InvProj, Uniform->Proj))
         {
                 memset(Uniform->InvProj, 0, sizeof(Uniform->InvProj)); // unreachable for a valid camera
-        }
-        if (!RendererMathInverse(Uniform->InvView, Uniform->View))
-        {
-                memset(Uniform->InvView, 0, sizeof(Uniform->InvView)); // unreachable for a valid camera
         }
         Uniform->ClusterGrid[0] = (F32)Output->Cluster.GridX;
         Uniform->ClusterGrid[1] = (F32)Output->Cluster.GridY;
@@ -220,39 +143,6 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 Uniform->SunColor[2] = Environment->SunColor[2];
                 Uniform->SunColor[3] = 0.0f;
                 Uniform->Params[1] = Environment->Exposure;
-                // the shadow cascade: an ortho box around the camera target,
-                // looked at from far up the sun direction. A degenerate sun
-                // (zero color or direction) gets the identity and the
-                // lighting pass skips the lookup.
-                {
-                        F32 Length = sqrtf(Environment->SunDirection[0] * Environment->SunDirection[0]
-                                + Environment->SunDirection[1] * Environment->SunDirection[1]
-                                + Environment->SunDirection[2] * Environment->SunDirection[2]);
-                        F32 SunColor2 = Environment->SunColor[0] * Environment->SunColor[0]
-                                + Environment->SunColor[1] * Environment->SunColor[1]
-                                + Environment->SunColor[2] * Environment->SunColor[2];
-
-                        if (SunColor2 > 0.0f && Length > 1e-6f)
-                        {
-                                F32 ToSun[3] = { -Environment->SunDirection[0] / Length, -Environment->SunDirection[1] / Length, -Environment->SunDirection[2] / Length };
-                                F32 Eye[3] = {
-                                        Camera->Target[0] + ToSun[0] * RENDERER_SHADOW_DISTANCE,
-                                        Camera->Target[1] + ToSun[1] * RENDERER_SHADOW_DISTANCE,
-                                        Camera->Target[2] + ToSun[2] * RENDERER_SHADOW_DISTANCE
-                                };
-                                F32 SunView[16];
-                                F32 SunProj[16];
-
-                                RendererMathLookAt(SunView, Eye, Camera->Target, Up);
-                                RendererMathOrtho(SunProj, -RENDERER_SHADOW_EXTENT, RENDERER_SHADOW_EXTENT,
-                                        -RENDERER_SHADOW_EXTENT, RENDERER_SHADOW_EXTENT, 1.0f, RENDERER_SHADOW_DISTANCE * 2.0f);
-                                RendererMathMultiply(Uniform->SunViewProj, SunProj, SunView);
-                        }
-                        else
-                        {
-                                RendererMathIdentity(Uniform->SunViewProj);
-                        }
-                }
         }
         else
         {
@@ -262,7 +152,6 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 Uniform->Ambient[3] = 0.0f;
                 memset(Uniform->SunDirection, 0, sizeof(Uniform->SunDirection));
                 memset(Uniform->SunColor, 0, sizeof(Uniform->SunColor));
-                RendererMathIdentity(Uniform->SunViewProj);
                 Uniform->Params[1] = 1.0f;
         }
         Uniform->Params[0] = (F32)LightCount;
@@ -274,7 +163,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 RendererGpuLight* Gpu = &GpuLights[I];
                 F32 ViewPosition[3];
 
-                RendererMathTransformPoint(Uniform->View, Lights[I].Position, ViewPosition);
+                MathTransformPoint(Uniform->View, Lights[I].Position, ViewPosition);
                 Gpu->PositionRadius[0] = ViewPosition[0];
                 Gpu->PositionRadius[1] = ViewPosition[1];
                 Gpu->PositionRadius[2] = ViewPosition[2];
@@ -308,7 +197,6 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         U32 OldWidth;
         U32 OldHeight;
         VkFormat OldFormat;
-        Bool FormatChanged;
         I32 WindowWidth = 0;
         I32 WindowHeight = 0;
         U32 I;
@@ -322,8 +210,10 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         {
                 return false; // minimized or gone: skipped until the window is back
         }
+        OldFormat = Output->SwapchainFormat; // captured before the format query overwrites it
         if (!RendererSwapchain_ChooseSurfaceFormat(Output))
         {
+                Output->SwapchainFormat = OldFormat; // the old swapchain still uses it
                 return false;
         }
 
@@ -333,7 +223,6 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         OldImageCount = Output->ImageCount;
         OldWidth = Output->Width;
         OldHeight = Output->Height;
-        OldFormat = Output->SwapchainFormat;
         memcpy(OldImages, Output->SwapchainImages, sizeof(OldImages));
         memcpy(OldViews, Output->SwapchainViews, sizeof(OldViews));
         memcpy(OldSemaphores, Output->RenderSemaphores, sizeof(OldSemaphores));
@@ -356,14 +245,9 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         Output->Width = (U32)WindowWidth;
         Output->Height = (U32)WindowHeight;
 
-        // a format change rebuilds both swapchain-consuming pipelines; the
-        // composition recreate updates PipelineFormat, so the check runs once
-        FormatChanged = Output->SwapchainFormat != Output->PipelineFormat;
         if (!RendererSwapchain_CreateTargets(Output, OldSwapchain)
-                || (FormatChanged
-                && !RendererPipeline_RecreateCompositionPipeline(Output, Output->SwapchainFormat))
-                || (FormatChanged
-                && !RendererPipeline_RecreateUiPipeline(Output, Output->SwapchainFormat)))
+                || (Output->SwapchainFormat != Output->PipelineFormat
+                && !RendererPipeline_RecreateCompositionPipeline(Output, Output->SwapchainFormat)))
         {
                 // Drop the half-created new objects and put the snapshot back.
                 RendererSwapchain_DestroyTargets(Output);
@@ -460,7 +344,7 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
 
         Frame = &Output->Frames[Output->FrameIndex];
         WaitStart = RendererFrame_Clock();
-        if (!RendererFrame_WaitForFrameSlot(Frame))
+        if (!RendererCore_WaitFenceBounded(Frame->Fence))
         {
                 return false;
         }
@@ -489,24 +373,16 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         {
                 if (!RendererFrame_RecreateTargets(Output))
                 {
-                        RendererFrame_SignalFence(Frame, false); // keep the fence invariant: it was reset above
+                        RendererCore_SignalFenceBounded(Frame->Fence, VK_NULL_HANDLE); // keep the fence invariant: it was reset above
                         return false;
                 }
                 Result = Vk.AcquireNextImageKHR(GlobalRenderer.Device, Output->Swapchain, UINT64_MAX, Frame->AcquireSemaphore, VK_NULL_HANDLE, &Output->ImageIndex);
-                if (Result == VK_SUCCESS || Result == VK_SUBOPTIMAL_KHR)
-                {
-                        // The recreate changed the width, height, aspect and the
-                        // cluster grid: the uniforms written above describe the
-                        // retired targets (the lighting shader could read past the
-                        // new cluster buffer for a frame). Write them again.
-                        RendererFrame_WriteUniforms(Output, Camera, Environment, Lights, LightCount);
-                }
         }
         Output->Stats.LastCpuAcquireWaitMs = RendererFrame_ClockMs(WaitStart);
         Output->Stats.SmoothedCpuAcquireWaitMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuAcquireWaitMs, Output->Stats.LastCpuAcquireWaitMs);
         if (Result != VK_SUCCESS && Result != VK_SUBOPTIMAL_KHR)
         {
-                RendererFrame_SignalFence(Frame, false);
+                RendererCore_SignalFenceBounded(Frame->Fence, VK_NULL_HANDLE);
                 return false;
         }
         if (Result == VK_SUBOPTIMAL_KHR)
@@ -514,9 +390,6 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
                 Output->Recreate = true;
         }
         Output->DrawCount = 0;
-        Output->UiBatchCount = 0;
-        Output->UiVertexCount = 0;
-        Output->UiIndexCount = 0;
         Output->FrameBegun = true;
         Output->FrameValid = true;
         return true;
@@ -560,146 +433,6 @@ Bool RendererOutput_DrawMesh(RendererOutput* Output, const RendererMesh* Mesh, c
         return true;
 }
 
-// UI overlay staging of the current frame. Everything grows lazily in the
-// module gp; a call with the texture and clip of the last batch appends to
-// it, anything else opens a new one.
-
-Bool RendererOutput_DrawUiQuads(RendererOutput* Output, const RendererUiVertex* Vertices, U32 VertexCount, const U32* Indices, U32 IndexCount, RendererTexture* Texture, RendererUiRect Clip)
-{
-        RendererUiBatch* Batch;
-
-        if (!GlobalRenderer.Initialized || Output == NULL || !Output->FrameBegun || !Output->FrameValid
-                || Vertices == NULL || VertexCount == 0 || Indices == NULL || IndexCount == 0)
-        {
-                return false;
-        }
-        if (Output->UiBatchCount >= RENDERER_UI_MAX_BATCHES)
-        {
-                return false; // the batch table is a fixed per-slot descriptor budget
-        }
-        if (Clip.Width <= 0 || Clip.Height <= 0)
-        {
-                // a zero rect clips to the whole output
-                Clip.X = 0;
-                Clip.Y = 0;
-                Clip.Width = (I32)Output->Width;
-                Clip.Height = (I32)Output->Height;
-        }
-        if (Output->UiVertexCount + VertexCount < Output->UiVertexCount
-                || Output->UiIndexCount + IndexCount < Output->UiIndexCount)
-        {
-                return false; // the U32 staging cannot hold the batch
-        }
-        // grow the host staging (the batch table in small steps, the vertex
-        // and index arrays by doubling)
-        if (Output->UiBatchCapacity < Output->UiBatchCount + 1)
-        {
-                U32 NewCapacity = Output->UiBatchCapacity ? Output->UiBatchCapacity * 2 : 16;
-                RendererUiBatch* NewBatches;
-
-                if (NewCapacity > RENDERER_UI_MAX_BATCHES)
-                {
-                        NewCapacity = RENDERER_UI_MAX_BATCHES;
-                }
-                NewBatches = (RendererUiBatch*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(RendererUiBatch), MemoryTagRenderer);
-                if (NewBatches == NULL)
-                {
-                        return false;
-                }
-                if (Output->UiBatches && Output->UiBatchCount > 0)
-                {
-                        memcpy(NewBatches, Output->UiBatches, (USize)Output->UiBatchCount * sizeof(RendererUiBatch));
-                }
-                if (Output->UiBatches)
-                {
-                        MemoryGp_Free(GlobalRenderer.Gp, Output->UiBatches);
-                }
-                Output->UiBatches = NewBatches;
-                Output->UiBatchCapacity = NewCapacity;
-        }
-        if (Output->UiVertexCapacity < Output->UiVertexCount + VertexCount)
-        {
-                U32 NewCapacity = Output->UiVertexCapacity ? Output->UiVertexCapacity : RENDERER_UI_INITIAL_VERTICES;
-                RendererUiVertex* NewVertices;
-
-                while (NewCapacity < Output->UiVertexCount + VertexCount)
-                {
-                        NewCapacity *= 2;
-                }
-                NewVertices = (RendererUiVertex*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(RendererUiVertex), MemoryTagRenderer);
-                if (NewVertices == NULL)
-                {
-                        return false;
-                }
-                if (Output->UiVertices && Output->UiVertexCount > 0)
-                {
-                        memcpy(NewVertices, Output->UiVertices, (USize)Output->UiVertexCount * sizeof(RendererUiVertex));
-                }
-                if (Output->UiVertices)
-                {
-                        MemoryGp_Free(GlobalRenderer.Gp, Output->UiVertices);
-                }
-                Output->UiVertices = NewVertices;
-                Output->UiVertexCapacity = NewCapacity;
-        }
-        if (Output->UiIndexCapacity < Output->UiIndexCount + IndexCount)
-        {
-                U32 NewCapacity = Output->UiIndexCapacity ? Output->UiIndexCapacity : RENDERER_UI_INITIAL_INDICES;
-                U32* NewIndices;
-
-                while (NewCapacity < Output->UiIndexCount + IndexCount)
-                {
-                        NewCapacity *= 2;
-                }
-                NewIndices = (U32*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(U32), MemoryTagRenderer);
-                if (NewIndices == NULL)
-                {
-                        return false;
-                }
-                if (Output->UiIndices && Output->UiIndexCount > 0)
-                {
-                        memcpy(NewIndices, Output->UiIndices, (USize)Output->UiIndexCount * sizeof(U32));
-                }
-                if (Output->UiIndices)
-                {
-                        MemoryGp_Free(GlobalRenderer.Gp, Output->UiIndices);
-                }
-                Output->UiIndices = NewIndices;
-                Output->UiIndexCapacity = NewCapacity;
-        }
-        // consecutive calls with the same texture and clip merge; the
-        // incoming indices are zero-based per call, so a merge rebases them
-        // onto the vertices the batch already holds
-        Batch = Output->UiBatchCount > 0 ? &Output->UiBatches[Output->UiBatchCount - 1] : NULL;
-        if (Batch == NULL || Batch->Texture != Texture || Batch->Clip.X != Clip.X || Batch->Clip.Y != Clip.Y
-                || Batch->Clip.Width != Clip.Width || Batch->Clip.Height != Clip.Height)
-        {
-                Batch = &Output->UiBatches[Output->UiBatchCount];
-                Batch->Texture = Texture;
-                Batch->Clip = Clip;
-                Batch->VertexOffset = Output->UiVertexCount;
-                Batch->VertexCount = 0;
-                Batch->IndexOffset = Output->UiIndexCount;
-                Batch->IndexCount = 0;
-                ++Output->UiBatchCount;
-        }
-        {
-                U32 Base = Output->UiVertexCount - Batch->VertexOffset;
-                U32 K;
-
-                memcpy(Output->UiVertices + Output->UiVertexCount, Vertices, (USize)VertexCount * sizeof(RendererUiVertex));
-                for (K = 0; K < IndexCount; ++K)
-                {
-                        Output->UiIndices[Output->UiIndexCount + K] = Indices[K] + Base;
-                }
-        }
-        Output->UiVertexCount += VertexCount;
-        Output->UiIndexCount += IndexCount;
-        Batch->VertexCount += VertexCount;
-        Batch->IndexCount += IndexCount;
-        return true;
-}
-
 Bool RendererOutput_EndFrame(RendererOutput* Output)
 {
         Bool Success;
@@ -720,7 +453,9 @@ Bool RendererOutput_EndFrame(RendererOutput* Output)
         }
         else
         {
-                RendererFrame_SignalFence(&Output->Frames[Output->FrameIndex], true); // keep the fence invariant
+                RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
+
+                RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant and retire the acquire
         }
         Output->Stats.DrawCalls = Output->DrawCount;
         Output->Stats.FrameCount = Success ? Output->Stats.FrameCount + 1 : Output->Stats.FrameCount;
@@ -757,96 +492,6 @@ Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out)
 
 // Command recording
 
-/* Frustum cull and sort the draw list in place. The planes come from the
-* frame ViewProj written into the mapped uniform (six rows of the clip
-* matrix); a draw survives when its mesh bounds, transformed by the model
-* matrix, touch the frustum. The survivors sort by G-buffer variant, then
-* mesh, so the pass records one pipeline bind and one vertex bind per run
-* of the sorted list instead of per draw. */
-
-static int RendererFrame_DrawCompare(const void* A, const void* B)
-{
-        const RendererDraw* Left = (const RendererDraw*)A;
-        const RendererDraw* Right = (const RendererDraw*)B;
-
-        if (Left->Mesh->GBufferVariant != Right->Mesh->GBufferVariant)
-        {
-                return Left->Mesh->GBufferVariant < Right->Mesh->GBufferVariant ? -1 : 1;
-        }
-        if (Left->Mesh != Right->Mesh)
-        {
-                return (USize)Left->Mesh < (USize)Right->Mesh ? -1 : 1;
-        }
-        return 0;
-}
-
-static void RendererFrame_PrepareDraws(RendererOutput* Output)
-{
-        RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
-        const RendererGpuFrame* Uniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
-        const F32* M = Uniform->ViewProj;
-        // six frustum planes: each row combination (a, b, c, d) keeps points
-        // with a*x + b*y + c*z + d*w >= 0 inside (column-major M: row R is
-        // M[0+R], M[4+R], M[8+R], M[12+R])
-        F32 Planes[6][4];
-        U32 Kept = 0;
-        U32 I;
-        U32 P;
-
-        for (P = 0; P < 4; ++P)
-        {
-                Planes[0][P] = M[P * 4 + 0] + M[P * 4 + 3]; // left: w + x
-                Planes[1][P] = M[P * 4 + 3] - M[P * 4 + 0]; // right: w - x
-                Planes[2][P] = M[P * 4 + 1] + M[P * 4 + 3]; // bottom: w + y
-                Planes[3][P] = M[P * 4 + 3] - M[P * 4 + 1]; // top: w - y
-                Planes[4][P] = M[P * 4 + 2]; // near: z >= 0
-                Planes[5][P] = M[P * 4 + 3] - M[P * 4 + 2]; // far: w - z
-        }
-        for (I = 0; I < Output->DrawCount; ++I)
-        {
-                RendererDraw* Draw = &Output->Draws[I];
-                const F32* Model = Draw->Model;
-                Bool Outside = false;
-                U32 C;
-                U32 P;
-
-                // transform the mesh bounds into world space (8 corners,
-                // exact for any rotation) and drop the draw when one frustum
-                // plane has every corner on its negative side
-                for (P = 0; P < 6 && !Outside; ++P)
-                {
-                        Bool AnyInside = false;
-
-                        for (C = 0; C < 8; ++C)
-                        {
-                                F32 Ox = (C & 1) ? Draw->Mesh->Max[0] : Draw->Mesh->Min[0];
-                                F32 Oy = (C & 2) ? Draw->Mesh->Max[1] : Draw->Mesh->Min[1];
-                                F32 Oz = (C & 4) ? Draw->Mesh->Max[2] : Draw->Mesh->Min[2];
-                                F32 X = Model[0] * Ox + Model[4] * Oy + Model[8] * Oz + Model[12];
-                                F32 Y = Model[1] * Ox + Model[5] * Oy + Model[9] * Oz + Model[13];
-                                F32 Z = Model[2] * Ox + Model[6] * Oy + Model[10] * Oz + Model[14];
-
-                                if (Planes[P][0] * X + Planes[P][1] * Y + Planes[P][2] * Z + Planes[P][3] >= 0.0f)
-                                {
-                                        AnyInside = true;
-                                        break;
-                                }
-                        }
-                        if (!AnyInside)
-                        {
-                                Outside = true;
-                        }
-                }
-                if (Outside)
-                {
-                        continue;
-                }
-                Output->Draws[Kept++] = Output->Draws[I];
-        }
-        Output->DrawCount = Kept;
-        qsort(Output->Draws, (USize)Kept, sizeof(RendererDraw), RendererFrame_DrawCompare);
-}
-
 Bool RendererFrame_Record(RendererOutput* Output)
 {
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
@@ -879,158 +524,18 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Output->TimestampPool, First + 0);
         }
 
-        // (0) stream texture uploads: replace the contents of every texture
-        // whose background decode finished, inside this frame's command
-        // buffer (the barriers order against the frames still in flight
-        // that sample the images) and paced by the upload budget
-        RendererStreaming_Record(Output, Command);
-
-        // (1) cull the draw list against the camera frustum and sort it by
-        // pipeline and mesh (both passes below consume the prepared list;
-        // the shadow time lands in the G-buffer timestamp pair)
-        RendererFrame_PrepareDraws(Output);
-
-        // (2) the sun shadow cascade: depth only, cleared every frame (the
-        // UNDEFINED old layout discards exactly what the clear throws away).
-        // The src stages cover the previous frame's shadow write and the
-        // lighting compute that read it while this frame was recording.
-        {
-                VkImageMemoryBarrier2 ShadowBarrier;
-
-                memset(&ShadowBarrier, 0, sizeof(ShadowBarrier));
-                ShadowBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                ShadowBarrier.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                ShadowBarrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-                ShadowBarrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-                ShadowBarrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                ShadowBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                ShadowBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-                ShadowBarrier.image = Output->Shadow.Image;
-                ShadowBarrier.subresourceRange.aspectMask = RendererCore_DepthBarrierAspect();
-                ShadowBarrier.subresourceRange.levelCount = 1;
-                ShadowBarrier.subresourceRange.layerCount = 1;
-                memset(&Dependency, 0, sizeof(Dependency));
-                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                Dependency.imageMemoryBarrierCount = 1;
-                Dependency.pImageMemoryBarriers = &ShadowBarrier;
-                Vk.CmdPipelineBarrier2(Command, &Dependency);
-        }
-        {
-                VkClearValue ShadowClear;
-                VkRenderingAttachmentInfo ShadowAttachment;
-                VkRenderingInfo ShadowRendering;
-                VkViewport ShadowViewport;
-                VkRect2D ShadowScissor;
-
-                memset(&ShadowClear, 0, sizeof(ShadowClear));
-                ShadowClear.depthStencil.depth = 1.0f;
-                memset(&ShadowAttachment, 0, sizeof(ShadowAttachment));
-                ShadowAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                ShadowAttachment.imageView = Output->Shadow.View;
-                ShadowAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-                ShadowAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-                ShadowAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                ShadowAttachment.clearValue = ShadowClear;
-                memset(&ShadowRendering, 0, sizeof(ShadowRendering));
-                ShadowRendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-                ShadowRendering.renderArea.extent.width = RENDERER_SHADOW_SIZE;
-                ShadowRendering.renderArea.extent.height = RENDERER_SHADOW_SIZE;
-                ShadowRendering.layerCount = 1;
-                ShadowRendering.pDepthAttachment = &ShadowAttachment;
-                Vk.CmdBeginRendering(Command, &ShadowRendering);
-                ShadowViewport.x = 0.0f;
-                ShadowViewport.y = 0.0f;
-                ShadowViewport.width = (F32)RENDERER_SHADOW_SIZE;
-                ShadowViewport.height = (F32)RENDERER_SHADOW_SIZE;
-                ShadowViewport.minDepth = 0.0f;
-                ShadowViewport.maxDepth = 1.0f;
-                ShadowScissor.offset.x = 0;
-                ShadowScissor.offset.y = 0;
-                ShadowScissor.extent.width = RENDERER_SHADOW_SIZE;
-                ShadowScissor.extent.height = RENDERER_SHADOW_SIZE;
-                Vk.CmdSetViewport(Command, 0, 1, &ShadowViewport);
-                Vk.CmdSetScissor(Command, 0, 1, &ShadowScissor);
-                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
-                {
-                        U32 I;
-                        U32 BoundVariant = (U32)-1;
-                        VkDescriptorSet BoundSet = VK_NULL_HANDLE;
-
-                        for (I = 0; I < Output->DrawCount; ++I)
-                        {
-                                const RendererDraw* Draw = &Output->Draws[I];
-                                VkDeviceSize Offset = 0;
-
-                                if (Draw->Mesh->ShadowVariant != BoundVariant)
-                                {
-                                        Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipelines[Draw->Mesh->ShadowVariant]);
-                                        BoundVariant = Draw->Mesh->ShadowVariant;
-                                }
-                                if (Draw->Mesh->MaterialSet != BoundSet)
-                                {
-                                        if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
-                                        {
-                                                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Draw->Mesh->MaterialSet, 0, NULL);
-                                        }
-                                        BoundSet = Draw->Mesh->MaterialSet;
-                                }
-                                // the vertex push block of the shadow pass is the
-                                // model matrix alone (the first 64 bytes of the
-                                // shared vertex range); the textured cutout variant
-                                // also reads the fragment block's alpha cutoff
-                                Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(F32) * 16, Draw->Model);
-                                if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
-                                {
-                                        F32 FragmentPush[RENDERER_PUSH_FRAGMENT_FLOATS];
-
-                                        memset(FragmentPush, 0, sizeof(FragmentPush));
-                                        FragmentPush[5] = Draw->Mesh->Alpha;
-                                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * RENDERER_PUSH_VERTEX_FLOATS, sizeof(FragmentPush), FragmentPush);
-                                }
-                                Vk.CmdBindVertexBuffers(Command, 0, 1, &Draw->Mesh->VertexBuffer.Buffer, &Offset);
-                                Vk.CmdBindIndexBuffer(Command, Draw->Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
-                                Vk.CmdDrawIndexed(Command, Draw->Mesh->IndexCount, 1, 0, 0, 0);
-                        }
-                }
-                Vk.CmdEndRendering(Command);
-        }
-        {
-                VkImageMemoryBarrier2 ShadowBarrier;
-
-                memset(&ShadowBarrier, 0, sizeof(ShadowBarrier));
-                ShadowBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                ShadowBarrier.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-                ShadowBarrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                ShadowBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                ShadowBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-                ShadowBarrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-                ShadowBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
-                ShadowBarrier.image = Output->Shadow.Image;
-                ShadowBarrier.subresourceRange.aspectMask = RendererCore_DepthBarrierAspect();
-                ShadowBarrier.subresourceRange.levelCount = 1;
-                ShadowBarrier.subresourceRange.layerCount = 1;
-                memset(&Dependency, 0, sizeof(Dependency));
-                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                Dependency.imageMemoryBarrierCount = 1;
-                Dependency.pImageMemoryBarriers = &ShadowBarrier;
-                Vk.CmdPipelineBarrier2(Command, &Dependency);
-        }
-
-        // (2) transition the render targets into their write layouts. The src
+        // (1) transition the render targets into their write layouts. The src
         // stages cover the previous (still in flight) frame's accesses of the
         // shared targets; the swapchain image is ordered by the acquire
         // semaphore / present chain instead and transitions in the composition
-        // command buffer. After the first frame the old layouts are the true
-        // ones the previous frame left the images in (SHADER_READ_ONLY), so
-        // the contents stay defined for loads; the first frame starts from
-        // UNDEFINED, the images' birth layout.
+        // command buffer.
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         ImageBarriers[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
         ImageBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         ImageBarriers[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-        ImageBarriers[0].oldLayout = Output->TargetsUsed ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         ImageBarriers[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         ImageBarriers[0].image = Output->Albedo.Image;
         ImageBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1043,7 +548,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[2].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
         ImageBarriers[2].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
         ImageBarriers[2].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        ImageBarriers[2].oldLayout = Output->TargetsUsed ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[2].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         ImageBarriers[2].newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         ImageBarriers[2].image = Output->Depth.Image;
         ImageBarriers[2].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
@@ -1054,7 +559,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[3].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
         ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         ImageBarriers[3].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        ImageBarriers[3].oldLayout = Output->TargetsUsed ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[3].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         ImageBarriers[3].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         ImageBarriers[3].image = Output->Hdr.Image;
         ImageBarriers[3].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1067,33 +572,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Vk.CmdPipelineBarrier2(Command, &Dependency);
         // The host writes (uniforms, lights) stay in host-coherent mapped
         // memory: the queue submit makes them available, no barrier needed.
-        // The mesh uploads are submitted without a wait (RendererMemory.c):
-        // this barrier makes their transfers available to every read below,
-        // independent of submission boundaries.
-        {
-                VkMemoryBarrier2 UploadBarrier;
 
-                memset(&UploadBarrier, 0, sizeof(UploadBarrier));
-                UploadBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-                UploadBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-                UploadBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                UploadBarrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                UploadBarrier.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-                memset(&Dependency, 0, sizeof(Dependency));
-                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                Dependency.memoryBarrierCount = 1;
-                Dependency.pMemoryBarriers = &UploadBarrier;
-                Vk.CmdPipelineBarrier2(Command, &Dependency);
-        }
-
-        // (3) G-buffer pass
+        // (2) G-buffer pass
         ClearValues[0].color.float32[0] = 0.0f;
         ClearValues[0].color.float32[1] = 0.0f;
         ClearValues[0].color.float32[2] = 0.0f;
         ClearValues[0].color.float32[3] = 0.0f;
         ClearValues[1] = ClearValues[0];
-        ClearValues[1].color.float32[0] = 0.5f; // the octahedral encoding of the
-        ClearValues[1].color.float32[1] = 0.5f; // fallback normal (0, 0, 1)
+        ClearValues[1].color.float32[2] = 1.0f; // normal fallback (0, 0, 1)
         ClearValues[2].depthStencil.depth = 1.0f;
         ClearValues[2].depthStencil.stencil = 0;
         memset(ColorAttachments, 0, sizeof(ColorAttachments));
@@ -1142,40 +628,32 @@ Bool RendererFrame_Record(RendererOutput* Output)
         {
                 U32 I;
                 U32 BoundVariant = (U32)-1;
-                VkDescriptorSet BoundSet = VK_NULL_HANDLE;
 
                 for (I = 0; I < Output->DrawCount; ++I)
                 {
                         const RendererDraw* Draw = &Output->Draws[I];
-                        F32 VertexPush[RENDERER_PUSH_VERTEX_FLOATS]; // model matrix + packed normal matrix
-                        F32 FragmentPush[RENDERER_PUSH_FRAGMENT_FLOATS]; // base color + material params
-                        F32 Normal[9];
+                        F32 PushConstants[24]; // model matrix, base color, material params
                         VkDeviceSize Offset = 0;
 
+                        if ((Draw->Mesh->Flags & ShaderFlagAlphaTest) != 0 && Draw->Mesh->Alpha < 0.5f)
+                        {
+                                continue; // the per-mesh alpha test would discard every fragment: skip the whole draw
+                        }
                         if (Draw->Mesh->GBufferVariant != BoundVariant)
                         {
                                 Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelines[Draw->Mesh->GBufferVariant]);
                                 BoundVariant = Draw->Mesh->GBufferVariant;
                         }
-                        if (Draw->Mesh->MaterialSet != BoundSet)
-                        {
-                                if (Draw->Mesh->MaterialSet != VK_NULL_HANDLE)
-                                {
-                                        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Draw->Mesh->MaterialSet, 0, NULL);
-                                }
-                                BoundSet = Draw->Mesh->MaterialSet;
-                        }
-                        memcpy(VertexPush, Draw->Model, sizeof(F32) * 16);
-                        RendererMathNormalMatrix(Normal, Draw->Model);
-                        memcpy(VertexPush + 16, Normal, sizeof(Normal));
-                        FragmentPush[0] = Draw->Mesh->BaseColor[0];
-                        FragmentPush[1] = Draw->Mesh->BaseColor[1];
-                        FragmentPush[2] = Draw->Mesh->BaseColor[2];
-                        FragmentPush[3] = Draw->Mesh->Roughness;
-                        FragmentPush[4] = Draw->Mesh->Metallic;
-                        FragmentPush[5] = Draw->Mesh->Alpha; // the alpha cutoff of the tested variant
-                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VertexPush), VertexPush);
-                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(F32) * RENDERER_PUSH_VERTEX_FLOATS, sizeof(FragmentPush), FragmentPush);
+                        memcpy(PushConstants, Draw->Model, sizeof(F32) * 16);
+                        PushConstants[16] = Draw->Mesh->BaseColor[0];
+                        PushConstants[17] = Draw->Mesh->BaseColor[1];
+                        PushConstants[18] = Draw->Mesh->BaseColor[2];
+                        PushConstants[19] = Draw->Mesh->Alpha;
+                        PushConstants[20] = Draw->Mesh->Roughness;
+                        PushConstants[21] = Draw->Mesh->Metallic;
+                        PushConstants[22] = 0.0f;
+                        PushConstants[23] = 0.0f;
+                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 24, PushConstants);
                         Vk.CmdBindVertexBuffers(Command, 0, 1, &Draw->Mesh->VertexBuffer.Buffer, &Offset);
                         Vk.CmdBindIndexBuffer(Command, Draw->Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
                         Vk.CmdDrawIndexed(Command, Draw->Mesh->IndexCount, 1, 0, 0, 0);
@@ -1188,7 +666,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
         }
 
-        // (4) hand the G-buffer to compute. The cluster light lists need no
+        // (3) hand the G-buffer to compute. The cluster light lists need no
         // clearing pass: every binning invocation overwrites its cluster's
         // count and the lighting pass never reads past that count. The
         // buffer barrier orders the previous (still in flight) frame's
@@ -1244,7 +722,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (5) light binning: one workgroup covers two tile columns (32
+        // (4) light binning: one workgroup covers two tile columns (32
         // invocations, a full warp), so half as many workgroups as tiles.
         // The shader's local invocations are the covered tiles' depth
         // slices: it loads each light once per workgroup, keeps the ones
@@ -1260,7 +738,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 2);
         }
 
-        // (6) binning results are read by the lighting pass
+        // (5) binning results are read by the lighting pass
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
         BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1275,7 +753,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (7) clustered deferred lighting
+        // (6) clustered deferred lighting
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipeline);
         Vk.CmdDispatch(Command, (Output->Width + 7) / 8, (Output->Height + 7) / 8, 1);
         if (Output->TimestampPool != VK_NULL_HANDLE)
@@ -1284,7 +762,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 3);
         }
 
-        // (8) HDR to the composition pass
+        // (7) HDR to the composition pass
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1302,120 +780,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.imageMemoryBarrierCount = 1;
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
-        Output->TargetsUsed = true; // the next frame's barriers use the true old layouts
         return Vk.EndCommandBuffer(Command) == VK_SUCCESS;
-}
-
-/* Grow (or create) one frame slot's UI staging buffers. The slot fence was
-* waited on in BeginFrame, so the old buffers are provably idle and can be
-* destroyed in place. Returns the mapped buffers or false on a Vulkan
-* failure, in which case the caller skips the overlay of this frame. */
-
-static Bool RendererFrame_GrowUiBuffers(RendererOutput* Output, U32 Slot, U32 VertexCapacity, U32 IndexCapacity)
-{
-        RendererBuffer* VertexBuffer = &Output->UiVertexBuffers[Slot];
-        RendererBuffer* IndexBuffer = &Output->UiIndexBuffers[Slot];
-        RendererBuffer NewVertexBuffer;
-        RendererBuffer NewIndexBuffer;
-
-        memset(&NewVertexBuffer, 0, sizeof(NewVertexBuffer));
-        memset(&NewIndexBuffer, 0, sizeof(NewIndexBuffer));
-        if (!RendererMemory_CreateBuffer(&NewVertexBuffer, (VkDeviceSize)VertexCapacity * sizeof(RendererUiVertex),
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                || !RendererMemory_CreateBuffer(&NewIndexBuffer, (VkDeviceSize)IndexCapacity * sizeof(U32),
-                VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-        {
-                RendererMemory_DestroyBuffer(&NewIndexBuffer);
-                RendererMemory_DestroyBuffer(&NewVertexBuffer);
-                return false;
-        }
-        RendererMemory_DestroyBuffer(IndexBuffer);
-        RendererMemory_DestroyBuffer(VertexBuffer);
-        *VertexBuffer = NewVertexBuffer;
-        *IndexBuffer = NewIndexBuffer;
-        Output->UiVertexCapacityOnDevice[Slot] = VertexCapacity;
-        Output->UiIndexCapacityOnDevice[Slot] = IndexCapacity;
-        return true;
-}
-
-Bool RendererFrame_RecordUi(RendererOutput* Output, VkCommandBuffer Command)
-{
-        RendererTexture* Fallback = GlobalRenderer.WhiteTexture;
-        VkWriteDescriptorSet Writes[1];
-        VkDescriptorImageInfo ImageInfos[1];
-        F32 Push[8];
-        VkDeviceSize Offset = 0;
-        U32 Slot = Output->FrameIndex;
-        U32 I;
-
-        if (Output->UiBatchCount == 0)
-        {
-                return true;
-        }
-        if (Output->UiVertexCount > Output->UiVertexCapacityOnDevice[Slot]
-                || Output->UiIndexCount > Output->UiIndexCapacityOnDevice[Slot])
-        {
-                U32 VertexCapacity = Output->UiVertexCapacityOnDevice[Slot] ? Output->UiVertexCapacityOnDevice[Slot] : RENDERER_UI_INITIAL_VERTICES;
-                U32 IndexCapacity = Output->UiIndexCapacityOnDevice[Slot] ? Output->UiIndexCapacityOnDevice[Slot] : RENDERER_UI_INITIAL_INDICES;
-
-                while (VertexCapacity < Output->UiVertexCount)
-                {
-                        VertexCapacity *= 2;
-                }
-                while (IndexCapacity < Output->UiIndexCount)
-                {
-                        IndexCapacity *= 2;
-                }
-                if (!RendererFrame_GrowUiBuffers(Output, Slot, VertexCapacity, IndexCapacity))
-                {
-                        return false; // the overlay is skipped, the frame itself stays valid
-                }
-        }
-        if (Output->UiVertexBuffers[Slot].Mapped == NULL || Output->UiIndexBuffers[Slot].Mapped == NULL)
-        {
-                return false;
-        }
-        memcpy(Output->UiVertexBuffers[Slot].Mapped, Output->UiVertices, (USize)Output->UiVertexCount * sizeof(RendererUiVertex));
-        memcpy(Output->UiIndexBuffers[Slot].Mapped, Output->UiIndices, (USize)Output->UiIndexCount * sizeof(U32));
-
-        // the push block of the Ui shader: pixel -> NDC (Vulkan y down,
-        // row 0 maps to -1, the top of the screen), then the clip rect in
-        // fragment coordinates (top-left origin, same as the Ui geometry)
-        memset(Push, 0, sizeof(Push));
-        Push[0] = 2.0f / (F32)Output->Width;
-        Push[1] = 2.0f / (F32)Output->Height;
-        Push[2] = -1.0f;
-        Push[3] = -1.0f;
-        Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->UiPipeline);
-        Vk.CmdBindVertexBuffers(Command, 0, 1, &Output->UiVertexBuffers[Slot].Buffer, &Offset);
-        Vk.CmdBindIndexBuffer(Command, Output->UiIndexBuffers[Slot].Buffer, 0, VK_INDEX_TYPE_UINT32);
-        memset(Writes, 0, sizeof(Writes));
-        memset(ImageInfos, 0, sizeof(ImageInfos));
-        Writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        Writes[0].dstBinding = 0;
-        Writes[0].descriptorCount = 1;
-        Writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        Writes[0].pImageInfo = ImageInfos;
-        ImageInfos[0].sampler = Output->LinearSampler;
-        ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        for (I = 0; I < Output->UiBatchCount; ++I)
-        {
-                RendererUiBatch* Batch = &Output->UiBatches[I];
-                RendererTexture* Texture = Batch->Texture ? Batch->Texture : Fallback;
-
-                // the rect shares the fragment origin: no flip needed
-                Push[4] = (F32)Batch->Clip.X;
-                Push[5] = (F32)Batch->Clip.Y;
-                Push[6] = (F32)(Batch->Clip.X + Batch->Clip.Width);
-                Push[7] = (F32)(Batch->Clip.Y + Batch->Clip.Height);
-                ImageInfos[0].imageView = Texture->Image.View;
-                Writes[0].dstSet = Output->UiSets[Slot][I];
-                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 1, Writes, 0, NULL);
-                Vk.CmdPushConstants(Command, Output->UiPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 8, Push);
-                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->UiPipelineLayout, 0, 1, &Output->UiSets[Slot][I], 0, NULL);
-                Vk.CmdDrawIndexed(Command, Batch->IndexCount, 1, Batch->IndexOffset, (I32)Batch->VertexOffset, 0);
-        }
-        return true;
 }
 
 Bool RendererFrame_RecordComposition(RendererOutput* Output)
@@ -1440,7 +805,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
                 return false;
         }
 
-        // (9) transition the swapchain image into its write layout, next to
+        // (8) transition the swapchain image into its write layout, next to
         // the only pass that touches it (src none, contents discarded): the
         // acquire semaphore wait of this submission orders it.
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
@@ -1459,17 +824,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // Composition start, written at the color attachment stage: the
-        // acquire semaphore wait of this batch blocks exactly that stage, so
-        // the query fires once the image is available and the pass duration
-        // (query 4 to 5) excludes the swapchain wait.
-        if (Output->TimestampPool != VK_NULL_HANDLE)
-        {
-                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
-        }
-
-        // (10) composition: fullscreen triangle tone-mapped into the swapchain
+        // (9) composition: fullscreen triangle tone-mapped into the swapchain
         ClearValue.color.float32[0] = 0.0f;
         ClearValue.color.float32[1] = 0.0f;
         ClearValue.color.float32[2] = 0.0f;
@@ -1504,15 +859,14 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipeline);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->CompositionPipelineLayout, 0, 1, &Output->CompositionSet, 0, NULL);
         Vk.CmdDraw(Command, 3, 1, 0, 0);
-        RendererFrame_RecordUi(Output, Command); // a recording failure skips the overlay, the frame stays valid
         Vk.CmdEndRendering(Command);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
         }
 
-        // (11) hand the swapchain image to the presentation engine
+        // (10) hand the swapchain image to the presentation engine
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1564,7 +918,7 @@ Bool RendererFrame_Submit(RendererOutput* Output)
         Submits[1].pSignalSemaphores = &RenderSemaphore;
         if (Vk.QueueSubmit(GlobalRenderer.Queue, 2, Submits, Frame->Fence) != VK_SUCCESS)
         {
-                RendererFrame_SignalFence(Frame, true); // keep the fence invariant
+                RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant
                 return false;
         }
         Frame->TimestampsWritten = true; // this submission resets and writes the slot's queries
@@ -1590,5 +944,8 @@ Bool RendererFrame_Submit(RendererOutput* Output)
                 return true;
         }
         RendererMemory_FlushDeferred();
+        // the render semaphore of this image stays signaled (the present never
+        // waited on it): rebuild the swapchain and its semaphores at the next begin
+        Output->Recreate = true;
         return false;
 }

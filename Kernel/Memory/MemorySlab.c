@@ -1,38 +1,26 @@
 /*
- MemorySlab.c - growable object cache with per-thread magazines.
+	MemorySlab.c - growable object cache with per-thread magazines.
 
- Layout: a MemorySlab is a cache of fixed-size objects packed into
- power-of-two slabs. The slab header - free list side array AND a
- one-bit-per-object allocation bitmap - lives INSIDE the slab, at its
- start, so a pointer maps back to its slab with a single mask:
+	Objects are packed into power-of-two slabs; the header (free-list side array
+	plus a one-bit-per-object bitmap) lives INSIDE the slab, so a pointer maps
+	back with one mask: hdr = (SlabHdr*)((UPointer)p & ~(slab_size - 1)), and the
+	metadata is reclaimed with the slab. The first object is aligned to the
+	cache's requested alignment; the free-list cells are 16-bit when a slab holds
+	at most 65535 objects.
 
-	 hdr = (SlabHdr*)((UPointer)p & ~(slab_size - 1))
+	Threading: alloc/free pop/push a per-thread magazine without locks (one
+	interlocked bitmap bit per op for double-free detection); an empty/full
+	magazine exchanges half with the shared free lists under the cache's SRWLOCK.
+	Per-slot generation ids invalidate magazines of destroyed caches; the epoch
+	counter invalidates every per-thread structure across shutdown/re-init cycles.
+	An FLS callback recycles magazines when a thread exits (MemorySlab_
+	ThreadDetach is optional); MemorySlab_GlobalReset frees the FLS index at
+	shutdown so the callback cannot outlive the library.
 
- and slab metadata is reclaimed together with the slab (no side tables,
- no per-slab metadata leaks). The first object is aligned to the cache's
- requested alignment (up to 64 KiB); the free-list side array uses 16-bit
- cells when the slab holds at most 65535 objects (halves the per-object
- overhead of small-object caches), 32-bit cells otherwise.
-
- Threading model:
-   * fast path: every thread owns one magazine per slab cache - a small
-	 array of free object pointers in thread-local storage. alloc pops,
-	 free pushes: no locks (one interlocked bitmap bit per op for
-	 double-free detection). A per-slot generation id invalidates
-	 magazines whose cache was destroyed; an epoch counter invalidates
-	 every per-thread structure across Memory_Shutdown()/Memory_Initialize()
-	 cycles without touching freed memory.
-   * slow path (magazine empty/full): exchange half a magazine with the
-	 shared per-slab free lists under the cache's SRWLOCK.
-   * magazines are recycled; an FLS callback returns them when a thread
-	 exits (MemorySlab_ThreadDetach is optional). MemorySlab_GlobalReset frees
-	 the FLS index at shutdown so the callback cannot outlive the library
-	 (hot-reload safe).
-
- Validation (release builds too): every free checks the slab header,
- the slot alignment/index and the allocation bitmap, so double frees and
- misaligned interior pointers are rejected even with tracking disabled.
+	Every free validates the slab header, the slot alignment/index and the
+	allocation bitmap, also in release builds.
 */
+
 
 #include "MemoryInternal.h"
 
@@ -98,7 +86,6 @@ typedef struct SlabMagazine
 typedef struct ThreadSlabs
 {
 	U64 Epoch; // epoch this holder belongs to
-	struct ThreadSlabs* RecycleNext; // GlobalHolderFree link (locked)
 	SlabMagazine* Mags[MEMORY_MAX_SLAB_CACHES];
 } ThreadSlabs;
 
@@ -127,7 +114,6 @@ struct MemorySlab
 	U64 BaseSpan; // page-rounded chunk size
 	U8* volatile LoGuard; // lowest slab base ever (grow-only)
 	U8* volatile HiGuard; // highest slab end ever (grow-only)
-	void* User; // the creation params' User, never interpreted
 	U32 TlsSlot;
 	MemoryStatsCore Stats;
 };
@@ -182,7 +168,6 @@ static volatile U32 GlobalSlotIds[MEMORY_MAX_SLAB_CACHES]; // 0 = free/dead
 static U32 GlobalNextCacheId = 1;
 static SlabMagazine* GlobalMagazinesAll; // every live magazine
 static SlabMagazine* GlobalMagazineFree; // recycled magazines
-static ThreadSlabs* GlobalHolderFree; // recycled thread holders
 static volatile U64 GlobalSlabEpoch = 1;
 static volatile I32 GlobalFlsIndex = -1; // FlsAlloc index, -1 = none
 
@@ -208,7 +193,6 @@ void MemorySlab_GlobalReset(U64 Epoch)
 	GlobalNextCacheId = 1;
 	GlobalMagazinesAll = NULL;
 	GlobalMagazineFree = NULL;
-	GlobalHolderFree = NULL;
 	/* free the FLS slot so the registered callback cannot outlive this
 	 * library (e.g. memory.lib inside a hot-reloaded game DLL); done OUTSIDE
 	 * the lock because FlsFree may run the callback, which takes it */
@@ -386,11 +370,10 @@ static void SlabFlsCallback(void* Value)
 			Holder->Mags[Slot] = NULL;
 		}
 
-		// recycle the holder itself
-		memset(Holder->Mags, 0, sizeof(Holder->Mags));
-		Holder->Epoch = 0;
-		Holder->RecycleNext = GlobalHolderFree;
-		GlobalHolderFree = Holder;
+		/* the holder itself is never recycled: a deleted fiber's
+		 * hosting thread can still hold it in its TLS mirror, and a
+		 * holder reused by another thread would corrupt that mirror;
+		 * the memory returns with the epoch reset */
 		ReleaseSRWLockExclusive(&GlobalSlabLock);
 
 		// no locks held
@@ -452,15 +435,7 @@ static ThreadSlabs* SlabHolderEnsure()
 	}
 
 	AcquireSRWLockExclusive(&GlobalSlabLock);
-	Holder = GlobalHolderFree;
-	if (Holder != NULL)
-	{
-		GlobalHolderFree = Holder->RecycleNext;
-	}
-	else
-	{
-		Holder = (ThreadSlabs*)MemoryMeta_Alloc(sizeof(*Holder));
-	}
+	Holder = (ThreadSlabs*)MemoryMeta_Alloc(sizeof(*Holder));
 	if (Holder != NULL)
 	{
 		memset(Holder, 0, sizeof(*Holder));
@@ -512,7 +487,7 @@ static SlabMagazine* SlabMagazineEnsure(MemorySlab* S)
 	}
 
 	Mag = Holder->Mags[Slot];
-	if (Mag != NULL && Mag->CacheId == MEMORY_ACQ_LOAD32(&GlobalSlotIds[Slot]))
+	if (Mag != NULL && Mag->CacheId != 0 && Mag->CacheId == MEMORY_ACQ_LOAD32(&GlobalSlotIds[Slot]))
 	{
 		return Mag; // still valid
 	}
@@ -577,10 +552,49 @@ static SlabMagazine* SlabMagazineEnsure(MemorySlab* S)
 
 // Shared-list exchange (cache lock held)
 
-/* Push every magazine object onto its slab's shared free list. Poison
- * violations and internal anomalies are collected into bad/bad_n and
- * internal_errors; the caller reports AFTER the lock is released (the
- * sink must never run under a lock). */
+/* Return one magazine object to its slab's shared free list (cache lock
+ * held). Poison violations and internal anomalies are collected into
+ * Bad/BadCount and *InternalErrors; the caller reports AFTER the lock is
+ * released (the sink must never run under a lock). */
+static void SlabReturnObjectLocked(MemorySlab* S, void* P, void* Bad[4], U32* BadCount, U32* InternalErrors)
+{
+	SlabHdr* H = (SlabHdr*)((UPointer)P & ~(S->SlabSize - 1));
+	U32 Idx;
+
+	if (H->Magic != MEMORY_SLAB_MAGIC || H->Cache != S)
+	{
+		++(*InternalErrors);
+		return;
+	}
+
+	Idx = (U32)(((U8*)P - SlabData(S, H)) / S->Stride);
+	if (Idx >= H->Objects)
+	{
+		++(*InternalErrors);
+		return;
+	}
+
+	/* free objects must still carry the freed poison pattern; check
+	 * unconditionally (a modified FIRST word is exactly the most
+	 * likely corruption and must not be skipped) */
+	if (!MemoryPoison_Valid(P, (ISize)S->Stride, MemoryPoisonFreed))
+	{
+		if (*BadCount < 4)
+		{
+			Bad[(*BadCount)++] = P;
+		}
+	}
+
+	if (H->FreeCount == 0)
+	{
+		SlabPartialPush(S, H);
+	}
+	SlabFreeNextSet(S, H, Idx, H->FreeHead);
+	H->FreeHead = Idx;
+	++H->FreeCount;
+}
+
+/* Push every magazine object onto its slab's shared free list. */
 static void SlabDrainMagazineLocked(MemorySlab* S, SlabMagazine* Mag, void* Bad[4], U32* BadCount, U32* InternalErrors)
 {
 	U32 I;
@@ -589,41 +603,7 @@ static void SlabDrainMagazineLocked(MemorySlab* S, SlabMagazine* Mag, void* Bad[
 	*InternalErrors = 0;
 	for (I = 0; I < Mag->Count; ++I)
 	{
-		void* P = Mag->Slots[I];
-		SlabHdr* H = (SlabHdr*)((UPointer)P & ~(S->SlabSize - 1));
-		U32 Idx;
-
-		if (H->Magic != MEMORY_SLAB_MAGIC || H->Cache != S)
-		{
-			++(*InternalErrors);
-			continue;
-		}
-
-		Idx = (U32)(((U8*)P - SlabData(S, H)) / S->Stride);
-		if (Idx >= H->Objects)
-		{
-			++(*InternalErrors);
-			continue;
-		}
-
-		/* free objects must still carry the freed poison pattern; check
-		 * unconditionally (a modified FIRST word is exactly the most
-		 * likely corruption and must not be skipped) */
-		if (!MemoryPoison_Valid(P, (ISize)S->Stride, MemoryPoisonFreed))
-		{
-			if (*BadCount < 4)
-			{
-				Bad[(*BadCount)++] = P;
-			}
-		}
-
-		if (H->FreeCount == 0)
-		{
-			SlabPartialPush(S, H);
-		}
-		SlabFreeNextSet(S, H, Idx, H->FreeHead);
-		H->FreeHead = Idx;
-		++H->FreeCount;
+		SlabReturnObjectLocked(S, Mag->Slots[I], Bad, BadCount, InternalErrors);
 	}
 	Mag->Count = 0;
 }
@@ -652,30 +632,8 @@ static void SlabFlushHalf(MemorySlab* S, SlabMagazine* Mag, void* Bad[4], U32* B
 
 	for (I = 0; I < Half; ++I)
 	{
-		void* P = Mag->Slots[I];
-		SlabHdr* H = (SlabHdr*)((UPointer)P & ~(S->SlabSize - 1));
-		U32 Idx;
-
-		if (H->Magic != MEMORY_SLAB_MAGIC || H->Cache != S)
-		{
-			++(*InternalErrors); // validated when it entered the magazine
-			continue;
-		}
-		Idx = (U32)(((U8*)P - SlabData(S, H)) / S->Stride);
-		if (!MemoryPoison_Valid(P, (ISize)S->Stride, MemoryPoisonFreed))
-		{
-			if (*BadCount < 4)
-			{
-				Bad[(*BadCount)++] = P;
-			}
-		}
-		if (H->FreeCount == 0)
-		{
-			SlabPartialPush(S, H);
-		}
-		SlabFreeNextSet(S, H, Idx, H->FreeHead);
-		H->FreeHead = Idx;
-		++H->FreeCount;
+		// the objects were validated when they entered the magazine
+		SlabReturnObjectLocked(S, Mag->Slots[I], Bad, BadCount, InternalErrors);
 	}
 	memmove(Mag->Slots, Mag->Slots + Half,
 		(Mag->Count - Half) * sizeof(Mag->Slots[0]));
@@ -838,6 +796,7 @@ static void* SlabAllocImpl(MemorySlab* S, U32 Tag, STR File, int Line)
 	{
 		Mag = H->Mags[S->TlsSlot];
 		if (MEMORY_UNLIKELY(Mag == NULL
+			|| Mag->CacheId == 0 // a destroyed cache zeroes both sides: 0 == 0 must not pass
 			|| Mag->CacheId
 			!= MEMORY_ACQ_LOAD32(&GlobalSlotIds[S->TlsSlot])))
 		{
@@ -936,6 +895,7 @@ static Bool SlabFreeImpl(MemorySlab* S, void* P, STR File, int Line)
 	{
 		Mag = Th->Mags[S->TlsSlot];
 		if (MEMORY_UNLIKELY(Mag == NULL
+			|| Mag->CacheId == 0 // a destroyed cache zeroes both sides: 0 == 0 must not pass
 			|| Mag->CacheId
 			!= MEMORY_ACQ_LOAD32(&GlobalSlotIds[S->TlsSlot])))
 		{
@@ -1120,7 +1080,6 @@ MemorySlab* MemorySlab_Create(const MemorySlabParams* Params)
 	S->BitmapWords = Words;
 	S->FreeNextBytes = FreeNextBytes;
 	S->Alignment = Params->Alignment;
-	S->User = Params->User;
 	InitializeSRWLock(&S->Lock);
 
 	// acquire a TLS slot + generation id
@@ -1364,11 +1323,6 @@ void MemorySlab_GetStats(MemorySlab* S, MemoryStats* Out)
 		return;
 	}
 	MemoryStat_Read(&S->Stats, Out);
-}
-
-void* MemorySlab_GetUser(const MemorySlab* Slab)
-{
-	return Slab ? Slab->User : NULL;
 }
 
 void MemorySlab_GetSpan(const MemorySlab* S, void** Lo, void** Hi)
