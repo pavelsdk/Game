@@ -63,9 +63,14 @@ static void ClientBuildPath(C8* Dst, ISize Capacity, STR SubPath)
         {
                 return;
         }
-        if (SubPath != NULL && strlen(SubPath) < (USize)Capacity)
+        if (SubPath != NULL)
         {
-                strcpy(Dst, SubPath);
+                USize Length = strlen(SubPath);
+
+                if (Length < (USize)Capacity)
+                {
+                        memcpy(Dst, SubPath, Length + 1);
+                }
         }
 }
 
@@ -284,7 +289,7 @@ int main()
         if (!Textures_Initialize(&ClientTexturesArguments))
         {
                 Logging_Write(LoggingLevelError, LoggingCategoryAssets, "textures module failed to initialize");
-                ClientShutdown(Window, Output);
+                ClientShutdown(NULL, NULL);
                 return 1;
         }
         Crash_Mark("textures module initialized");
@@ -292,14 +297,14 @@ int main()
         if (!Materials_Initialize(&ClientMaterialsArguments))
         {
                 Logging_Write(LoggingLevelError, LoggingCategoryAssets, "materials module failed to initialize");
-                ClientShutdown(Window, Output);
+                ClientShutdown(NULL, NULL);
                 return 1;
         }
         memset(&ClientGltfArguments, 0, sizeof(ClientGltfArguments));
         if (!Gltf_Initialize(&ClientGltfArguments))
         {
                 Logging_Write(LoggingLevelError, LoggingCategoryAssets, "gltf module failed to initialize");
-                ClientShutdown(Window, Output);
+                ClientShutdown(NULL, NULL);
                 return 1;
         }
         Crash_Mark("content pipeline modules initialized");

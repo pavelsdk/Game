@@ -230,11 +230,11 @@ typedef struct RendererImage
 } RendererImage;
 
 // One sampled texture: the image (with its mip chain) plus its own sampler.
-struct RendererTexture
+typedef struct RendererTexture
 {
         RendererImage Image;
         VkSampler Sampler;
-};
+} RendererTexture;
 
 // Internal types (defined here because the frame and output structs are
 // shared across the Renderer*.c files)
@@ -270,7 +270,7 @@ typedef struct RendererDraw
         F32 Model[16];
 } RendererDraw;
 
-struct RendererMesh
+typedef struct RendererMesh
 {
         RendererBuffer VertexBuffer;
         RendererBuffer IndexBuffer;
@@ -288,7 +288,7 @@ struct RendererMesh
         VkDescriptorPool MaterialSetPool; // the pool the set was allocated from, freed at the deferred retire
         ShaderFlags Flags; // ShaderFlag* bits of the mesh material
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
-};
+} RendererMesh;
 
 struct RendererOutput
 {

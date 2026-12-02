@@ -2,6 +2,10 @@
         Gltf.c - the glTF content pipeline (see Gltf.h).
 */
 
+// the vendored cgltf implementation uses strncpy/strcpy; defined before every
+// include so the CRT declarations below it never trigger the MSVC deprecation
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "Gltf.h"
 
 #include "../Hash/Hash.h"

@@ -107,7 +107,7 @@ Bool RendererPipeline_AllocateMaterialSet(VkDescriptorSet* OutSet, VkDescriptorP
 {
         VkDescriptorPool Pool;
         VkDescriptorSetAllocateInfo AllocInfo;
-        VkDescriptorSet Set;
+        VkDescriptorSet Set = VK_NULL_HANDLE;
         VkDescriptorImageInfo ImageInfos[3];
         VkWriteDescriptorSet Writes[3];
         U32 I;
