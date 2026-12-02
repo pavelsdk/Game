@@ -108,3 +108,14 @@ U32 Index = libdivide_u32_do(ClusterId, &Divider); // compiles to multiply + shi
 ```
 
 Self-contained; the optional `constant_fast_div.h` and its generated 16-bit tables (about 6 MB) were not vendored — grab them from upstream if constant 16-bit divisors are ever needed.
+
+## Adoption plan
+
+Everything above is vendored but intentionally not yet included by any Kernel or GameLogic source file; each library is adopted when its workstream lands, not before (an unused seam today is a bug surface tomorrow). The plan, by trigger:
+
+- glTF content pipeline (Blender modular kits, `.gltf` / `.glb`): `Json/json.h` for the scene graph and extension blocks, `Stb/stb_image.h` for textures, `Miniz` for the archive side of asset packs.
+- Optimized binary format: `Xxhash/xxhash.h` for content-hash cache keys and chunk checksums, `Miniz` deflate for optional chunk compression.
+- In-game developer tools (text overlays): `Stb/stb_truetype.h` and `Stb/stb_rect_pack.h` for glyph atlases, `Utf8/utf8.h` for codepoint iteration, later `Stb/stb_image_write.h` for screenshot and debug-dump features.
+- GameLogic scene code (once world transforms land): `Cglm` with `CGLM_FORCE_DEPTH_ZERO_TO_ONE`; the Kernel's hand-rolled `Utils/Math.h` stays as is - it encodes the Vulkan y-down / 0..1 depth conventions directly and is tested hot-path code, so swapping it for a vendored equivalent is not a clear gain.
+- Kernel unit tests: `Utest/utest.h` (and a `Tests` project in the solution).
+- Revisited later, no trigger yet: `Stb/stb_sprintf.h` (all formatting is Windows CRT `snprintf` on cold diagnostic paths), `Stb/stb_ds.h`, `Stb/stb_image_resize2.h`, `Libdivide/libdivide.h` (no hot non-constant integer division exists; the cluster tile math is compile-time constants).

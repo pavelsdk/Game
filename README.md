@@ -9,6 +9,14 @@ Proprietary modular game engine developed with a focus on performance, scalabili
 
 See LICENSE for more informations.
 
+# Projects
+- `Kernel` - the engine library: memory managers, file system, crash logging, threading, windowing, Vulkan renderer, shaders. No game code lives here.
+- `GameLogic` - the game-oriented library on top of the Kernel: player, developer tools, world. Same modular architecture and coding rules as the Kernel.
+- `Client` - the thin launcher: kernel module ladder, window, output, game loop.
+
+# Development Workflow
+There is no standalone map or game editor. Content is authored in Blender as modular kits (Bethesda-style: reusable kit pieces assembled into levels) and exported through glTF, the primary interchange format; a highly optimized proprietary binary format replaces glTF for shipping builds later. The game itself is the editor: the developer tools are compiled into the executable when the `GAMELOGIC_DEV_TOOLS` preprocessor flag is set (the Debug configurations of `GameLogic.vcxproj` define it, the Release configurations do not) and run in-game - F1 toggles them, V toggles vsync, the stats line prints once a second while active. See `Kernel/ThirdParty/README.md` for the vendored library adoption plan of the content pipeline.
+
 # Coding Rules
 When interacting with, modifying, or extending the engine codebase, strictly follow these conventions:
 - Allman Coding Style: Always use Allman brace style. Opening braces must be placed on a new line.
