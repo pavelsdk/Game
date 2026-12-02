@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 
 #include "Renderer.h"
+#include "../Containers/Containers.h"
 #include "../Utils/Utils.h"
 #include <string.h>
 #include <stdio.h>
@@ -309,9 +310,7 @@ struct RendererOutput
         RendererFrame Frames[RENDERER_MAX_FRAMES];
         VkQueryPool TimestampPool; // RENDERER_TIMESTAMP_QUERIES per frame slot
         RendererClusterGrid Cluster;
-        RendererDraw* Draws;
-        U32 DrawCount;
-        U32 DrawCapacity;
+        ContainerArray* Draws; // RendererDraw elements, cleared every frame
         Bool FrameBegun;
         Bool Recreate; // swapchain out of date or suboptimal, rebuild at next begin
         Bool FrameValid; // BeginFrame succeeded, EndFrame may record

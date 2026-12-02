@@ -14,7 +14,7 @@
 					are independent.
 	- Create / destroy are owner thread only. An element moved by value
 					(byte copy): the container never owns, calls or interprets it.
-	- Pointers handed out (Get, Find, Acquire, the Insert slot) stay valid
+	- Pointers handed out (Get, GetBuffer, Find, Acquire, the Insert slot) stay valid
 					until the next growth of that container (array push, map insert)
 					or the next Acquire of the pool - copy out of them or hold indices.
 	- Keys are U64, best paired with Hash_String64; key 0 is a valid key
@@ -73,6 +73,12 @@ void* ContainerArray_Get(ContainerArray* Array, U32 Index);
 
 /* Element count (0 for a NULL array). */
 U32 ContainerArray_GetCount(ContainerArray* Array);
+
+/* The element buffer for direct iteration (pair it with the element count),
+* NULL for a NULL array or one without a buffer yet (a cleared array keeps
+* its buffer). The pointer stays valid until the next growth of the array,
+* like the Get pointers. */
+void* ContainerArray_GetBuffer(ContainerArray* Array);
 
 /* Drop every element without freeing the buffer. NULL-safe. */
 void ContainerArray_Clear(ContainerArray* Array);

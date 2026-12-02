@@ -371,7 +371,7 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         {
                 Output->Recreate = true;
         }
-        Output->DrawCount = 0;
+        ContainerArray_Clear(Output->Draws); // the buffer and the capacity stay
         Output->FrameBegun = true;
         Output->FrameValid = true;
         return true;
@@ -379,39 +379,19 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
 
 Bool RendererOutput_DrawMesh(RendererOutput* Output, const RendererMesh* Mesh, const F32 Transform[16])
 {
+        RendererDraw Draw;
+
         if (!GlobalRenderer.Initialized || Output == NULL || Mesh == NULL || Transform == NULL
                 || !Output->FrameBegun || !Output->FrameValid)
         {
                 return false;
         }
-        if (Output->DrawCount >= Output->DrawCapacity)
+        Draw.Mesh = Mesh;
+        memcpy(Draw.Model, Transform, sizeof(F32) * 16);
+        if (ContainerArray_Push(Output->Draws, &Draw) == NULL) // the array keeps its state, the draw is skipped
         {
-                U32 NewCapacity = Output->DrawCapacity * 2;
-                RendererDraw* NewDraws;
-
-                if (NewCapacity == 0)
-                {
-                        NewCapacity = 256;
-                }
-                NewDraws = (RendererDraw*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)NewCapacity * sizeof(RendererDraw), MemoryTagRenderer);
-                if (NewDraws == NULL)
-                {
-                        return false;
-                }
-                if (Output->Draws && Output->DrawCount > 0)
-                {
-                        memcpy(NewDraws, Output->Draws, (USize)Output->DrawCount * sizeof(RendererDraw));
-                }
-                if (Output->Draws)
-                {
-                        MemoryGp_Free(GlobalRenderer.Gp, Output->Draws);
-                }
-                Output->Draws = NewDraws;
-                Output->DrawCapacity = NewCapacity;
+                return false;
         }
-        Output->Draws[Output->DrawCount].Mesh = Mesh;
-        memcpy(Output->Draws[Output->DrawCount].Model, Transform, sizeof(F32) * 16);
-        ++Output->DrawCount;
         return true;
 }
 
@@ -439,7 +419,7 @@ Bool RendererOutput_EndFrame(RendererOutput* Output)
 
                 RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant and retire the acquire
         }
-        Output->Stats.DrawCalls = Output->DrawCount;
+        Output->Stats.DrawCalls = ContainerArray_GetCount(Output->Draws);
         Output->Stats.FrameCount = Success ? Output->Stats.FrameCount + 1 : Output->Stats.FrameCount;
         Output->Stats.ClusterCount = Output->Cluster.ClusterCount;
         Output->Stats.LastCpuFrameMs = Time_ElapsedMilliseconds(Output->LastFrameStart);
@@ -608,12 +588,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Vk.CmdSetScissor(Command, 0, 1, &Scissor);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
         {
+                const RendererDraw* Draws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                U32 DrawCount = ContainerArray_GetCount(Output->Draws);
                 U32 I;
                 U32 BoundVariant = (U32)-1;
 
-                for (I = 0; I < Output->DrawCount; ++I)
+                for (I = 0; I < DrawCount; ++I)
                 {
-                        const RendererDraw* Draw = &Output->Draws[I];
+                        const RendererDraw* Draw = &Draws[I];
                         F32 PushConstants[24]; // model matrix, base color, material params
                         VkDeviceSize Offset = 0;
 

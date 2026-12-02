@@ -1,9 +1,12 @@
 /*
 	IO.c - input state, the grab mode and action binds on top of the Ui
-	events (see IO.h).
+	events and the containers module (see IO.h).
 */
 
 #include "IO.h"
+#include "../Memory/Memory.h"
+#include "../Containers/Containers.h"
+#include "../Hash/Hash.h"
 
 #include <string.h>
 
@@ -16,6 +19,7 @@ enum
 };
 
 #define IO_MAX_ACTION_NAME 32
+#define IO_ACTIONS_CAPACITY 64 // initial capacity of the action lookup map
 
 typedef struct IoAction
 {
@@ -38,8 +42,9 @@ typedef struct IoState
 	Bool Grabbed;
 	U32 Characters[IO_MAX_CHARACTERS];
 	U32 CharacterCount;
-	IoAction Actions[IO_MAX_ACTIONS];
-	U32 ActionCount;
+	MemoryGp* Gp;
+	ContainerArray* Actions; // IoAction elements, in registration order
+	ContainerMap* ActionLookup; // action name hash -> action id
 } IoState;
 
 static IoState GlobalIo;
@@ -151,15 +156,34 @@ static void IoWindowEvent(const UiEvent* Event)
 
 Bool Io_Initialize(const IoParams* Params)
 {
+	MemoryGpParams GpParams;
+
 	if (GlobalIo.Initialized)
 	{
 		return true;
 	}
-	if (!Ui_IsInitialized())
+	if (!Memory_IsInitialized() || !Ui_IsInitialized())
 	{
 		return false;
 	}
 	memset(&GlobalIo, 0, sizeof(GlobalIo));
+	memset(&GpParams, 0, sizeof(GpParams));
+	GpParams.Name = (Params != NULL && Params->Name != NULL) ? Params->Name : "io";
+	GlobalIo.Gp = MemoryGp_Create(&GpParams);
+	if (GlobalIo.Gp == NULL)
+	{
+		return false;
+	}
+	GlobalIo.Actions = ContainerArray_Create(GlobalIo.Gp, sizeof(IoAction), MemoryTagEngine);
+	GlobalIo.ActionLookup = ContainerMap_Create(GlobalIo.Gp, sizeof(U32), IO_ACTIONS_CAPACITY, MemoryTagEngine);
+	if (GlobalIo.Actions == NULL || GlobalIo.ActionLookup == NULL)
+	{
+		ContainerArray_Destroy(GlobalIo.Actions);
+		ContainerMap_Destroy(GlobalIo.ActionLookup);
+		MemoryGp_Destroy(GlobalIo.Gp);
+		memset(&GlobalIo, 0, sizeof(GlobalIo));
+		return false;
+	}
 	GlobalIo.Initialized = true;
 	return true;
 }
@@ -167,6 +191,9 @@ Bool Io_Initialize(const IoParams* Params)
 void Io_Shutdown()
 {
 	Io_DetachWindow();
+	ContainerArray_Destroy(GlobalIo.Actions);
+	ContainerMap_Destroy(GlobalIo.ActionLookup);
+	MemoryGp_Destroy(GlobalIo.Gp);
 	memset(&GlobalIo, 0, sizeof(GlobalIo));
 }
 
@@ -341,9 +368,32 @@ U32 Io_GetCharacter(U32 Index)
 
 // Actions
 
+static IoAction* IoActionAt(U32 Id)
+{
+	return Id != 0 ? (IoAction*)ContainerArray_Get(GlobalIo.Actions, Id - 1) : NULL;
+}
+
+// The action scan by name, the lookup fallback. Returns the action id, 0
+// when the module does not hold the name.
+static U32 IoScanActions(STR Name)
+{
+	U32 I;
+
+	for (I = 0; I < ContainerArray_GetCount(GlobalIo.Actions); I++)
+	{
+		IoAction* Action = (IoAction*)ContainerArray_Get(GlobalIo.Actions, I);
+
+		if (strcmp(Action->Name, Name) == 0)
+		{
+			return I + 1;
+		}
+	}
+	return 0;
+}
+
 U32 Io_RegisterAction(STR Name)
 {
-	IoState* State = &GlobalIo;
+	IoAction Action;
 	U32 Id = Io_FindAction(Name);
 	ISize Length;
 
@@ -352,77 +402,90 @@ U32 Io_RegisterAction(STR Name)
 		return Id;
 	}
 	Length = (Name != NULL) ? (ISize)strlen(Name) : 0;
-	if (Length == 0 || Length >= IO_MAX_ACTION_NAME || State->ActionCount >= IO_MAX_ACTIONS)
+	if (Length == 0 || Length >= IO_MAX_ACTION_NAME)
 	{
 		return 0;
 	}
-	memcpy(State->Actions[State->ActionCount].Name, Name, Length + 1);
-	State->Actions[State->ActionCount].Key = 0;
-	State->ActionCount++;
-	return State->ActionCount; // index + 1, ids start at 1
+	memset(&Action, 0, sizeof(Action));
+	memcpy(Action.Name, Name, Length + 1);
+	Action.Key = 0;
+	if (ContainerArray_Push(GlobalIo.Actions, &Action) == NULL)
+	{
+		return 0;
+	}
+	Id = ContainerArray_GetCount(GlobalIo.Actions); // index + 1, ids start at 1
+	ContainerMap_Insert(GlobalIo.ActionLookup, Hash_String64(Name), &Id); // a failed insert only slows the next find
+	return Id;
 }
 
 U32 Io_FindAction(STR Name)
 {
-	IoState* State = &GlobalIo;
-	U32 I;
+	U32* Mapped;
+	IoAction* Action;
 
 	if (Name == NULL)
 	{
 		return 0;
 	}
-	for (I = 0; I < State->ActionCount; I++)
+	Mapped = (U32*)ContainerMap_Find(GlobalIo.ActionLookup, Hash_String64(Name));
+	if (Mapped != NULL)
 	{
-		if (strcmp(State->Actions[I].Name, Name) == 0)
+		Action = IoActionAt(*Mapped);
+		if (Action != NULL && strcmp(Action->Name, Name) == 0)
 		{
-			return I + 1;
+			return *Mapped;
 		}
 	}
-	return 0;
+	return IoScanActions(Name);
 }
 
 void Io_BindActionKey(U32 Action, U32 VirtualKey)
 {
-	if (Action == 0 || Action > GlobalIo.ActionCount || VirtualKey >= 256)
+	IoAction* Entry = IoActionAt(Action);
+
+	if (Entry == NULL || VirtualKey >= 256)
 	{
 		return;
 	}
-	GlobalIo.Actions[Action - 1].Key = VirtualKey;
+	Entry->Key = VirtualKey;
 }
 
 Bool Io_ActionDown(U32 Action)
 {
+	IoAction* Entry = IoActionAt(Action);
 	U32 Key;
 
-	if (Action == 0 || Action > GlobalIo.ActionCount)
+	if (Entry == NULL)
 	{
 		return false;
 	}
-	Key = GlobalIo.Actions[Action - 1].Key;
+	Key = Entry->Key;
 	return Key != 0 && (GlobalIo.KeyState[Key] & IoKeyStateDown) != 0;
 }
 
 Bool Io_ActionPressed(U32 Action)
 {
+	IoAction* Entry = IoActionAt(Action);
 	U32 Key;
 
-	if (Action == 0 || Action > GlobalIo.ActionCount)
+	if (Entry == NULL)
 	{
 		return false;
 	}
-	Key = GlobalIo.Actions[Action - 1].Key;
+	Key = Entry->Key;
 	return Key != 0 && (GlobalIo.KeyState[Key] & IoKeyStatePressed) != 0;
 }
 
 Bool Io_ActionReleased(U32 Action)
 {
+	IoAction* Entry = IoActionAt(Action);
 	U32 Key;
 
-	if (Action == 0 || Action > GlobalIo.ActionCount)
+	if (Entry == NULL)
 	{
 		return false;
 	}
-	Key = GlobalIo.Actions[Action - 1].Key;
+	Key = Entry->Key;
 	return Key != 0 && (GlobalIo.KeyState[Key] & IoKeyStateReleased) != 0;
 }
 

@@ -29,6 +29,10 @@
 					every getter of an invalid id returns false / 0 / 0.0 / NULL.
 	- Registering an existing Section / Name pair returns the existing id and
 					keeps the first default.
+	- The registry is the containers module: a growable entry array plus a
+					hash map over the combined section / name key. The map hit is verified
+					against the stored names (hashes can collide); the linear scan is the
+					fallback for a missed or unverified hit.
 	- Strings are copied and truncated at SETTINGS_MAX_STRING - 1 characters;
 					Settings_GetString returns the registry buffer, valid until the next
 					Set on that entry or Settings_Shutdown.
@@ -50,7 +54,7 @@
 
 #include "../Utils/Types.h"
 
-// Registry entries kept by the module; more are ignored (registration fails).
+// Initial capacity of the registry lookup map; the registry grows past it.
 #define SETTINGS_MAX_ENTRIES 128
 
 // Bounds of the section, name and string copies, NUL included.
@@ -75,14 +79,14 @@ typedef struct SettingsParams
 	STR Name; // optional, copied into memory reports ("settings" when NULL)
 } SettingsParams;
 
-/* Create the module's internal gp allocator. Returns false when the memory or
-* the file system module is not initialized or the allocator cannot be
-* created. Calling it again while initialized returns true without touching
-* the state. */
+/* Create the module's internal gp allocator and the registry containers.
+* Returns false when the memory or the file system module is not initialized,
+* the allocator or the containers cannot be created. Calling it again while
+* initialized returns true without touching the state. */
 Bool Settings_Initialize(const SettingsParams* Params);
 
-/* Destroy the internal allocator and reset the registry (ids become invalid).
-* Safe to call twice. */
+/* Destroy the registry containers and the internal allocator (ids become
+* invalid). Safe to call twice. */
 void Settings_Shutdown();
 
 Bool Settings_IsInitialized();
@@ -90,8 +94,8 @@ Bool Settings_IsInitialized();
 // Registration (defaults live in code)
 
 /* Register the named entry and return its id (0 when a section or name is
-* missing, too long, or the registry is full). Registering an existing pair
-* returns the existing id and keeps the first default. */
+* missing, too long, or the registration allocation fails). Registering an
+* existing pair returns the existing id and keeps the first default. */
 U32 Settings_RegisterBool(STR Section, STR Name, Bool Default);
 U32 Settings_RegisterInt(STR Section, STR Name, I32 Default);
 U32 Settings_RegisterFloat(STR Section, STR Name, F32 Default);

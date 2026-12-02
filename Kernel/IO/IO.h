@@ -39,6 +39,9 @@
 			summed over the frame.
 	- Characters are the UiEventCharacter UTF-32 codepoints of the frame, in
 			order, valid until the next Io_NewFrame.
+	- Actions live in the containers module: a growable array plus a hash map
+			over the action name. The map hit is verified against the stored name
+			(hashes can collide) with the linear scan as the fallback.
 	- The device output side is the cursor control of the grab mode; gamepad
 			rumble and friends land in this module later.
 
@@ -50,23 +53,23 @@
 
 #include "../UI/UI.h"
 
-// Actions kept by the module; more are ignored (registration then fails).
-#define IO_MAX_ACTIONS 64
-
 // Characters kept per frame; more are dropped.
 #define IO_MAX_CHARACTERS 64
 
 typedef struct IoParams
 {
-	STR Name; // reserved for future module reports, unused today
+	STR Name; // optional, copied into memory reports ("io" when NULL)
 } IoParams;
 
-/* Reset the module state. Returns false when the ui module is not initialized.
-* Calling it again while initialized returns true without touching the state. */
+/* Create the module's gp allocator and the action containers. Returns false
+* when the memory or the ui module is not initialized, or the allocator or the
+* containers cannot be created. Calling it again while initialized returns
+* true without touching the state. */
 Bool Io_Initialize(const IoParams* Params);
 
-/* Detach the window (restoring its previous event callback) and reset the
-* module state. Safe to call twice. */
+/* Detach the window (restoring its previous event callback), destroy the
+* action containers and the internal allocator, and reset the module state.
+* Safe to call twice. */
 void Io_Shutdown();
 
 Bool Io_IsInitialized();
@@ -130,8 +133,8 @@ U32 Io_GetCharacter(U32 Index);
 // Actions
 
 /* Register the named action and return its id (0 when the name is missing,
-* empty, too long, or the table is full). Registering the same name again
-* returns the same id without touching its bind. */
+* empty, too long, or the registration allocation fails). Registering the
+* same name again returns the same id without touching its bind. */
 U32 Io_RegisterAction(STR Name);
 
 // The id of the named action, 0 when unknown.

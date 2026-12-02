@@ -1,10 +1,13 @@
 /*
 	Settings.c - the typed registry and the JSON file round trip on top of
-	the file system and the vendored json.h (see Settings.h).
+	the containers module, the file system and the vendored json.h (see
+	Settings.h).
 */
 
 #include "Settings.h"
 #include "../Memory/Memory.h"
+#include "../Containers/Containers.h"
+#include "../Hash/Hash.h"
 #include "../FileSystem/FileSystem.h"
 
 #define JSON_IMPLEMENTATION
@@ -32,8 +35,8 @@ typedef struct SettingsState
 {
 	Bool Initialized;
 	MemoryGp* Gp;
-	SettingsEntry Entries[SETTINGS_MAX_ENTRIES];
-	U32 EntryCount;
+	ContainerArray* Entries; // SettingsEntry elements, in registration order
+	ContainerMap* EntryLookup; // combined section / name hash -> entry id
 	C8 File[SETTINGS_SAVE_CHARS]; // Save scratch, one user at a time
 } SettingsState;
 
@@ -41,27 +44,67 @@ static SettingsState GlobalSettings;
 
 // Registry
 
-static SettingsEntry* SettingsFind(STR Section, STR Name)
+// The combined section / name key of the registry lookup.
+static U64 SettingsKey(STR Section, STR Name)
+{
+	return Hash_Combine64(Hash_String64(Section), Hash_String64(Name));
+}
+
+static SettingsEntry* SettingsEntryAt(U32 Index)
+{
+	return (SettingsEntry*)ContainerArray_Get(GlobalSettings.Entries, Index);
+}
+
+static SettingsEntry* SettingsEntryById(U32 Id)
+{
+	return Id != 0 ? SettingsEntryAt(Id - 1) : NULL;
+}
+
+// The registry scan by section and name, the lookup fallback. Returns the
+// entry id, 0 when the registry does not hold the pair.
+static U32 SettingsScan(STR Section, STR Name)
 {
 	U32 I;
 
-	for (I = 0; I < GlobalSettings.EntryCount; I++)
+	for (I = 0; I < ContainerArray_GetCount(GlobalSettings.Entries); I++)
 	{
-		if (strcmp(GlobalSettings.Entries[I].Section, Section) == 0 && strcmp(GlobalSettings.Entries[I].Name, Name) == 0)
+		SettingsEntry* Entry = SettingsEntryAt(I);
+
+		if (strcmp(Entry->Section, Section) == 0 && strcmp(Entry->Name, Name) == 0)
 		{
-			return &GlobalSettings.Entries[I];
+			return I + 1;
 		}
 	}
-	return NULL;
+	return 0;
+}
+
+/* The id of the section / name pair, 0 when the registry does not hold it.
+* The map hit is verified against the stored names (hashes can collide); the
+* scan is the fallback for a missed or unverified hit. */
+static U32 SettingsFind(STR Section, STR Name)
+{
+	U32* Mapped = (U32*)ContainerMap_Find(GlobalSettings.EntryLookup, SettingsKey(Section, Name));
+
+	if (Mapped != NULL)
+	{
+		SettingsEntry* Entry = SettingsEntryById(*Mapped);
+
+		if (Entry != NULL && strcmp(Entry->Section, Section) == 0 && strcmp(Entry->Name, Name) == 0)
+		{
+			return *Mapped;
+		}
+	}
+	return SettingsScan(Section, Name);
 }
 
 static U32 SettingsRegister(STR Section, STR Name, U32 Type)
 {
-	SettingsEntry* Entry;
+	SettingsEntry Entry;
 	ISize SectionLength;
 	ISize NameLength;
+	U32 Id;
 
-	if (!GlobalSettings.Initialized || GlobalSettings.EntryCount >= SETTINGS_MAX_ENTRIES)
+	if (!GlobalSettings.Initialized)
 	{
 		return 0;
 	}
@@ -75,27 +118,22 @@ static U32 SettingsRegister(STR Section, STR Name, U32 Type)
 	{
 		return 0;
 	}
-	Entry = SettingsFind(Section, Name);
-	if (Entry != NULL)
+	Id = SettingsFind(Section, Name);
+	if (Id != 0)
 	{
-		return (U32)(Entry - GlobalSettings.Entries) + 1; // the first registration wins
+		return Id; // the first registration wins
 	}
-	Entry = &GlobalSettings.Entries[GlobalSettings.EntryCount];
-	memset(Entry, 0, sizeof(*Entry));
-	memcpy(Entry->Section, Section, SectionLength + 1);
-	memcpy(Entry->Name, Name, NameLength + 1);
-	Entry->Type = (U8)Type;
-	GlobalSettings.EntryCount++;
-	return GlobalSettings.EntryCount; // index + 1, ids start at 1
-}
-
-static SettingsEntry* SettingsEntryById(U32 Id)
-{
-	if (Id == 0 || Id > GlobalSettings.EntryCount)
+	memset(&Entry, 0, sizeof(Entry));
+	memcpy(Entry.Section, Section, SectionLength + 1);
+	memcpy(Entry.Name, Name, NameLength + 1);
+	Entry.Type = (U8)Type;
+	if (ContainerArray_Push(GlobalSettings.Entries, &Entry) == NULL)
 	{
-		return NULL;
+		return 0;
 	}
-	return &GlobalSettings.Entries[Id - 1];
+	Id = ContainerArray_GetCount(GlobalSettings.Entries); // index + 1, ids start at 1
+	ContainerMap_Insert(GlobalSettings.EntryLookup, SettingsKey(Section, Name), &Id); // a failed insert only slows the next find
+	return Id;
 }
 
 // Bounded copy of Src into Dst (cap characters, always NUL terminated).
@@ -113,7 +151,7 @@ static void SettingsCopyString(C8* Dst, ISize Cap, STR Src)
 
 static void SettingsApplyName(STR Section, STR Name, struct json_value_s* Value)
 {
-	SettingsEntry* Entry = SettingsFind(Section, Name);
+	SettingsEntry* Entry = SettingsEntryById(SettingsFind(Section, Name));
 	struct json_number_s* Number;
 	struct json_string_s* String;
 
@@ -320,6 +358,16 @@ Bool Settings_Initialize(const SettingsParams* Params)
 	{
 		return false;
 	}
+	State->Entries = ContainerArray_Create(State->Gp, sizeof(SettingsEntry), MemoryTagEngine);
+	State->EntryLookup = ContainerMap_Create(State->Gp, sizeof(U32), SETTINGS_MAX_ENTRIES, MemoryTagEngine);
+	if (State->Entries == NULL || State->EntryLookup == NULL)
+	{
+		ContainerArray_Destroy(State->Entries);
+		ContainerMap_Destroy(State->EntryLookup);
+		MemoryGp_Destroy(State->Gp);
+		memset(State, 0, sizeof(*State));
+		return false;
+	}
 	State->Initialized = true;
 	return true;
 }
@@ -330,6 +378,8 @@ void Settings_Shutdown()
 	{
 		return;
 	}
+	ContainerArray_Destroy(GlobalSettings.Entries);
+	ContainerMap_Destroy(GlobalSettings.EntryLookup);
 	MemoryGp_Destroy(GlobalSettings.Gp);
 	memset(&GlobalSettings, 0, sizeof(GlobalSettings));
 }
@@ -345,9 +395,9 @@ U32 Settings_RegisterBool(STR Section, STR Name, Bool Default)
 {
 	U32 Id = SettingsRegister(Section, Name, SettingsTypeBool);
 
-	if (Id != 0 && Id == GlobalSettings.EntryCount) // a new entry takes the default
+	if (Id != 0 && Id == ContainerArray_GetCount(GlobalSettings.Entries)) // a new entry takes the default
 	{
-		GlobalSettings.Entries[Id - 1].ValueBool = Default;
+		SettingsEntryById(Id)->ValueBool = Default;
 	}
 	return Id;
 }
@@ -356,9 +406,9 @@ U32 Settings_RegisterInt(STR Section, STR Name, I32 Default)
 {
 	U32 Id = SettingsRegister(Section, Name, SettingsTypeInt);
 
-	if (Id != 0 && Id == GlobalSettings.EntryCount)
+	if (Id != 0 && Id == ContainerArray_GetCount(GlobalSettings.Entries))
 	{
-		GlobalSettings.Entries[Id - 1].ValueInt = Default;
+		SettingsEntryById(Id)->ValueInt = Default;
 	}
 	return Id;
 }
@@ -367,9 +417,9 @@ U32 Settings_RegisterFloat(STR Section, STR Name, F32 Default)
 {
 	U32 Id = SettingsRegister(Section, Name, SettingsTypeFloat);
 
-	if (Id != 0 && Id == GlobalSettings.EntryCount)
+	if (Id != 0 && Id == ContainerArray_GetCount(GlobalSettings.Entries))
 	{
-		GlobalSettings.Entries[Id - 1].ValueFloat = Default;
+		SettingsEntryById(Id)->ValueFloat = Default;
 	}
 	return Id;
 }
@@ -378,7 +428,7 @@ U32 Settings_RegisterString(STR Section, STR Name, STR Default)
 {
 	U32 Id = SettingsRegister(Section, Name, SettingsTypeString);
 
-	if (Id != 0 && Id == GlobalSettings.EntryCount)
+	if (Id != 0 && Id == ContainerArray_GetCount(GlobalSettings.Entries))
 	{
 		Settings_SetString(Id, Default != NULL ? Default : "");
 	}
@@ -521,6 +571,7 @@ Bool Settings_Save(STR Path)
 	SettingsState* State = &GlobalSettings;
 	ISize Length = 0;
 	Bool SectionOpen = false;
+	U32 EntryCount = ContainerArray_GetCount(State->Entries);
 	U32 I;
 	U32 J;
 
@@ -532,14 +583,15 @@ Bool Settings_Save(STR Path)
 	{
 		return false;
 	}
-	for (I = 0; I < State->EntryCount; I++)
+	for (I = 0; I < EntryCount; I++)
 	{
+		SettingsEntry* Current = SettingsEntryAt(I);
 		Bool Duplicate = false;
 		Bool First = true;
 
 		for (J = 0; J < I; J++)
 		{
-			if (strcmp(State->Entries[J].Section, State->Entries[I].Section) == 0)
+			if (strcmp(SettingsEntryAt(J)->Section, Current->Section) == 0)
 			{
 				Duplicate = true;
 				break;
@@ -556,18 +608,20 @@ Bool Settings_Save(STR Path)
 				return false;
 			}
 		}
-		if (!SettingsAppend(&Length, SectionOpen ? "\n  \"" : "  \"") || !SettingsAppend(&Length, State->Entries[I].Section) || !SettingsAppend(&Length, "\": {"))
+		if (!SettingsAppend(&Length, SectionOpen ? "\n  \"" : "  \"") || !SettingsAppend(&Length, Current->Section) || !SettingsAppend(&Length, "\": {"))
 		{
 			return false;
 		}
 		SectionOpen = true;
-		for (J = 0; J < State->EntryCount; J++)
+		for (J = 0; J < EntryCount; J++)
 		{
-			if (strcmp(State->Entries[J].Section, State->Entries[I].Section) != 0)
+			SettingsEntry* Entry = SettingsEntryAt(J);
+
+			if (strcmp(Entry->Section, Current->Section) != 0)
 			{
 				continue;
 			}
-			if (!SettingsAppendEntry(&Length, First, &State->Entries[J]))
+			if (!SettingsAppendEntry(&Length, First, Entry))
 			{
 				return false;
 			}

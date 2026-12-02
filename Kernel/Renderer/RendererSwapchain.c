@@ -466,11 +466,9 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                 RendererCore_NameObject(VK_OBJECT_TYPE_QUERY_POOL, (U64)Output->TimestampPool, "frame timestamps");
         }
 
-        Output->DrawCapacity = 256;
-        Output->Draws = (RendererDraw*)MemoryGp_Alloc(GlobalRenderer.Gp, (ISize)Output->DrawCapacity * sizeof(RendererDraw), MemoryTagRenderer);
+        Output->Draws = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererDraw), MemoryTagRenderer);
         if (Output->Draws == NULL)
         {
-                Output->DrawCapacity = 0;
                 RendererOutput_Destroy(Output);
                 return NULL;
         }
@@ -532,10 +530,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
                 Vk.DestroyCommandPool(GlobalRenderer.Device, Output->CommandPool, NULL);
         }
         RendererSwapchain_DestroySurface(Output);
-        if (Output->Draws)
-        {
-                MemoryGp_Free(GlobalRenderer.Gp, Output->Draws);
-        }
+        ContainerArray_Destroy(Output->Draws);
         // the idle device has retired every deferred deletion, whatever
         // output it was queued against
         RendererMemory_FlushAllDeferred();

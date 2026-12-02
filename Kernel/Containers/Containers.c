@@ -152,6 +152,11 @@ U32 ContainerArray_GetCount(ContainerArray* Array)
         return Array != NULL ? Array->Count : 0;
 }
 
+void* ContainerArray_GetBuffer(ContainerArray* Array)
+{
+        return Array != NULL ? Array->Buffer : NULL;
+}
+
 void ContainerArray_Clear(ContainerArray* Array)
 {
         if (Array != NULL)
