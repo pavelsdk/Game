@@ -8,6 +8,8 @@
 #include "../Kernel/IO/IO.h"
 #include "../Kernel/Settings/Settings.h"
 #include "../Kernel/Time/Time.h"
+#include "../Kernel/Threading/Threading.h"
+#include "../Kernel/Jobs/Jobs.h"
 #include "../Kernel/Renderer/Renderer.h"
 #include "../GameLogic/GameLogic.h"
 
@@ -129,6 +131,8 @@ static void ClientShutdown(UiWindow* Window, RendererOutput* Output)
         Shaders_Shutdown();
         Settings_Shutdown();
         FileSystem_Shutdown();
+        Jobs_Shutdown(); // joins the worker pool before the threading module goes away
+        Threading_Shutdown();
         Time_Shutdown();
         Memory_SetReportSink(NULL); // back to the default sink before Logging goes away
         Logging_Shutdown();
@@ -142,6 +146,8 @@ int main()
         CrashParams CrashArguments;
         LoggingParams LoggingArguments;
         TimeParams TimeArguments;
+        ThreadingParams ThreadingArguments;
+        JobsParams JobsArguments;
         FileSystemParams FileSystemArguments;
         SettingsParams SettingsArguments;
         UiParams UiArguments;
@@ -195,6 +201,23 @@ int main()
                 return 1;
         }
         Crash_Mark("time module initialized");
+        memset(&ThreadingArguments, 0, sizeof(ThreadingArguments));
+        if (!Threading_Initialize(&ThreadingArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "threading module failed to initialize");
+                ClientShutdown(NULL, NULL);
+                return 1;
+        }
+        Crash_Mark("threading module initialized");
+        memset(&JobsArguments, 0, sizeof(JobsArguments));
+        if (!Jobs_Initialize(&JobsArguments))
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryEngine, "jobs module failed to initialize");
+                ClientShutdown(NULL, NULL);
+                return 1;
+        }
+        Logging_Write(LoggingLevelInfo, LoggingCategoryEngine, "jobs workers: %u", Jobs_GetWorkerCount());
+        Crash_Mark("jobs module initialized");
         if (!Shaders_Initialize())
         {
                 Logging_Write(LoggingLevelError, LoggingCategoryEngine, "shaders module failed to initialize: %s", Shaders_GetLastError());
@@ -315,6 +338,7 @@ int main()
         {
                 Io_NewFrame();
                 Ui_PollEvents();
+                Jobs_RunCompletions(); // worker results land on the main thread before the frame consumes them
                 if (UiWindow_ShouldClose(Window) || Ui_ShouldQuit() || Io_IsKeyDown(0x1B)) // ESC
                 {
                         Running = false;

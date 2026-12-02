@@ -25,6 +25,7 @@
     <ClInclude Include="Memory\Memory.h" />
     <ClInclude Include="Memory\MemoryInternal.h" />
     <ClInclude Include="Threading\Threading.h" />
+    <ClInclude Include="Jobs\Jobs.h" />
     <ClInclude Include="Utils\Types.h" />
     <ClInclude Include="Utils\Utils.h" />
     <ClInclude Include="Utils\Math.h" />
@@ -276,6 +277,7 @@
     <ClCompile Include="Memory\MemoryPool.c" />
     <ClCompile Include="Memory\MemorySlab.c" />
     <ClCompile Include="Threading\Threading.c" />
+    <ClCompile Include="Jobs\Jobs.c" />
     <ClCompile Include="UI\UI.c" />
     <ClCompile Include="Renderer\RendererCore.c" />
     <ClCompile Include="Renderer\RendererDispatch.c" />

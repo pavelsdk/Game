@@ -67,6 +67,9 @@
     <Filter Include="Containers">
       <UniqueIdentifier>{6EAF4F5D-8A1B-4B2D-9F7E-4C9A5B0D1F64}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Jobs">
+      <UniqueIdentifier>{7FB06AE2-9C3D-4E5F-A8A0-1B4C6D7E2F95}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Kernel.h">
@@ -92,6 +95,9 @@
     </ClInclude>
     <ClInclude Include="Threading\Threading.h">
       <Filter>Hlavičkové soubory</Filter>
+    </ClInclude>
+    <ClInclude Include="Jobs\Jobs.h">
+      <Filter>Jobs</Filter>
     </ClInclude>
     <ClInclude Include="ThirdParty\Stb\stb_truetype.h">
       <Filter>ThirdParty\Stb</Filter>
@@ -828,6 +834,9 @@
     </ClCompile>
     <ClCompile Include="Threading\Threading.c">
       <Filter>Zdrojové soubory</Filter>
+    </ClCompile>
+    <ClCompile Include="Jobs\Jobs.c">
+      <Filter>Jobs</Filter>
     </ClCompile>
     <ClCompile Include="UI\UI.c">
       <Filter>Zdrojové soubory</Filter>

@@ -10,7 +10,7 @@ Proprietary modular game engine developed with a focus on performance, scalabili
 See LICENSE for more informations.
 
 # Projects
-- `Kernel` - the engine library: memory managers, containers, file system, settings, time, logging and crash logging, hashing, threading, windowing, player input, Vulkan renderer, shaders. No game code lives here.
+- `Kernel` - the engine library: memory managers, containers, file system, settings, time, logging and crash logging, hashing, threading, job system, windowing, player input, Vulkan renderer, shaders. No game code lives here.
 - `GameLogic` - the game-oriented library on top of the Kernel: player, developer tools, world. Same modular architecture and coding rules as the Kernel.
 - `Client` - the thin launcher: kernel module ladder, window, output, game loop.
 
