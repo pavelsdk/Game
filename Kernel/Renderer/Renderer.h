@@ -28,20 +28,32 @@
 
         Notes
         ================================================================================
-        - Frame pipeline: (1) G-buffer pass (albedo+metallic, normal+roughness,
-                        D32 depth), (2) compute light binning into a 16x16x16-ish
-                        view-space cluster grid (boxes derived in the shader), (3) clustered
-                        deferred lighting (GGX + Lambert) into an RGBA16F HDR image,
-                        (4) the temporal antialiasing resolve (a subpixel-jittered
-                        projection, depth reprojection and a neighborhood-clamped
-                        history blend; disabling it turns the pass into a copy),
-                        (5) fullscreen tone mapping (AgX by default - Blender's
-                        view transform - or ACES / linear) into the swapchain image.
+        - Frame pipeline: (1) the sun shadow cascades (four orthographic
+                        depth boxes fitted to the camera's frustum slices in light space,
+                        snapped onto their own texel grid so a still sun keeps them still;
+                        the cutout variants punch Blender's Alpha Hashed foliage through),
+                        (2) G-buffer pass (albedo+metallic, normal+roughness, emission
+                        (HDR), D32 depth), (3) compute light binning into a 16x16x16-ish
+                        view-space cluster grid (boxes derived in the shader), (4) clustered
+                        deferred lighting (GGX + Lambert, the sun term carries the shadow
+                        cascades' PCF with a normal offset, the emission added after
+                        the lights) into an RGBA16F HDR image, (5) the forward alpha pass
+                        (the alpha blended materials - Blender's Alpha Blend - shade with
+                        the same clustered lights and blend into the HDR image, sorted
+                        back to front, testing but not writing depth), (6) the temporal
+                        antialiasing resolve (a subpixel-jittered projection, depth
+                        reprojection and a neighborhood-clamped history blend; disabling
+                        it turns the pass into a copy), (7) fullscreen tone mapping
+                        (AgX by default - Blender's view transform - or ACES / linear)
+                        into the swapchain image.
         - Lights are glTF / KHR_lights_punctual lights: a light's Intensity is
                         candela (point / spot) and the falloff is window / d^2, the
                         sun's color carries lux, so a scene authored and lit in
                         Blender renders with comparable brightness (the tone map
-                        matches Blender's default view transform).
+                        matches Blender's default view transform). Emissive
+                        materials (Blender's Emission with its strength) ride the
+                        G-buffer's emission channel, so a colored lamp mesh
+                        renders its color even without a light object.
         - Lights cap at RENDERER_MAX_CLUSTER_LIGHTS per cluster and
                         RENDERER_MAX_LIGHTS per frame; overflows are silently dropped.
         - Vertices are 48 bytes (Position[3], Normal[3], Uv[2], Color[4], all
@@ -185,13 +197,17 @@ typedef struct RendererMeshParams
         F32 BaseColor[3]; // linear albedo, default white when all zero
         F32 Roughness; // 0..1, clamped, default 0.5 when zero
         F32 Metallic; // 0..1, clamped, default 0 when zero
-        ShaderFlags Flags; // ShaderFlag* bits; masked to the flags the G-buffer shader supports
-        F32 Alpha; // opacity of the alpha tested variant, 0 -> 1 (opaque)
+        F32 Emissive[3]; // linear emission color (Blender's Emission), black when all zero; values above 1 are allowed
+        F32 EmissiveStrength; // Blender's Emission Strength (KHR_emissive_strength), 0 -> 1
+        ShaderFlags Flags; // ShaderFlag* bits; masked to the flags the G-buffer and forward shaders support (ShaderFlagAlphaBlend selects the forward pass)
+        F32 Alpha; // opacity of the alpha tested and forward blended variants, 0 -> 1 (opaque)
         RendererTextureHandle BaseColorTexture; // optional, sRGB view; its presence selects the textured variants
         RendererTextureHandle NormalTexture; // optional, UNORM, tangent space (glTF / Blender packing)
         RendererTextureHandle MetallicRoughnessTexture; // optional, UNORM: g roughness * Roughness, b metallic * Metallic
+        RendererTextureHandle EmissiveTexture; // optional, sRGB view: rgb multiplies Emissive (the glTF emissive formula)
         F32 NormalScale; // normal map strength of the textured variants, 0 -> 1
         F32 AlphaCutoff; // alpha test threshold of the AlphaTest variants, 0 -> 0.5
+        F32 UvTransforms[4][8]; // the KHR_texture_transform (Blender's Mapping node) affine uv matrix per texture slot: two vec4s each, (a, b, offset.x, 0) and (c, d, offset.y, 0); all zero -> identity
         Bool DoubleSided; // the DoubleSided variants cull nothing and flip back-face normals (Blender's Backface Culling off)
 } RendererMeshParams;
 
@@ -293,6 +309,7 @@ typedef struct RendererEnvironment
         F32 AmbientColor[3];
         F32 Exposure; // linear exposure before tone mapping, 1 is neutral (Blender's 0 EV)
         U32 ToneMapping; // RendererToneMap*, out-of-range maps to AgX
+        F32 SunAngularDiameter; // radians, the sun disc's angular size (Blender's Sun Angle): scales the shadow penumbra; 0 -> 0.526 degrees, Blender's default
 } RendererEnvironment;
 
 // Outputs (one swapchain per engine window)
@@ -303,6 +320,7 @@ typedef struct RendererOutputParams
         U32 FramesInFlight; // 0 -> 2, clamped into [1, RENDERER_MAX_FRAMES]
         Bool Vsync; // FIFO present mode; false prefers MAILBOX when available
         Bool AntiAliasing; // temporal antialiasing (subpixel jitter + history resolve)
+        Bool Shadows; // the sun shadow cascades render and shade
 } RendererOutputParams;
 
 typedef struct RendererOutput RendererOutput;
@@ -350,6 +368,11 @@ Bool RendererOutput_SetVsync(RendererOutput* Output, Bool Vsync);
 * false for a NULL output. */
 Bool RendererOutput_SetAntiAliasing(RendererOutput* Output, Bool Enabled);
 
+/* Switch the sun shadow cascades on or off at runtime (RendererOutputParams.
+* Shadows picks the initial state). While off the cascades stop rendering and
+* the light passes stop sampling the map. Returns false for a NULL output. */
+Bool RendererOutput_SetShadows(RendererOutput* Output, Bool Enabled);
+
 // Snapshot of the last completed frame (or the last skipped one). The GPU
 // timings come from timestamp queries and stay 0 on queues that cannot write
 // them; the smoothed values are exponentially averaged over ~10 frames.
@@ -364,9 +387,11 @@ typedef struct RendererStats
         F32 SmoothedCpuAcquireWaitMs; // exponentially smoothed acquire wait
         F32 LastGpuFrameMs; // GPU busy time of the last completed frame
         F32 SmoothedGpuFrameMs; // exponentially smoothed GPU frame time
+        F32 GpuShadowsMs; // GPU time of the last shadow cascade passes (0 on frames without shadows)
         F32 GpuGBufferMs; // GPU time of the last G-buffer pass
         F32 GpuBinningMs; // GPU time of the last light binning dispatch
         F32 GpuLightingMs; // GPU time of the last lighting dispatch
+        F32 GpuForwardMs; // GPU time of the last forward alpha pass (0 on frames without blended draws)
         F32 GpuTaaMs; // GPU time of the last temporal antialiasing resolve
         F32 GpuCompositionMs; // GPU time of the last tone mapping pass
         U32 DrawCalls; // draws recorded by the last frame

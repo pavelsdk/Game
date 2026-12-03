@@ -2,7 +2,8 @@
     "Flags": [
         "AlphaTest",
         "Textures",
-        "DoubleSided"
+        "DoubleSided",
+        "AlphaBlend"
     ],
     "Shaders": [
         {
@@ -17,6 +18,28 @@
                 "DoubleSided",
                 "DoubleSided AlphaTest",
                 "DoubleSided Textures",
+                "DoubleSided Textures AlphaTest"
+            ]
+        },
+        {
+            "Name": "Forward",
+            "Vertex": "GBuffer.vert",
+            "Fragment": "Forward.frag",
+            "Variants": [
+                "",
+                "Textures",
+                "DoubleSided",
+                "DoubleSided Textures"
+            ]
+        },
+        {
+            "Name": "Shadow",
+            "Vertex": "Shadow.vert",
+            "Fragment": "Shadow.frag",
+            "Variants": [
+                "",
+                "DoubleSided",
+                "Textures AlphaTest",
                 "DoubleSided Textures AlphaTest"
             ]
         },

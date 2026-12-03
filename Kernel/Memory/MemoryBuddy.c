@@ -203,31 +203,34 @@ static void BuddyPendingCarve(MemoryBuddy* B, U64 Off, U64 Size)
 	U32 I = 0;
 	while (I < B->PendingCount)
 	{
-		BuddyPending* E = &B->Pending[I];
-		U64 EEnd = E->Off + E->Size;
+		// the overlapped entry is captured BY VALUE before the swap-remove:
+		// the remove refills the slot with the last queue entry, so reading
+		// through the pointer afterwards would mix the two regions, queue
+		// wrong tails and decommit pages of LIVE allocations (the carved
+		// range's neighbors), crashing far away at the next touch
+		U64 EOff = B->Pending[I].Off;
+		U64 ESize = B->Pending[I].Size;
+		U64 EEnd = EOff + ESize;
 		U64 CEnd = Off + Size;
-		U64 LeftSize = (Off > E->Off) ? Off - E->Off : 0;
-		U64 RightSize = (EEnd > CEnd) ? EEnd - CEnd : 0;
 
-		if (EEnd <= Off || CEnd <= E->Off)
+		if (EEnd <= Off || CEnd <= EOff)
 		{
 			++I; // no overlap
 			continue;
 		}
-
-		B->PendingBytes -= E->Size;
-		*E = B->Pending[--B->PendingCount]; // swap-remove; re-check i
+		B->PendingBytes -= ESize;
+		B->Pending[I] = B->Pending[--B->PendingCount]; // swap-remove; re-check i
 		{
 			// tails are re-queued on whole pages only: the partial pages
 			// around the carved range may hold the new live allocation
 			U64 LeftEnd = Off & ~((U64)GlobalPageSize - 1);
 			U64 RightStart = (CEnd + (U64)GlobalPageSize - 1) & ~((U64)GlobalPageSize - 1);
+			U64 LeftSize = LeftEnd > EOff ? LeftEnd - EOff : 0;
+			U64 RightSize = EEnd > RightStart ? EEnd - RightStart : 0;
 
-			LeftSize = LeftEnd > E->Off ? LeftEnd - E->Off : 0;
-			RightSize = EEnd > RightStart ? EEnd - RightStart : 0;
 			if (LeftSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 			{
-				BuddyPendingAdd(B, E->Off, LeftSize);
+				BuddyPendingAdd(B, EOff, LeftSize);
 			}
 			if (RightSize >= MEMORY_BUDDY_DECOMMIT_MIN)
 			{

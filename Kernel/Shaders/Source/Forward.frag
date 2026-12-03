@@ -1,0 +1,256 @@
+#version 450
+
+// Forward fragment stage of the alpha blended materials (Blender's Alpha
+// Blend): the full material evaluation and the same clustered lighting the
+// deferred pass resolves (ambient, sun and the cluster lights, GGX +
+// Lambert), alpha blended into the HDR target after the deferred lighting
+// and before the temporal resolve, against the G-buffer's depth (test
+// without writes, the draws run back to front). The exposure applies here
+// exactly like the deferred pass, so a blended surface matches the
+// brightness of the opaque ones around it. SHADER_TEXTURES: the material
+// textures (sRGB base color, derivative TBN normal map, the glTF
+// metallic-roughness packing, sRGB emission) modulate the push constant
+// factors exactly like the G-buffer variants. SHADER_DOUBLE_SIDED: the
+// pipeline culls nothing and back faces flip the normal.
+
+layout(std140, set = 0, binding = 0) uniform FrameData
+{
+        mat4 View;
+        mat4 Proj;
+        mat4 ViewProj;
+        mat4 InvProj;
+        vec4 ClusterGrid; // x,y,z: grid dims, w: cluster count
+        vec4 ClusterParams; // x: near, y: far, z: slice scale, w: unused
+        vec4 ViewPosition; // xyz in world space
+        vec4 Ambient; // rgb ambient color, w unused
+        vec4 SunDirection; // xyz view space, w unused
+        vec4 SunColor; // rgb, w unused
+        vec4 Params; // x: light count, y: exposure, z: width, w: height
+        mat4 Reproject; // view space to the previous frame's unjittered clip space
+        vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
+        vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
+        mat4 ShadowViewProj[4]; // view space -> cascade light clip (the sun shadow cascades)
+        vec4 ShadowSplit; // view-space far distance of each cascade
+        vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
+        vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
+} Frame;
+
+struct Light
+{
+        vec4 PositionRadius; // view-space xyz, radius
+        vec4 ColorIntensity; // rgb, intensity
+};
+
+layout(std430, set = 1, binding = 0) readonly buffer LightsBuffer
+{
+        Light LightsData[];
+};
+// Layout: the per-cluster counts are one contiguous array (ClusterIndex),
+// the per-cluster light indices another (ClusterCount + ClusterIndex * 32).
+layout(std430, set = 1, binding = 1) readonly buffer ClusterLightsBuffer
+{
+        uint ClusterLightData[];
+};
+layout(set = 1, binding = 2) uniform sampler2DArrayShadow ShadowMap; // the sun shadow cascades (comparison sampled: hardware PCF)
+
+#ifdef SHADER_TEXTURES
+layout(set = 2, binding = 0) uniform sampler2D AlbedoTexture;
+layout(set = 2, binding = 1) uniform sampler2D NormalTexture;
+layout(set = 2, binding = 2) uniform sampler2D MetallicRoughnessTexture;
+layout(set = 2, binding = 3) uniform sampler2D EmissiveTexture; // white (1,1,1) when the material has none
+#endif
+
+layout(push_constant) uniform PushData
+{
+        mat4 Model;
+        vec4 BaseColor;
+        vec4 MaterialParams; // x: roughness, y: metallic, z: normal scale, w: alpha cutoff
+        vec4 Emissive; // rgb emission color, w emission strength (Blender's Emission with its Emission Strength)
+        vec4 UvTransforms[8]; // the Mapping node (KHR_texture_transform) affine uv matrix per texture slot: two vec4s each, (a, b, offset.x, 0) and (c, d, offset.y, 0)
+} Push;
+
+layout(location = 0) in vec3 InNormal;
+layout(location = 1) in vec2 InUv;
+layout(location = 2) in vec4 InColor; // glTF COLOR_0, white without the attribute
+#ifdef SHADER_TEXTURES
+layout(location = 3) in vec3 InViewPosition;
+#endif
+
+layout(location = 0) out vec4 OutColor; // rgb HDR color, a the material opacity (the blend source alpha)
+
+// Keep in sync with RENDERER_MAX_CLUSTER_LIGHTS / RENDERER_CLUSTER_TILE.
+const uint MaxLightsPerCluster = 32;
+const uint TileSize = 16;
+
+vec3 Shade(vec3 Albedo, float Metallic, float Roughness, vec3 Normal, vec3 View, vec3 LightDirection, vec3 LightColor)
+{
+        vec3 F0 = mix(vec3(0.04), Albedo, Metallic);
+        float NdotL = max(dot(Normal, LightDirection), 0.0);
+        vec3 Half = normalize(View + LightDirection);
+        float NdotV = max(dot(Normal, View), 1e-4);
+        float NdotH = max(dot(Normal, Half), 0.0);
+        float VdotH = max(dot(View, Half), 0.0);
+        float Alpha = Roughness * Roughness;
+        float Alpha2 = Alpha * Alpha;
+        float Denominator = NdotH * NdotH * (Alpha2 - 1.0) + 1.0;
+        float D = Alpha2 / (3.14159265 * Denominator * Denominator);
+        float K = (Roughness + 1.0);
+        K = K * K / 8.0;
+        float Gv = NdotV / (NdotV * (1.0 - K) + K);
+        float Gl = NdotL / (NdotL * (1.0 - K) + K);
+        vec3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+        vec3 Specular = D * Gv * Gl * F / max(4.0 * NdotV * NdotL, 1e-4);
+        vec3 Diffuse = Albedo / 3.14159265 * (1.0 - Metallic);
+        return (Diffuse + Specular) * NdotL * LightColor;
+}
+
+// The Mapping node's uv transform of one texture slot (KHR_texture_transform,
+// Blender's Mapping node: Offset / Rotation / Scale): two vec4s carry the
+// affine matrix rows (a, b, offset.x) and (c, d, offset.y). Identity when
+// the view carries no transform.
+vec2 TransformUv(vec2 Uv, int Slot)
+{
+        vec4 Row0 = Push.UvTransforms[Slot * 2];
+        vec4 Row1 = Push.UvTransforms[Slot * 2 + 1];
+        return vec2(dot(Row0.xy, Uv) + Row0.z, dot(Row1.xy, Uv) + Row1.z);
+}
+
+// The sun shadow term: the cascade of the pixel's view depth, the receiver
+// offset along its normal (in the cascade's texels) before the projection so
+// grazing surfaces leave their acne behind, and a 3x3 PCF kernel whose radius
+// is the sun penumbra of the cascade (Blender's Sun Angle). Keep the 2048 in
+// sync with RENDERER_SHADOW_SIZE.
+float ShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL)
+{
+        if (Frame.ShadowParams.x < 0.5)
+        {
+                return 1.0;
+        }
+        float Depth = -ViewPosition.z;
+        int Cascade = 3;
+        for (int I = 0; I < 4; ++I)
+        {
+                if (Depth <= Frame.ShadowSplit[I])
+                {
+                        Cascade = I;
+                        break;
+                }
+        }
+        mat4 LightViewProj = Frame.ShadowViewProj[Cascade];
+        vec3 OffsetPosition = ViewPosition + Normal * Frame.ShadowTexel[Cascade]
+                * Frame.ShadowParams.y * (1.0 + 2.0 * (1.0 - clamp(NdotL, 0.0, 1.0)));
+        vec4 Clip = LightViewProj * vec4(OffsetPosition, 1.0);
+        vec3 Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z * 0.5 + 0.5);
+        if (Uvd.x < 0.0 || Uvd.x > 1.0 || Uvd.y < 0.0 || Uvd.y > 1.0 || Uvd.z > 1.0)
+        {
+                return 1.0; // outside the fitted box: lit
+        }
+        float Radius = max(Frame.ShadowKernel[Cascade], 0.75);
+        float Shadow = 0.0;
+        for (int Y = -1; Y <= 1; ++Y)
+        {
+                for (int X = -1; X <= 1; ++X)
+                {
+                        Shadow += texture(ShadowMap, vec4(Uvd.xy + vec2(X, Y) * Radius / 2048.0, float(Cascade), Uvd.z));
+                }
+        }
+        return Shadow / 9.0;
+}
+
+void main()
+{
+        vec4 BaseColor = Push.BaseColor * InColor; // factor * texture * vertex color (the glTF order)
+        vec3 Normal = normalize(InNormal);
+        float Roughness = Push.MaterialParams.x;
+        float Metallic = Push.MaterialParams.y;
+        vec3 Emission;
+        vec3 ViewPosition;
+
+#ifdef SHADER_TEXTURES
+        // glTF metallic-roughness packing: g roughness, b metallic (r is
+        // occlusion, unused by the deferred lighting pass).
+        vec2 SampledMetallicRoughness = texture(MetallicRoughnessTexture, TransformUv(InUv, 1)).gb;
+        Roughness *= SampledMetallicRoughness.x;
+        Metallic *= SampledMetallicRoughness.y;
+        BaseColor *= texture(AlbedoTexture, TransformUv(InUv, 0));
+        Emission = Push.Emissive.rgb * texture(EmissiveTexture, TransformUv(InUv, 3)).rgb; // the glTF emissive formula
+
+        // Tangent space from the screen-space derivatives of the position
+        // and the UVs (no tangent vertex attribute, handles mirrored UVs).
+        vec2 UvNormal = TransformUv(InUv, 2); // the normal map's own parametrization
+        vec3 DeltaPositionX = dFdx(InViewPosition);
+        vec3 DeltaPositionY = dFdy(InViewPosition);
+        vec2 DeltaUvX = dFdx(UvNormal);
+        vec2 DeltaUvY = dFdy(UvNormal);
+        vec3 PositionPerpX = cross(DeltaPositionY, Normal);
+        vec3 PositionPerpY = cross(Normal, DeltaPositionX);
+        vec3 Tangent = PositionPerpX * DeltaUvX.x + PositionPerpY * DeltaUvY.x;
+        vec3 Bitangent = PositionPerpX * DeltaUvX.y + PositionPerpY * DeltaUvY.y;
+        float InverseSquare = inversesqrt(max(dot(Tangent, Tangent), dot(Bitangent, Bitangent)));
+        vec3 TangentNormal = texture(NormalTexture, UvNormal).xyz * 2.0 - 1.0;
+
+        TangentNormal.xy *= Push.MaterialParams.z;
+        Normal = normalize(mat3(Tangent * InverseSquare, Bitangent * InverseSquare, Normal) * normalize(TangentNormal));
+        ViewPosition = InViewPosition;
+#else
+        Emission = Push.Emissive.rgb;
+        // reconstruct the view position from the fragment's own depth through
+        // the inverse projection (the same reconstruction the deferred pass
+        // applies to its pixels)
+        vec4 Clip = vec4(gl_FragCoord.xy / Frame.Params.zw * 2.0 - 1.0, gl_FragCoord.z, 1.0);
+        vec4 Reconstructed = Frame.InvProj * Clip;
+        ViewPosition = Reconstructed.xyz / Reconstructed.w;
+#endif
+
+#ifdef SHADER_DOUBLE_SIDED
+        if (!gl_FrontFacing)
+        {
+                Normal = -Normal;
+        }
+#endif
+
+        uint GridX = uint(Frame.ClusterGrid.x);
+        uint GridY = uint(Frame.ClusterGrid.y);
+        uint SliceCount = uint(Frame.ClusterGrid.z);
+        uint ClusterCount = uint(Frame.ClusterGrid.w);
+        uint ClusterX = min(uint(gl_FragCoord.x) / TileSize, GridX - 1u);
+        uint ClusterY = min(uint(gl_FragCoord.y) / TileSize, GridY - 1u);
+        float Near = Frame.ClusterParams.x;
+        float SliceScale = Frame.ClusterParams.z;
+        uint Slice = uint(clamp(floor(SliceScale * log(-ViewPosition.z / Near)), 0.0, float(SliceCount) - 1.0));
+        uint ClusterIndex = (ClusterX + ClusterY * GridX) * SliceCount + Slice; // tile major, like the binning pass
+
+        vec3 View = normalize(-ViewPosition);
+        vec3 Color = Frame.Ambient.rgb * BaseColor.rgb;
+        if (dot(Frame.SunColor.rgb, Frame.SunColor.rgb) > 0.0)
+        {
+                vec3 Direction = normalize(-Frame.SunDirection.xyz);
+                float NdotL = max(dot(Normal, Direction), 0.0);
+                vec3 SunColor = Frame.SunColor.rgb * ShadowFactor(ViewPosition, Normal, NdotL); // the sun shadow term
+                Color += Shade(BaseColor.rgb, Metallic, clamp(Roughness, 0.05, 1.0), Normal, View, Direction, SunColor);
+        }
+
+        uint Count = min(ClusterLightData[ClusterIndex], MaxLightsPerCluster);
+        for (uint Light = 0u; Light < Count; ++Light)
+        {
+                uint LightIndex = ClusterLightData[ClusterCount + ClusterIndex * MaxLightsPerCluster + Light];
+                vec4 PositionRadius = LightsData[LightIndex].PositionRadius;
+                vec4 ColorIntensity = LightsData[LightIndex].ColorIntensity;
+                vec3 ToLight = PositionRadius.xyz - ViewPosition;
+                float Distance = length(ToLight);
+                if (Distance < PositionRadius.w && Distance > 1e-4)
+                {
+                        vec3 Direction = ToLight / Distance;
+                        // glTF attenuation: (1 - (d/range)^4)^2 / d^2
+                        float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
+                        float Attenuation = Window * Window / (Distance * Distance);
+                        Color += Shade(BaseColor.rgb, Metallic, clamp(Roughness, 0.05, 1.0), Normal, View, Direction,
+                                ColorIntensity.rgb * ColorIntensity.w * Attenuation);
+                }
+        }
+
+        Color += Emission * Push.Emissive.w;
+        Color *= Frame.Params.y; // exposure, exactly like the deferred pass
+        OutColor = vec4(Color, clamp(BaseColor.a, 0.0, 1.0));
+}

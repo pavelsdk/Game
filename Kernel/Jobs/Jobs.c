@@ -566,7 +566,7 @@ static void JobsParallelForEntry(void* UserData)
         MemoryGp_Free(GlobalJobs.Gp, Chunk);
 }
 
-Bool Jobs_ParallelFor(const JobsParallelFor* For)
+Bool Jobs_ParallelFor(const JobsParallelFor* For, Bool* OutCompletionPending)
 {
         JobsParallelForWave* Wave;
         JobsParallelForChunk* Chunk;
@@ -577,6 +577,10 @@ Bool Jobs_ParallelFor(const JobsParallelFor* For)
         U64 Index;
         Bool Ok = true;
 
+        if (OutCompletionPending != NULL)
+        {
+                *OutCompletionPending = false; // set true below once a chunk is queued
+        }
         if (!GlobalJobs.Initialized || For == NULL || For->Entry == NULL || For->Count == 0)
         {
                 return false;
@@ -637,8 +641,23 @@ Bool Jobs_ParallelFor(const JobsParallelFor* For)
         if (!Ok)
         {
                 SubmittedChunks = Index / ChunkSize; // every queued chunk advanced a full ChunkSize here
+                if (SubmittedChunks == 0)
+                {
+                        // nothing was queued: no chunk references the wave, so it frees
+                        // here without its completion (the caller handles the failure)
+                        MemoryGp_Free(GlobalJobs.Gp, Wave);
+                        return false;
+                }
                 // the failed chunk and the never submitted ones are accounted now, so the wave still completes
                 JobsParallelForAccount(Wave, -((I64)TotalChunks - (I64)SubmittedChunks));
+                if (OutCompletionPending != NULL)
+                {
+                        *OutCompletionPending = true; // the queued chunks deliver the completion
+                }
+        }
+        else if (OutCompletionPending != NULL)
+        {
+                *OutCompletionPending = true; // every chunk was queued: the wave completes
         }
         return Ok;
 }

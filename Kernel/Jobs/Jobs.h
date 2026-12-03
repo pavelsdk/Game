@@ -72,7 +72,8 @@
                         early steal the next chunk. A failed chunk submit aborts the
                         rest of the wave: the chunks already queued still run, the
                         counter and the wait handle stay balanced and the completion
-                        still fires when they are done.
+                        still fires when they are done (OutCompletionPending reports
+                        it, so the caller never queues a second completion).
         - Counter waits spin with Yield up to JOBS_SPIN_YIELDS times, then
                         pace with 1 ms sleeps; millisecond timeouts use the OS tick
                         counter. Wait handles block on the Threading condition pair in a
@@ -216,10 +217,15 @@ typedef struct JobsParallelFor
 /* Split the range into chunks, submit one job per chunk onto the worker
 * pool and return at once. Never blocks the pool: the last chunk to return
 * queues Complete on the main-thread completion queue. Returns false
-* before initialization, for a NULL For, a NULL Entry or a zero Count, or
-* when a chunk cannot be submitted (the already queued chunks still run
-* and the completion still fires when they are done). */
-Bool Jobs_ParallelFor(const JobsParallelFor* For);
+* before initialization, for a NULL For, a NULL Entry or a zero Count
+* (nothing was submitted), or when a chunk cannot be allocated or
+* submitted; the already queued chunks still run either way.
+* OutCompletionPending (optional, set to false first) tells the caller
+* which failure shape happened: true when at least one chunk was queued -
+* the wave then delivers its completion exactly once, partial or not - and
+* false when nothing was submitted, so the caller must handle the failure
+* itself (queueing its own completion as well would run it twice). */
+Bool Jobs_ParallelFor(const JobsParallelFor* For, Bool* OutCompletionPending);
 
 // Main-thread completion queue
 

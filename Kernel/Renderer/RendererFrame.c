@@ -63,12 +63,14 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
                 }
         }
         Scale = GlobalRenderer.TimestampPeriod / 1000000.0f; // timestamp ticks to milliseconds
-        Output->Stats.GpuGBufferMs = (F32)Diff[0] * Scale;
-        Output->Stats.GpuBinningMs = (F32)Diff[1] * Scale;
-        Output->Stats.GpuLightingMs = (F32)Diff[2] * Scale;
-        Output->Stats.GpuTaaMs = (F32)Diff[3] * Scale;
-        Output->Stats.GpuCompositionMs = (F32)Diff[4] * Scale;
-        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3] + Diff[4]) * Scale;
+        Output->Stats.GpuShadowsMs = (F32)Diff[0] * Scale;
+        Output->Stats.GpuGBufferMs = (F32)Diff[1] * Scale;
+        Output->Stats.GpuBinningMs = (F32)Diff[2] * Scale;
+        Output->Stats.GpuLightingMs = (F32)Diff[3] * Scale;
+        Output->Stats.GpuForwardMs = (F32)Diff[4] * Scale;
+        Output->Stats.GpuTaaMs = (F32)Diff[5] * Scale;
+        Output->Stats.GpuCompositionMs = (F32)Diff[6] * Scale;
+        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3] + Diff[4] + Diff[5] + Diff[6]) * Scale;
         Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
 }
 
@@ -87,6 +89,194 @@ static F32 RendererFrame_Halton(U32 Index, U32 Base)
                 Index /= Base;
         }
         return Result;
+}
+
+/* The sun shadow cascades (the shadow term of the GI design document: one
+ * orthographic box per frustum slice, fitted in light space and snapped onto
+ * its own texel grid). The light basis depends only on the sun direction and
+ * the world up, the anchor the boxes snap around is itself snapped onto the
+ * same grid, so a still sun keeps the world-space texel boundaries still -
+ * the map only shimmers when the texel size itself changes (a resize). */
+static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCamera* Camera, const RendererEnvironment* Environment, RendererGpuFrame* Uniform, const F32 InverseView[16])
+{
+        F32 SunDirection[3];
+        F32 Up[3];
+        F32 Basis[16]; // the light basis at an arbitrary fixed eye: only its axes are used
+        F32 Right[3];
+        F32 LightUp[3];
+        F32 Forward[3];
+        F32 Split[RENDERER_SHADOW_CASCADES];
+        F32 Texel[RENDERER_SHADOW_CASCADES];
+        F32 TanHalf;
+        F32 Aspect;
+        F32 AngularDiameter;
+        F32 Length;
+        U32 C;
+        U32 K;
+
+        Uniform->ShadowParams[0] = 0.0f; // off unless everything below lands
+        Uniform->ShadowParams[1] = 1.0f; // the normal offset strength
+        if (Environment == NULL || !Output->Shadows)
+        {
+                return; // no sun, or the shadows are switched off
+        }
+        Length = sqrtf(Environment->SunDirection[0] * Environment->SunDirection[0]
+                + Environment->SunDirection[1] * Environment->SunDirection[1]
+                + Environment->SunDirection[2] * Environment->SunDirection[2]);
+        if (Length < 1e-6f)
+        {
+                return; // no sun: no shadows
+        }
+        for (K = 0; K < 3; ++K)
+        {
+                SunDirection[K] = Environment->SunDirection[K] / Length; // the light travel direction
+        }
+        // the basis up degenerates when the sun sits on the world up axis
+        if (fabsf(SunDirection[1]) > 0.99f)
+        {
+                Up[0] = 0.0f;
+                Up[1] = 0.0f;
+                Up[2] = 1.0f;
+        }
+        else
+        {
+                Up[0] = 0.0f;
+                Up[1] = 1.0f;
+                Up[2] = 0.0f;
+        }
+        {
+                F32 Origin[3] = { 0.0f, 0.0f, 0.0f };
+
+                MathLookAt(Basis, Origin, SunDirection, Up); // forward = the sun travel direction
+        }
+        Right[0] = Basis[0];
+        Right[1] = Basis[4];
+        Right[2] = Basis[8];
+        LightUp[0] = Basis[1];
+        LightUp[1] = Basis[5];
+        LightUp[2] = Basis[9];
+        Forward[0] = -Basis[2];
+        Forward[1] = -Basis[6];
+        Forward[2] = -Basis[10];
+
+        TanHalf = tanf(Camera->FovYRadians * 0.5f);
+        Aspect = (F32)Output->Width / (F32)Output->Height;
+        // Blender's default sun disc: 0.526 degrees
+        AngularDiameter = Environment->SunAngularDiameter > 0.0f ? Environment->SunAngularDiameter : 0.0091829f;
+        for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
+        {
+                F32 Blend = (F32)(C + 1) / (F32)RENDERER_SHADOW_CASCADES;
+                F32 HalfExtent;
+
+                // the practical split blend: geometric near the camera, uniform far
+                Split[C] = 0.8f * Camera->NearZ * powf(Camera->FarZ / Camera->NearZ, Blend)
+                        + 0.2f * (Camera->NearZ + (Camera->FarZ - Camera->NearZ) * Blend);
+                // the texel size depends only on the cascade depth, the fov and the
+                // resolution: never on the camera pose, so the grid stays put
+                HalfExtent = Split[C] * TanHalf * (Aspect > 1.0f ? Aspect : 1.0f);
+                Texel[C] = HalfExtent / (F32)(RENDERER_SHADOW_SIZE / 2);
+        }
+        for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
+        {
+                F32 Near = C == 0 ? Camera->NearZ : Split[C - 1];
+                F32 Far = Split[C];
+                F32 CenterView[3];
+                F32 Center[3];
+                F32 Anchor[3];
+                F32 Eye[3];
+                F32 LightView[16];
+                F32 Ortho[16];
+                F32 LightClip[16];
+                F32 MinR;
+                F32 MaxR;
+                F32 MinU;
+                F32 MaxU;
+                F32 MinD;
+                F32 MaxD;
+                F32 Margin;
+                F32 Kernel;
+                U32 Corner;
+
+                // the slice center in world space, its anchor projection onto the
+                // light axes snapped onto the texel grid (a still anchor keeps the
+                // light-space origin on the grid, so the box snapping below is
+                // world stable)
+                CenterView[0] = 0.0f;
+                CenterView[1] = 0.0f;
+                CenterView[2] = -(Near + Far) * 0.5f;
+                MathTransformPoint(InverseView, CenterView, Center);
+                {
+                        F32 R = Center[0] * Right[0] + Center[1] * Right[1] + Center[2] * Right[2];
+                        F32 U = Center[0] * LightUp[0] + Center[1] * LightUp[1] + Center[2] * LightUp[2];
+                        F32 D = Center[0] * Forward[0] + Center[1] * Forward[1] + Center[2] * Forward[2];
+
+                        R = floorf(R / Texel[C] + 0.5f) * Texel[C];
+                        U = floorf(U / Texel[C] + 0.5f) * Texel[C];
+                        Anchor[0] = Right[0] * R + LightUp[0] * U + Forward[0] * D;
+                        Anchor[1] = Right[1] * R + LightUp[1] * U + Forward[1] * D;
+                        Anchor[2] = Right[2] * R + LightUp[2] * U + Forward[2] * D;
+                }
+                for (K = 0; K < 3; ++K)
+                {
+                        Eye[K] = Anchor[K] - SunDirection[K]; // one meter behind the anchor on the sun axis
+                }
+                MathLookAt(LightView, Eye, Anchor, Up);
+
+                // the frustum slice corners (unjittered: the shadow map must not
+                // swim with the TAA sample offsets), fitted in light space
+                MinR = MinU = MinD = 1e30f;
+                MaxR = MaxU = MaxD = -1e30f;
+                for (Corner = 0; Corner < 8; ++Corner)
+                {
+                        F32 ViewCorner[3];
+                        F32 WorldCorner[3];
+                        F32 LightCorner[3];
+                        F32 Z = (Corner & 4) != 0 ? Far : Near;
+
+                        ViewCorner[0] = ((Corner & 1) != 0 ? TanHalf * Aspect : -TanHalf * Aspect) * Z;
+                        ViewCorner[1] = (Corner & 2) != 0 ? TanHalf * Z : -TanHalf * Z;
+                        ViewCorner[2] = -Z;
+                        MathTransformPoint(InverseView, ViewCorner, WorldCorner);
+                        MathTransformPoint(LightView, WorldCorner, LightCorner);
+                        if (LightCorner[0] < MinR)
+                        {
+                                MinR = LightCorner[0];
+                        }
+                        if (LightCorner[0] > MaxR)
+                        {
+                                MaxR = LightCorner[0];
+                        }
+                        if (LightCorner[1] < MinU)
+                        {
+                                MinU = LightCorner[1];
+                        }
+                        if (LightCorner[1] > MaxU)
+                        {
+                                MaxU = LightCorner[1];
+                        }
+                        if (LightCorner[2] < MinD)
+                        {
+                                MinD = LightCorner[2];
+                        }
+                        if (LightCorner[2] > MaxD)
+                        {
+                                MaxD = LightCorner[2];
+                        }
+                }
+                MinR = floorf(MinR / Texel[C]) * Texel[C];
+                MaxR = ceilf(MaxR / Texel[C]) * Texel[C];
+                MinU = floorf(MinU / Texel[C]) * Texel[C];
+                MaxU = ceilf(MaxU / Texel[C]) * Texel[C];
+                Margin = (MaxD - MinD) * 0.05f + 0.5f; // the box breathes past the geometry both ways
+                MathOrtho(Ortho, MinR, MaxR, MinU, MaxU, MaxD + Margin, MinD - Margin);
+                MathMultiply(LightClip, Ortho, LightView); // world space -> light clip
+                MathMultiply(Uniform->ShadowViewProj[C], LightClip, InverseView); // view space -> light clip (the shaders work in view space)
+                Uniform->ShadowSplit[C] = Far;
+                Uniform->ShadowTexel[C] = Texel[C];
+                Kernel = tanf(AngularDiameter * 0.5f) * Far / Texel[C]; // the sun disc's penumbra in texels
+                Uniform->ShadowKernel[C] = Kernel < 0.75f ? 0.75f : (Kernel > 8.0f ? 8.0f : Kernel);
+        }
+        Uniform->ShadowParams[0] = 1.0f;
 }
 
 // Fill the frame uniform and the per-frame light buffer (view space)
@@ -205,6 +395,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         Uniform->Params[0] = (F32)LightCount;
         Uniform->Params[2] = (F32)Output->Width; // the binning shader clips the last tile to the screen
         Uniform->Params[3] = (F32)Output->Height;
+        RendererFrame_WriteShadows(Output, Camera, Environment, Uniform, InverseView); // no sun or shadows off leaves ShadowParams.x at 0
 
         for (I = 0; I < LightCount; ++I)
         {
@@ -243,6 +434,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         VkSemaphore OldSemaphores[RENDERER_MAX_SWAPCHAIN_IMAGES];
         RendererImage OldAlbedo;
         RendererImage OldNormal;
+        RendererImage OldEmissive;
         RendererImage OldDepth;
         RendererImage OldHdr;
         RendererImage OldResolve[2];
@@ -282,6 +474,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         memcpy(OldSemaphores, Output->RenderSemaphores, sizeof(OldSemaphores));
         OldAlbedo = Output->Albedo;
         OldNormal = Output->Normal;
+        OldEmissive = Output->Emissive;
         OldDepth = Output->Depth;
         OldHdr = Output->Hdr;
         OldResolve[0] = Output->Resolve[0];
@@ -293,6 +486,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         memset(Output->RenderSemaphores, 0, sizeof(Output->RenderSemaphores));
         memset(&Output->Albedo, 0, sizeof(Output->Albedo));
         memset(&Output->Normal, 0, sizeof(Output->Normal));
+        memset(&Output->Emissive, 0, sizeof(Output->Emissive));
         memset(&Output->Depth, 0, sizeof(Output->Depth));
         memset(&Output->Hdr, 0, sizeof(Output->Hdr));
         memset(&Output->Resolve, 0, sizeof(Output->Resolve));
@@ -318,6 +512,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
                 memcpy(Output->RenderSemaphores, OldSemaphores, sizeof(OldSemaphores));
                 Output->Albedo = OldAlbedo;
                 Output->Normal = OldNormal;
+                Output->Emissive = OldEmissive;
                 Output->Depth = OldDepth;
                 Output->Hdr = OldHdr;
                 Output->Resolve[0] = OldResolve[0];
@@ -336,6 +531,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         RendererMemory_DestroyImage(&OldResolve[0]);
         RendererMemory_DestroyImage(&OldHdr);
         RendererMemory_DestroyImage(&OldDepth);
+        RendererMemory_DestroyImage(&OldEmissive);
         RendererMemory_DestroyImage(&OldNormal);
         RendererMemory_DestroyImage(&OldAlbedo);
         for (I = 0; I < OldImageCount; ++I)
@@ -454,7 +650,8 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         // history after the uniforms were written: patch the TAA flag so the
         // resolve copies instead of reading the fresh, empty image
         ((RendererGpuFrame*)Frame->FrameUniform.Mapped)->TaaParams[1] = Output->HistoryValid ? 1.0f : 0.0f;
-        ContainerArray_Clear(Output->Draws); // the buffer and the capacity stay
+        ContainerArray_Clear(Output->Draws); // the buffers and the capacities stay
+        ContainerArray_Clear(Output->ForwardDraws);
         Output->FrameBegun = true;
         Output->FrameValid = true;
         return true;
@@ -546,6 +743,16 @@ Bool RendererOutput_SetAntiAliasing(RendererOutput* Output, Bool Enabled)
         return true;
 }
 
+Bool RendererOutput_SetShadows(RendererOutput* Output, Bool Enabled)
+{
+        if (!GlobalRenderer.Initialized || Output == NULL || Output->Swapchain == VK_NULL_HANDLE)
+        {
+                return false;
+        }
+        Output->Shadows = Enabled; // off stops the cascade passes and the shadow term of the light passes
+        return true;
+}
+
 Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out)
 {
         if (Output == NULL || Out == NULL)
@@ -563,11 +770,11 @@ Bool RendererFrame_Record(RendererOutput* Output)
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
         VkCommandBuffer Command = Frame->Command;
         VkCommandBufferBeginInfo BeginInfo;
-        VkImageMemoryBarrier2 ImageBarriers[6];
+        VkImageMemoryBarrier2 ImageBarriers[7];
         VkBufferMemoryBarrier2 BufferBarriers[1];
         VkDependencyInfo Dependency;
-        VkClearValue ClearValues[3];
-        VkRenderingAttachmentInfo ColorAttachments[2];
+        VkClearValue ClearValues[4];
+        VkRenderingAttachmentInfo ColorAttachments[3];
         VkRenderingAttachmentInfo DepthAttachment;
         VkRenderingInfo RenderingInfo;
         VkViewport Viewport;
@@ -609,63 +816,196 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[0].subresourceRange.layerCount = 1;
         ImageBarriers[1] = ImageBarriers[0];
         ImageBarriers[1].image = Output->Normal.Image;
-        ImageBarriers[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[2].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[2].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[2].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        ImageBarriers[2].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        ImageBarriers[2].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        ImageBarriers[2].newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        ImageBarriers[2].image = Output->Depth.Image;
-        ImageBarriers[2].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
-        ImageBarriers[2].subresourceRange.levelCount = 1;
-        ImageBarriers[2].subresourceRange.layerCount = 1;
+        ImageBarriers[2] = ImageBarriers[0];
+        ImageBarriers[2].image = Output->Emissive.Image;
         ImageBarriers[3].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[3].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        ImageBarriers[3].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[3].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[3].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[3].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        ImageBarriers[3].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         ImageBarriers[3].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        ImageBarriers[3].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageBarriers[3].image = Output->Hdr.Image;
-        ImageBarriers[3].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[3].newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        ImageBarriers[3].image = Output->Depth.Image;
+        ImageBarriers[3].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
         ImageBarriers[3].subresourceRange.levelCount = 1;
         ImageBarriers[3].subresourceRange.layerCount = 1;
+        ImageBarriers[4].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[4].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        ImageBarriers[4].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[4].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[4].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[4].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[4].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageBarriers[4].image = Output->Hdr.Image;
+        ImageBarriers[4].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[4].subresourceRange.levelCount = 1;
+        ImageBarriers[4].subresourceRange.layerCount = 1;
         // The resolve pair: the image this frame writes is fully overwritten
         // (the UNDEFINED old layout discards the stale contents), while the
         // history image keeps its contents - both barriers also order the
         // previous, still in flight frames' TAA writes, history reads and
         // composition reads of the ping-pong pair.
-        ImageBarriers[4] = ImageBarriers[3];
-        ImageBarriers[4].image = Output->Resolve[Output->ResolveIndex].Image;
-        ImageBarriers[5].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[5].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[5].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        ImageBarriers[5].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[5].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[5].oldLayout = Output->HistoryValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-        ImageBarriers[5].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ImageBarriers[5].image = Output->Resolve[1 - Output->ResolveIndex].Image;
-        ImageBarriers[5].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        ImageBarriers[5].subresourceRange.levelCount = 1;
-        ImageBarriers[5].subresourceRange.layerCount = 1;
+        ImageBarriers[5] = ImageBarriers[4];
+        ImageBarriers[5].image = Output->Resolve[Output->ResolveIndex].Image;
+        ImageBarriers[6].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[6].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[6].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[6].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[6].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[6].oldLayout = Output->HistoryValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[6].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageBarriers[6].image = Output->Resolve[1 - Output->ResolveIndex].Image;
+        ImageBarriers[6].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[6].subresourceRange.levelCount = 1;
+        ImageBarriers[6].subresourceRange.layerCount = 1;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.imageMemoryBarrierCount = 6;
+        Dependency.imageMemoryBarrierCount = 7;
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
         // The host writes (uniforms, lights) stay in host-coherent mapped
         // memory: the queue submit makes them available, no barrier needed.
 
-        // (2) G-buffer pass
+        // (2) the sun shadow cascades: every cascade renders through its own
+        // layer view with its own ortho matrix (the matrix rides the push
+        // constants per draw), the whole map discards every frame. Nothing
+        // casts (shadows off, no sun): the timestamp still lands so the
+        // pass's span reads as zero.
+        if (((const RendererGpuFrame*)Frame->FrameUniform.Mapped)->ShadowParams[0] > 0.5f)
+        {
+                const RendererDraw* ShadowDraws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                const RendererGpuFrame* ShadowUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
+                U32 ShadowDrawCount = ContainerArray_GetCount(Output->Draws);
+                VkImageMemoryBarrier2 ShadowBarrier;
+                VkRenderingAttachmentInfo ShadowAttachment;
+                VkRenderingInfo ShadowInfo;
+                VkViewport ShadowViewport;
+                VkRect2D ShadowScissor;
+                U32 C;
+                U32 D;
+                U32 BoundVariant = (U32)-1;
+
+                memset(&ShadowBarrier, 0, sizeof(ShadowBarrier));
+                ShadowBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                ShadowBarrier.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; // the previous frame's light passes sampled it
+                ShadowBarrier.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                ShadowBarrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                ShadowBarrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                ShadowBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; // discard: every cascade clears
+                ShadowBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                ShadowBarrier.image = Output->Shadow.Image;
+                ShadowBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                ShadowBarrier.subresourceRange.levelCount = 1;
+                ShadowBarrier.subresourceRange.layerCount = RENDERER_SHADOW_CASCADES;
+                memset(&Dependency, 0, sizeof(Dependency));
+                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dependency.imageMemoryBarrierCount = 1;
+                Dependency.pImageMemoryBarriers = &ShadowBarrier;
+                Vk.CmdPipelineBarrier2(Command, &Dependency);
+
+                ShadowViewport.x = 0.0f;
+                ShadowViewport.y = 0.0f;
+                ShadowViewport.width = (F32)RENDERER_SHADOW_SIZE;
+                ShadowViewport.height = (F32)RENDERER_SHADOW_SIZE;
+                ShadowViewport.minDepth = 0.0f;
+                ShadowViewport.maxDepth = 1.0f;
+                ShadowScissor.offset.x = 0;
+                ShadowScissor.offset.y = 0;
+                ShadowScissor.extent.width = RENDERER_SHADOW_SIZE;
+                ShadowScissor.extent.height = RENDERER_SHADOW_SIZE;
+                memset(&ShadowAttachment, 0, sizeof(ShadowAttachment));
+                ShadowAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                ShadowAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                ShadowAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ShadowAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                ShadowAttachment.clearValue.depthStencil.depth = 1.0f;
+                ShadowAttachment.clearValue.depthStencil.stencil = 0;
+                memset(&ShadowInfo, 0, sizeof(ShadowInfo));
+                ShadowInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                ShadowInfo.renderArea.extent.width = RENDERER_SHADOW_SIZE;
+                ShadowInfo.renderArea.extent.height = RENDERER_SHADOW_SIZE;
+                ShadowInfo.layerCount = 1;
+                ShadowInfo.pDepthAttachment = &ShadowAttachment;
+                for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
+                {
+                        ShadowAttachment.imageView = Output->ShadowLayerViews[C];
+                        Vk.CmdBeginRendering(Command, &ShadowInfo);
+                        Vk.CmdSetViewport(Command, 0, 1, &ShadowViewport);
+                        Vk.CmdSetScissor(Command, 0, 1, &ShadowScissor);
+                        for (D = 0; D < ShadowDrawCount; ++D)
+                        {
+                                const RendererDraw* Draw = &ShadowDraws[D];
+                                const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
+                                F32 ShadowPush[28]; // cascade light view-projection, alpha cutoff, the base color Mapping node transform
+                                VkDeviceSize Offset = 0;
+
+                                if (Mesh == NULL || Mesh->ShadowVariant == (U32)-1)
+                                {
+                                        continue; // a stale handle, or a mesh that never casts (the blended glass)
+                                }
+                                if (Mesh->ShadowVariant != BoundVariant)
+                                {
+                                        Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipelines[Mesh->ShadowVariant]);
+                                        BoundVariant = Mesh->ShadowVariant;
+                                }
+                                memcpy(ShadowPush, ShadowUniform->ShadowViewProj[C], sizeof(F32) * 16);
+                                ShadowPush[16] = Mesh->AlphaCutoff;
+                                ShadowPush[17] = 0.0f;
+                                ShadowPush[18] = 0.0f;
+                                ShadowPush[19] = 0.0f;
+                                memcpy(&ShadowPush[20], Mesh->UvTransforms[0], sizeof(F32) * 8); // the base color slot (the cutout alpha)
+                                Vk.CmdPushConstants(Command, Output->ShadowPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 28, ShadowPush);
+                                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipelineLayout, 0, 1, &Mesh->MaterialSet, 0, NULL);
+                                Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
+                                Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
+                                Vk.CmdDrawIndexed(Command, Mesh->IndexCount, 1, 0, 0, 0);
+                        }
+                        Vk.CmdEndRendering(Command);
+                }
+                if (Output->TimestampPool != VK_NULL_HANDLE)
+                {
+                        Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, Output->TimestampPool,
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
+                }
+                // hand the map to the light passes: the lighting compute and
+                // the forward fragment stage sample it
+                memset(&ShadowBarrier, 0, sizeof(ShadowBarrier));
+                ShadowBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                ShadowBarrier.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                ShadowBarrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                ShadowBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                ShadowBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                ShadowBarrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                ShadowBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                ShadowBarrier.image = Output->Shadow.Image;
+                ShadowBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                ShadowBarrier.subresourceRange.levelCount = 1;
+                ShadowBarrier.subresourceRange.layerCount = RENDERER_SHADOW_CASCADES;
+                memset(&Dependency, 0, sizeof(Dependency));
+                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dependency.imageMemoryBarrierCount = 1;
+                Dependency.pImageMemoryBarriers = &ShadowBarrier;
+                Vk.CmdPipelineBarrier2(Command, &Dependency);
+        }
+        else if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                // no shadows this frame: the timestamp still lands so the
+                // pass's span reads as zero (an unwritten query would
+                // corrupt the following deltas)
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
+        }
+
+        // (3) G-buffer pass
         ClearValues[0].color.float32[0] = 0.0f;
         ClearValues[0].color.float32[1] = 0.0f;
         ClearValues[0].color.float32[2] = 0.0f;
         ClearValues[0].color.float32[3] = 0.0f;
         ClearValues[1] = ClearValues[0];
         ClearValues[1].color.float32[2] = 1.0f; // normal fallback (0, 0, 1)
-        ClearValues[2].depthStencil.depth = 1.0f;
-        ClearValues[2].depthStencil.stencil = 0;
+        ClearValues[2] = ClearValues[0]; // emission clears to black (no emission)
+        ClearValues[3].depthStencil.depth = 1.0f;
+        ClearValues[3].depthStencil.stencil = 0;
         memset(ColorAttachments, 0, sizeof(ColorAttachments));
         ColorAttachments[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         ColorAttachments[0].imageView = Output->Albedo.View;
@@ -679,19 +1019,25 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ColorAttachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         ColorAttachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ColorAttachments[1].clearValue = ClearValues[1];
+        ColorAttachments[2].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ColorAttachments[2].imageView = Output->Emissive.View;
+        ColorAttachments[2].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ColorAttachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ColorAttachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ColorAttachments[2].clearValue = ClearValues[2];
         memset(&DepthAttachment, 0, sizeof(DepthAttachment));
         DepthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         DepthAttachment.imageView = Output->Depth.View;
         DepthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         DepthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         DepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        DepthAttachment.clearValue = ClearValues[2];
+        DepthAttachment.clearValue = ClearValues[3];
         memset(&RenderingInfo, 0, sizeof(RenderingInfo));
         RenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         RenderingInfo.renderArea.extent.width = Output->Width;
         RenderingInfo.renderArea.extent.height = Output->Height;
         RenderingInfo.layerCount = 1;
-        RenderingInfo.colorAttachmentCount = 2;
+        RenderingInfo.colorAttachmentCount = 3;
         RenderingInfo.pColorAttachments = ColorAttachments;
         RenderingInfo.pDepthAttachment = &DepthAttachment;
         Vk.CmdBeginRendering(Command, &RenderingInfo);
@@ -711,6 +1057,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
         {
                 const RendererDraw* Draws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
                 U32 DrawCount = ContainerArray_GetCount(Output->Draws);
                 U32 I;
                 U32 BoundVariant = (U32)-1;
@@ -719,12 +1066,23 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 {
                         const RendererDraw* Draw = &Draws[I];
                         const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
-                        F32 PushConstants[24]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff)
+                        F32 PushConstants[60]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms
                         VkDeviceSize Offset = 0;
 
                         if (Mesh == NULL)
                         {
                                 continue; // the handle went stale (a destroy after the draw was queued): skip the draw
+                        }
+                        if ((Mesh->Flags & ShaderFlagAlphaBlend) != 0)
+                        {
+                                // the blended materials never write the G-buffer: they render in the forward pass (the model translation's view depth is their sort key)
+                                RendererForwardDraw Forward;
+
+                                Forward.DrawIndex = I;
+                                Forward.Depth = FrameUniform->View[2] * Draw->Model[12] + FrameUniform->View[6] * Draw->Model[13]
+                                        + FrameUniform->View[10] * Draw->Model[14] + FrameUniform->View[14];
+                                ContainerArray_Push(Output->ForwardDraws, &Forward);
+                                continue;
                         }
                         if ((Mesh->Flags & ShaderFlagAlphaTest) != 0 && Mesh->Alpha < Mesh->AlphaCutoff)
                         {
@@ -744,7 +1102,12 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         PushConstants[21] = Mesh->Metallic;
                         PushConstants[22] = Mesh->NormalScale;
                         PushConstants[23] = Mesh->AlphaCutoff;
-                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 24, PushConstants);
+                        PushConstants[24] = Mesh->Emissive[0];
+                        PushConstants[25] = Mesh->Emissive[1];
+                        PushConstants[26] = Mesh->Emissive[2];
+                        PushConstants[27] = Mesh->EmissiveStrength;
+                        memcpy(&PushConstants[28], Mesh->UvTransforms, sizeof(Mesh->UvTransforms));
+                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 60, PushConstants);
                         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Mesh->MaterialSet, 0, NULL);
                         Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
                         Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -755,10 +1118,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 2);
         }
 
-        // (3) hand the G-buffer to compute. The cluster light lists need no
+        // (4) hand the G-buffer to compute. The cluster light lists need no
         // clearing pass: every binning invocation overwrites its cluster's
         // count and the lighting pass never reads past that count. The
         // buffer barrier orders the previous (still in flight) frame's
@@ -787,17 +1150,19 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         ImageBarriers[1].subresourceRange.levelCount = 1;
         ImageBarriers[1].subresourceRange.layerCount = 1;
-        ImageBarriers[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[2].srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        ImageBarriers[2].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        ImageBarriers[2].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[2].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[2].oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        ImageBarriers[2].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ImageBarriers[2].image = Output->Depth.Image;
-        ImageBarriers[2].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
-        ImageBarriers[2].subresourceRange.levelCount = 1;
-        ImageBarriers[2].subresourceRange.layerCount = 1;
+        ImageBarriers[2] = ImageBarriers[1];
+        ImageBarriers[2].image = Output->Emissive.Image;
+        ImageBarriers[3].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[3].srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        ImageBarriers[3].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[3].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[3].oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        ImageBarriers[3].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageBarriers[3].image = Output->Depth.Image;
+        ImageBarriers[3].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
+        ImageBarriers[3].subresourceRange.levelCount = 1;
+        ImageBarriers[3].subresourceRange.layerCount = 1;
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
         BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -808,13 +1173,13 @@ Bool RendererFrame_Record(RendererOutput* Output)
         BufferBarriers[0].size = VK_WHOLE_SIZE;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.imageMemoryBarrierCount = 3;
+        Dependency.imageMemoryBarrierCount = 4;
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Dependency.bufferMemoryBarrierCount = 1;
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (4) light binning: one workgroup covers two tile columns (32
+        // (5) light binning: one workgroup covers two tile columns (32
         // invocations, a full warp), so half as many workgroups as tiles.
         // The shader's local invocations are the covered tiles' depth
         // slices: it loads each light once per workgroup, keeps the ones
@@ -827,10 +1192,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 2);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 3);
         }
 
-        // (5) binning results are read by the lighting pass
+        // (6) binning results are read by the lighting pass
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
         BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -845,16 +1210,185 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (6) clustered deferred lighting
+        // (7) clustered deferred lighting
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipeline);
         Vk.CmdDispatch(Command, (Output->Width + 7) / 8, (Output->Height + 7) / 8, 1);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 3);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
         }
 
-        // (7) HDR to the TAA resolve (the jittered samples, read back with the
+        // (8) the forward alpha pass of the blended draws. Nothing blended
+        // was queued: the pass is skipped entirely and the layouts stay as
+        // the lighting pass left them. Otherwise the HDR target becomes a
+        // blendable color attachment (loaded, not cleared) and the depth is
+        // handed over read only: the blended surfaces test against the
+        // G-buffer's depth but never write it. The draws run back to front
+        // (an insertion sort by the view depth of the model translation: far
+        // surfaces blend first, near ones land on top).
+        if (ContainerArray_GetCount(Output->ForwardDraws) > 0)
+        {
+                RendererForwardDraw* ForwardDraws = (RendererForwardDraw*)ContainerArray_GetBuffer(Output->ForwardDraws);
+                U32 ForwardCount = ContainerArray_GetCount(Output->ForwardDraws);
+                const RendererDraw* Draws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                U32 I;
+                U32 J;
+                U32 BoundVariant = (U32)-1;
+                VkImageMemoryBarrier2 HandoffBarriers[2];
+
+                for (I = 1; I < ForwardCount; ++I) // far to near: descending view depth
+                {
+                        RendererForwardDraw Key = ForwardDraws[I];
+
+                        for (J = I; J > 0 && ForwardDraws[J - 1].Depth < Key.Depth; --J)
+                        {
+                                ForwardDraws[J] = ForwardDraws[J - 1];
+                        }
+                        ForwardDraws[J] = Key;
+                }
+
+                memset(HandoffBarriers, 0, sizeof(HandoffBarriers));
+                HandoffBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                HandoffBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                HandoffBarriers[0].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                HandoffBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                HandoffBarriers[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                HandoffBarriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                HandoffBarriers[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                HandoffBarriers[0].image = Output->Hdr.Image;
+                HandoffBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                HandoffBarriers[0].subresourceRange.levelCount = 1;
+                HandoffBarriers[0].subresourceRange.layerCount = 1;
+                HandoffBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                HandoffBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                HandoffBarriers[1].srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                HandoffBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                HandoffBarriers[1].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                HandoffBarriers[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                HandoffBarriers[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+                HandoffBarriers[1].image = Output->Depth.Image;
+                HandoffBarriers[1].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect();
+                HandoffBarriers[1].subresourceRange.levelCount = 1;
+                HandoffBarriers[1].subresourceRange.layerCount = 1;
+                memset(&Dependency, 0, sizeof(Dependency));
+                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dependency.imageMemoryBarrierCount = 2;
+                Dependency.pImageMemoryBarriers = HandoffBarriers;
+                Vk.CmdPipelineBarrier2(Command, &Dependency);
+
+                memset(&ColorAttachments[0], 0, sizeof(ColorAttachments[0]));
+                ColorAttachments[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                ColorAttachments[0].imageView = Output->Hdr.View;
+                ColorAttachments[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                ColorAttachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; // the deferred result blends in
+                ColorAttachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                memset(&DepthAttachment, 0, sizeof(DepthAttachment));
+                DepthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                DepthAttachment.imageView = Output->Depth.View;
+                DepthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+                DepthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; // test against the G-buffer's depth
+                DepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                memset(&RenderingInfo, 0, sizeof(RenderingInfo));
+                RenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                RenderingInfo.renderArea.extent.width = Output->Width;
+                RenderingInfo.renderArea.extent.height = Output->Height;
+                RenderingInfo.layerCount = 1;
+                RenderingInfo.colorAttachmentCount = 1;
+                RenderingInfo.pColorAttachments = ColorAttachments;
+                RenderingInfo.pDepthAttachment = &DepthAttachment;
+                Vk.CmdBeginRendering(Command, &RenderingInfo);
+                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
+                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 1, 1, &Output->ForwardSets[Output->FrameIndex], 0, NULL);
+                for (I = 0; I < ForwardCount; ++I)
+                {
+                        const RendererDraw* Draw = &Draws[ForwardDraws[I].DrawIndex];
+                        const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
+                        F32 PushConstants[60]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms
+                        VkDeviceSize Offset = 0;
+
+                        if (Mesh == NULL)
+                        {
+                                continue; // the handle went stale between the queue and the record
+                        }
+                        if (Mesh->ForwardVariant == (U32)-1)
+                        {
+                                continue; // a blended flag without a forward variant (a stale flag combination): skip the draw
+                        }
+                        if (Mesh->ForwardVariant != BoundVariant)
+                        {
+                                Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelines[Mesh->ForwardVariant]);
+                                BoundVariant = Mesh->ForwardVariant;
+                        }
+                        memcpy(PushConstants, Draw->Model, sizeof(F32) * 16);
+                        PushConstants[16] = Mesh->BaseColor[0];
+                        PushConstants[17] = Mesh->BaseColor[1];
+                        PushConstants[18] = Mesh->BaseColor[2];
+                        PushConstants[19] = Mesh->Alpha; // the blend source alpha
+                        PushConstants[20] = Mesh->Roughness;
+                        PushConstants[21] = Mesh->Metallic;
+                        PushConstants[22] = Mesh->NormalScale;
+                        PushConstants[23] = Mesh->AlphaCutoff;
+                        PushConstants[24] = Mesh->Emissive[0];
+                        PushConstants[25] = Mesh->Emissive[1];
+                        PushConstants[26] = Mesh->Emissive[2];
+                        PushConstants[27] = Mesh->EmissiveStrength;
+                        memcpy(&PushConstants[28], Mesh->UvTransforms, sizeof(Mesh->UvTransforms));
+                        Vk.CmdPushConstants(Command, Output->ForwardPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 60, PushConstants);
+                        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 2, 1, &Mesh->MaterialSet, 0, NULL);
+                        Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
+                        Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
+                        Vk.CmdDrawIndexed(Command, Mesh->IndexCount, 1, 0, 0, 0);
+                }
+                Vk.CmdEndRendering(Command);
+                if (Output->TimestampPool != VK_NULL_HANDLE)
+                {
+                        Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+                }
+
+                // back to the layouts the resolve pass expects (the same state
+                // the frame would be in without a forward pass)
+                memset(HandoffBarriers, 0, sizeof(HandoffBarriers));
+                HandoffBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                HandoffBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                HandoffBarriers[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                HandoffBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                HandoffBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                HandoffBarriers[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                HandoffBarriers[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                HandoffBarriers[0].image = Output->Hdr.Image;
+                HandoffBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                HandoffBarriers[0].subresourceRange.levelCount = 1;
+                HandoffBarriers[0].subresourceRange.layerCount = 1;
+                HandoffBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                HandoffBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                HandoffBarriers[1].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                HandoffBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                HandoffBarriers[1].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                HandoffBarriers[1].oldLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+                HandoffBarriers[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                HandoffBarriers[1].image = Output->Depth.Image;
+                HandoffBarriers[1].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect();
+                HandoffBarriers[1].subresourceRange.levelCount = 1;
+                HandoffBarriers[1].subresourceRange.layerCount = 1;
+                memset(&Dependency, 0, sizeof(Dependency));
+                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dependency.imageMemoryBarrierCount = 2;
+                Dependency.pImageMemoryBarriers = HandoffBarriers;
+                Vk.CmdPipelineBarrier2(Command, &Dependency);
+        }
+
+        else if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                // no blended draws this frame: the timestamp still lands so
+                // the pass's span reads as zero (an unwritten query would
+                // corrupt the following deltas)
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+        }
+
+        // (9) HDR to the TAA resolve (the jittered samples, read back with the
         // matching jittered InvProj so the reconstructed view position is
         // exact)
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
@@ -875,7 +1409,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (8) temporal antialiasing resolve: blends the reprojected history
+        // (10) temporal antialiasing resolve: blends the reprojected history
         // into the current HDR image (a copy while the antialiasing is off or
         // the history is invalid)
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipeline);
@@ -885,10 +1419,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 4);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
         }
 
-        // (9) the resolved image to the composition pass
+        // (11) the resolved image to the composition pass
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -991,7 +1525,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 7);
         }
 
         // (12) hand the swapchain image to the presentation engine

@@ -42,6 +42,8 @@
     <ClInclude Include="Containers\Containers.h" />
     <ClInclude Include="Renderer\Renderer.h" />
     <ClInclude Include="Renderer\RendererInternal.h" />
+    <ClInclude Include="Gi\Gi.h" />
+    <ClInclude Include="Gi\GiClip.h" />
     <ClInclude Include="Shaders\Shaders.h" />
     <ClInclude Include="Shaders\ShadersGenerated.h" />
     <ClInclude Include="Shaders\ShadersGeneratedData.h" />
@@ -249,6 +251,9 @@
     <None Include="Shaders\Shaders.json" />
     <None Include="Shaders\Source\GBuffer.vert" />
     <None Include="Shaders\Source\GBuffer.frag" />
+    <None Include="Shaders\Source\Forward.frag" />
+    <None Include="Shaders\Source\Shadow.vert" />
+    <None Include="Shaders\Source\Shadow.frag" />
     <None Include="Shaders\Source\ClusterBinning.comp" />
     <None Include="Shaders\Source\Lighting.comp" />
     <None Include="Shaders\Source\Taa.comp" />
@@ -297,6 +302,7 @@
     <ClCompile Include="Renderer\RendererPipeline.c" />
     <ClCompile Include="Renderer\RendererCluster.c" />
     <ClCompile Include="Renderer\RendererFrame.c" />
+    <ClCompile Include="Gi\Gi.c" />
     <ClCompile Include="Shaders\Shaders.c" />
     <ClCompile Include="ThirdParty\Miniz\miniz.c" />
   </ItemGroup>

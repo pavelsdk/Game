@@ -2,11 +2,14 @@
 
 // Clustered deferred lighting: one invocation per pixel, reconstructs the
 // view position from depth, evaluates the lights of the pixel's cluster
-// (GGX + Lambert) plus the sun, and writes the HDR color. The point light
-// falloff follows KHR_lights_punctual: the intensity is candela, the energy
-// falls off with the squared distance and a quartic window fades the light
-// to zero at its range (the units and falloff of Blender's point lights, so
-// a scene lit in Blender renders with comparable brightness).
+// (GGX + Lambert) plus the sun, adds the G-buffer's emission and writes the
+// HDR color. The point light falloff follows KHR_lights_punctual: the
+// intensity is candela, the energy falls off with the squared distance and a
+// quartic window fades the light to zero at its range (the units and
+// falloff of Blender's point lights, so a scene lit in Blender renders
+// with comparable brightness). The emission (Blender's Emission with its
+// strength) adds after the lights, before the exposure and the tone map,
+// so a colored lamp mesh glows its authored color.
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -26,6 +29,11 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 Reproject; // view space to the previous frame's unjittered clip space
         vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
         vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
+        mat4 ShadowViewProj[4]; // view space -> cascade light clip (the sun shadow cascades)
+        vec4 ShadowSplit; // view-space far distance of each cascade
+        vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
+        vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
 } Frame;
 
 struct Light
@@ -37,6 +45,7 @@ struct Light
 layout(set = 1, binding = 0) uniform sampler2D GAlbedo;
 layout(set = 1, binding = 1) uniform sampler2D GNormal;
 layout(set = 1, binding = 2) uniform sampler2D GDepth;
+layout(set = 1, binding = 6) uniform sampler2D GEmissive; // emission color * strength (HDR)
 layout(std430, set = 1, binding = 3) readonly buffer LightsBuffer
 {
         Light LightsData[];
@@ -136,6 +145,7 @@ void main()
                                 ColorIntensity.rgb * ColorIntensity.w * Attenuation);
                 }
         }
+        Color += texelFetch(GEmissive, Pixel, 0).rgb; // emission adds after the lights
         Color *= Frame.Params.y; // exposure
         imageStore(HdrImage, Pixel, vec4(Color, 1.0));
 }

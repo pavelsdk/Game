@@ -7,6 +7,7 @@
 #if DEVTOOLS_COMPILED
 
 #include "../Kernel/IO/IO.h"
+#include "../Kernel/Gi/Gi.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -15,7 +16,8 @@ enum
 {
         DevToolsKeyToggle = 0x70, // F1
         DevToolsKeyVsync = 0x56, // V
-        DevToolsKeyAntiAliasing = 0x54 // T
+        DevToolsKeyAntiAliasing = 0x54, // T
+        DevToolsKeyShadows = 0x53 // S
 };
 
 typedef struct DevToolsState
@@ -23,6 +25,7 @@ typedef struct DevToolsState
         Bool Active;
         Bool Vsync; // the launcher creates outputs with vsync on
         Bool AntiAliasing; // the launcher creates outputs with TAA on
+        Bool Shadows; // the launcher creates outputs with the sun cascades on
         F32 StatsSeconds;
 } DevToolsState;
 
@@ -43,6 +46,7 @@ void DevTools_Reset()
         memset(&GlobalDevTools, 0, sizeof(GlobalDevTools));
         GlobalDevTools.Vsync = true;
         GlobalDevTools.AntiAliasing = true;
+        GlobalDevTools.Shadows = true;
 }
 
 void DevTools_Update(const DevToolsFrame* Frame)
@@ -76,6 +80,12 @@ void DevTools_Update(const DevToolsFrame* Frame)
                 RendererOutput_SetAntiAliasing(Frame->Output, GlobalDevTools.AntiAliasing);
                 printf("temporal antialiasing %s\n", GlobalDevTools.AntiAliasing ? "on (jitter + history resolve)" : "off (the resolve copies)");
         }
+        if (Io_IsKeyPressed(DevToolsKeyShadows))
+        {
+                GlobalDevTools.Shadows = !GlobalDevTools.Shadows;
+                RendererOutput_SetShadows(Frame->Output, GlobalDevTools.Shadows);
+                printf("sun shadow cascades %s\n", GlobalDevTools.Shadows ? "on (4 cascades, pcf)" : "off");
+        }
 
         GlobalDevTools.StatsSeconds += Frame->DeltaSeconds;
         if (GlobalDevTools.StatsSeconds >= 1.0f)
@@ -85,11 +95,20 @@ void DevTools_Update(const DevToolsFrame* Frame)
                 {
                         const Player* P = Frame->Player;
 
-                        printf("frame %llu: cpu %.2f ms (avg %.2f, fence wait %.2f, acquire wait %.2f), gpu %.2f ms (avg %.2f): gbuffer %.2f, binning %.2f, lighting %.2f, taa %.2f, composition %.2f; pos %.1f %.1f %.1f, yaw %.0f deg, pitch %.0f deg, speed %.1f; %u draws, %u lights, %u clusters %ux%u\n",
-                                (unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.SmoothedCpuFrameMs,
-                                Stats.LastCpuFenceWaitMs, Stats.LastCpuAcquireWaitMs,
-                                Stats.LastGpuFrameMs, Stats.SmoothedGpuFrameMs, Stats.GpuGBufferMs, Stats.GpuBinningMs,
-                                Stats.GpuLightingMs, Stats.GpuTaaMs, Stats.GpuCompositionMs,
+                        {
+                                GiStats Gi;
+
+                                Gi_GetStats(&Gi); // the GI foundation: the pending slab work of the clip ladder
+                                printf("frame %llu: cpu %.2f ms (avg %.2f, fence wait %.2f, acquire wait %.2f), gpu %.2f ms (avg %.2f): shadows %.2f, gbuffer %.2f, binning %.2f, lighting %.2f, forward %.2f, taa %.2f, composition %.2f; pos %.1f %.1f %.1f, yaw %.0f deg, pitch %.0f deg, speed %.1f; %u draws, %u lights, %u clusters %ux%u; gi %u refills, %u invalidations%s\n",
+                                        (unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.SmoothedCpuFrameMs,
+                                        Stats.LastCpuFenceWaitMs, Stats.LastCpuAcquireWaitMs,
+                                        Stats.LastGpuFrameMs, Stats.SmoothedGpuFrameMs, Stats.GpuShadowsMs, Stats.GpuGBufferMs, Stats.GpuBinningMs,
+                                        Stats.GpuLightingMs, Stats.GpuForwardMs, Stats.GpuTaaMs, Stats.GpuCompositionMs,
+                                        P->Position[0], P->Position[1], P->Position[2],
+                                        P->Yaw * 57.2957795f, P->Pitch * 57.2957795f, P->Speed,
+                                        Stats.DrawCalls, Stats.LightCount, Stats.ClusterCount, Stats.Width, Stats.Height,
+                                        Gi.PendingRefills, Gi.PendingInvalidations, Gi.FullyInvalidated ? ", full invalidation pending" : "");
+                        }
                                 P->Position[0], P->Position[1], P->Position[2],
                                 P->Yaw * 57.2957795f, P->Pitch * 57.2957795f, P->Speed,
                                 Stats.DrawCalls, Stats.LightCount, Stats.ClusterCount, Stats.Width, Stats.Height);

@@ -18,11 +18,15 @@
                         like the Client ladder does - the game loop drains every
                         completion before the ladder unwinds).
         - Gltf_Load runs everything on the calling (main) thread and blocks;
-                        create scenes at load time. Gltf_LoadAsync never blocks the
-                        pool: a worker parses and decodes, the image decodes fan out
-                        over the jobs pool, and the GPU objects are created in a
-                        completion on the main thread (the renderer is main thread
-                        only), which then runs the caller's Complete callback.
+                        create scenes at load time. Gltf_LoadAsync never blocks
+                        the pool: a worker parses and pre-scans, then the image
+                        decodes and uploads stream in small chained batches
+                        over the jobs pool (at most a handful of decode buffers
+                        alive at once, whatever the scene's image count), the
+                        GPU objects are created on the main thread in the
+                        batch completions (the renderer is main thread only),
+                        and the last completion runs the assembly, which then
+                        runs the caller's Complete callback.
         - A scene owns everything it created: renderer meshes, texture and
                         material references. GltfScene_Destroy releases all of it
                         (through the renderer's deferred delete, no device stall);
@@ -63,14 +67,18 @@
                         exactly as before.
         - Materials: the exporter's metallic-roughness output fills the
                         MaterialParams record (see Materials.h for the Blender field
-                        mapping). KHR_emissive_strength is honored;
+                        mapping). KHR_emissive_strength is honored: the emission
+                        (factor, texture and strength) rides the G-buffer's HDR
+                        emission channel and the lighting pass adds it after the
+                        lights, so a colored lamp mesh glows its color;
                         KHR_materials_pbrSpecularGlossiness converts approximately
                         (metallic 0, roughness 1 - glossiness); the other
                         KHR material extensions (clearcoat, transmission, volume,
                         sheen, ior, iridescence, anisotropy, dispersion) are not
                         applied by the current deferred pipeline and are dropped.
-                        Alpha blend materials render as opaque until the forward
-                        pass lands.
+                        Alpha blend materials render through the forward alpha
+                        pass after the deferred lights (sorted back to front,
+                        blended into the HDR target).
                         Blender shading graph: glTF has no Mix node, so only the
                         configurations Blender's exporter can express survive the
                         export and all of those load here - a constant color mix
@@ -86,9 +94,17 @@
                         files next to the .gltf and from data: URIs, decode through
                         the Textures module (content addressed, so the same image in
                         many materials uploads once) and publish on the renderer
-                        with mipmaps. The base color and emission images decode
-                        sRGB, the normal and metallic-roughness images stay
-                        Non-Color, exactly like the exporter's color space tags.
+                        with mipmaps. Every (color space role, sampler) pair a
+                        material view uses on an image uploads once in the
+                        streaming batches, so the decode buffers alive at once
+                        stay bounded by the batch size and the same pixels with
+                        another sampler or role upload as their own texture. The
+                        base color and emission images decode sRGB, the normal
+                        and metallic-roughness images stay Non-Color, exactly
+                        like the exporter's color space tags. The Mapping node
+                        (KHR_texture_transform: Offset / Rotation / Scale, per
+                        texture slot) rides the material records into the
+                        per-slot uv matrices the shaders apply.
         - Scenes and nodes: the file's default scene loads unless SceneIndex
                         picks another. Node transforms bake into the instances (world
                         matrices, column major, translation in elements 12..14 - the
@@ -113,7 +129,7 @@
                         has no cone yet) and the first directional light becomes
                         the sun (direction from the node transform, color scaled
                         by the intensity). The glTF range maps to the light radius
-                        (10 when the file gives none); overflows past
+                        (100 when the file gives none); overflows past
                         RENDERER_MAX_LIGHTS are dropped like the renderer does.
         - The parse tree and the image bytes live in the module's gp with the
                         Assets tag, so a leak surfaces in the memory report. cgltf's
@@ -177,7 +193,7 @@ typedef struct GltfSceneStats
 typedef struct GltfParams
 {
         STR Name; // optional, copied into memory reports ("gltf" when NULL)
-        ISize LargeArenaSize; // optional, the gp buddy arena of the load buffers (source files, geometry), 0 -> 512 MiB, (ISize)-1 disables the large path
+        ISize LargeArenaSize; // optional, the gp buddy arena of the load buffers (source files, geometry), 0 -> 1 GiB, (ISize)-1 disables the large path
 } GltfParams;
 
 /* Create the module's internal gp allocator and containers. Returns false

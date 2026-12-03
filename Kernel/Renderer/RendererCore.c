@@ -214,6 +214,14 @@ static Bool RendererCore_PickPhysicalDevice()
                 GlobalRenderer.PhysicalDevice = Devices[I];
                 GlobalRenderer.TimestampsSupported = GlobalRenderer.TimestampValidBits != 0;
                 GlobalRenderer.TimestampPeriod = (F32)Properties.limits.timestampPeriod;
+                // the material push constant block is 240 bytes (model matrix,
+                // factors and the four Mapping node uv transforms): the
+                // Vulkan minimum of 128 does not carry it
+                if (Properties.limits.maxPushConstantsSize < 240)
+                {
+                        RendererCore_RejectAdapter(Properties.deviceName, "supports fewer than 240 bytes of push constants");
+                        continue;
+                }
                 if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         || !RendererCore_FormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                 {
@@ -222,11 +230,23 @@ static Bool RendererCore_PickPhysicalDevice()
                 }
                 GlobalRenderer.AlbedoFormat = VK_FORMAT_R8G8B8A8_UNORM;
                 GlobalRenderer.NormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+                GlobalRenderer.EmissiveFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // the same rgba16f the HDR path uses (no storage bit needed)
                 GlobalRenderer.DepthFormat = RendererCore_FormatSupported(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                         ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D24_UNORM_S8_UINT;
                 if (!RendererCore_FormatSupported(GlobalRenderer.DepthFormat, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
                 {
                         RendererCore_RejectAdapter(Properties.deviceName, "no usable depth format");
+                        continue;
+                }
+                // the sun shadow cascades prefer the float depth (the large
+                // distant boxes would quantize badly in D16 / D24)
+                GlobalRenderer.ShadowFormat = RendererCore_FormatSupported(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+                        ? VK_FORMAT_D32_SFLOAT
+                        : RendererCore_FormatSupported(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+                        ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D16_UNORM;
+                if (!RendererCore_FormatSupported(GlobalRenderer.ShadowFormat, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+                {
+                        RendererCore_RejectAdapter(Properties.deviceName, "no usable shadow depth format");
                         continue;
                 }
                 Utils_CopyString(GlobalRenderer.Adapter.Name, Properties.deviceName, (ISize)sizeof(GlobalRenderer.Adapter.Name));
@@ -685,6 +705,7 @@ Bool Renderer_Initialize(const RendererParams* Params)
                         || !RendererPipeline_AllocateMaterialSet(&GlobalRenderer.DefaultMaterialSet, &DefaultSetPool,
                                 (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultWhiteTexture),
                                 (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultNormalTexture),
+                                (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultWhiteTexture),
                                 (const RendererTexture*)HandlePool_Resolve(GlobalRenderer.TexturePool, GlobalRenderer.DefaultWhiteTexture)))
                 {
                         RendererCore_SetError("the fallback material textures could not be created");

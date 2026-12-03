@@ -268,3 +268,27 @@ void Gi_SetQuality(F32 Quality);
 4. Exposure handling: trace in pre-exposed units or in absolute radiance?
 5. Confirm HLSL through DXC as the shader language.
 6. Should hardware ray tracing be a planned later option?
+
+## 16. Implementation status
+
+The foundation landed in the Kernel as the Gi module (`Kernel/Gi`):
+
+- The clip ladder state, the quality settings and the invalidation queue
+  behind the C API of section 11 (Gi_Initialize / Gi_BeginFrame /
+  Gi_SetQuality / Gi_InvalidateBox / Gi_InvalidateAll / snapshots).
+- The pure toroidal clipmap math in `GiClip.h` (voxel ladders, origin
+  snapping, the nested coverage invariant, wrapped texel addressing, the
+  refill boxes of a scrolled clip), unit tested by the GiTests project
+  (Kernel/ThirdParty/Utest).
+- Open question 5 is answered by the engine's established pipeline: GLSL
+  compiled by glslc (BuildShaders.bat), the same as the rest of the
+  renderer. DXC stays a possible later switch.
+- The GPU passes (M0 prerequisites through M5) are not implemented yet:
+  Gi_BeginFrame currently settles the CPU-side state of the frame; the
+  passes will record through the renderer's command buffers as they land.
+- The "shadow term readable from compute" prerequisite of section 4
+  landed: the renderer shades the sun through four cascaded shadow maps
+  (fitted, texel-snapped orthographic boxes, PCF with a normal offset and
+  a penumbra scaled by Blender's Sun Angle), sampled by the deferred
+  lighting compute and the forward pass alike - the surface cache
+  relighting of section 7 will read the same map.

@@ -11,6 +11,7 @@
 #include "../Kernel/Threading/Threading.h"
 #include "../Kernel/Jobs/Jobs.h"
 #include "../Kernel/Renderer/Renderer.h"
+#include "../Kernel/Gi/Gi.h"
 #include "../Kernel/Textures/Textures.h"
 #include "../Kernel/Materials/Materials.h"
 #include "../Kernel/Gltf/Gltf.h"
@@ -36,6 +37,7 @@ typedef struct ClientSettings
         U32 RendererDebug; // Renderer section: validation layer and debug messenger
         U32 FramesInFlight; // swapchain frame slots
         U32 AntiAliasing; // temporal antialiasing (subpixel jitter + history resolve)
+        U32 Shadows; // the sun shadow cascades
 } ClientSettings;
 
 static ClientSettings ClientVideo;
@@ -46,6 +48,7 @@ static TexturesParams ClientTexturesArguments;
 static MaterialsParams ClientMaterialsArguments;
 static GltfParams ClientGltfArguments;
 static ScenesParams ClientScenesArguments;
+static GiParams ClientGiArguments;
 static C8 ClientAssetsPath[512];
 
 static void ClientRegisterSettings()
@@ -57,6 +60,7 @@ static void ClientRegisterSettings()
         ClientVideo.RendererDebug = Settings_RegisterBool("Renderer", "Debug", true);
         ClientVideo.FramesInFlight = Settings_RegisterInt("Renderer", "FramesInFlight", CLIENT_FRAMES_IN_FLIGHT_DEFAULT);
         ClientVideo.AntiAliasing = Settings_RegisterBool("Renderer", "AntiAliasing", true);
+        ClientVideo.Shadows = Settings_RegisterBool("Renderer", "Shadows", true);
 }
 
 // Full path of a game root sub path; a missing executable directory keeps
@@ -147,6 +151,7 @@ static void ClientShutdown(UiWindow* Window, RendererOutput* Output)
         Gltf_Shutdown(); // destroys every scene and pending load before its modules go away
         Materials_Shutdown();
         Textures_Shutdown();
+        Gi_Shutdown(); // the clip state goes before the renderer it will record through
         Renderer_Shutdown();
         Ui_Shutdown();
         Shaders_Shutdown();
@@ -187,7 +192,7 @@ int main()
         Bool Running = true;
 
         memset(&MemoryParams, 0, sizeof(MemoryParams));
-        MemoryParams.ReserveBytes = (ISize)8 << 30; // the content pipeline arenas are 512 MiB each; the reservation is address space only, pages commit on use
+        MemoryParams.ReserveBytes = (ISize)8 << 30; // the content pipeline arenas are 1 GiB each; the reservation is address space only, pages commit on use
         if (!Memory_Initialize(&MemoryParams))
         {
                 printf("memory module failed to initialize\n");
@@ -293,6 +298,14 @@ int main()
         Renderer_GetAdapter(&Adapter);
         Logging_Write(LoggingLevelInfo, LoggingCategoryRenderer, "renderer adapter: %s", Adapter.Name);
         Crash_Mark("renderer module initialized");
+        memset(&ClientGiArguments, 0, sizeof(ClientGiArguments));
+        if (!Gi_Initialize(&ClientGiArguments)) // the defaults of the design document: 5 SDF clips, 128 texels, 0.15 m voxels, quality 1
+        {
+                Logging_Write(LoggingLevelError, LoggingCategoryRenderer, "gi module failed to initialize");
+                ClientShutdown(NULL, NULL);
+                return 1;
+        }
+        Crash_Mark("gi module initialized");
         memset(&ClientTexturesArguments, 0, sizeof(ClientTexturesArguments));
         if (!Textures_Initialize(&ClientTexturesArguments))
         {
@@ -364,6 +377,7 @@ int main()
         OutputParams.FramesInFlight = (U32)Settings_GetInt(ClientVideo.FramesInFlight); // the renderer clamps it into [1, RENDERER_MAX_FRAMES]
         OutputParams.Vsync = Settings_GetBool(ClientVideo.WindowVsync);
         OutputParams.AntiAliasing = Settings_GetBool(ClientVideo.AntiAliasing); // the TAA resolve runs either way, this toggles jitter + history
+        OutputParams.Shadows = Settings_GetBool(ClientVideo.Shadows); // the sun shadow cascades (F1 dev tools toggles them at runtime)
         Output = RendererOutput_Create(&OutputParams);
         if (Output == NULL)
         {

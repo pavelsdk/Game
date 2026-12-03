@@ -25,6 +25,11 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 Reproject; // view space to the previous frame's unjittered clip space
         vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
         vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
+        mat4 ShadowViewProj[4]; // view space -> cascade light clip (the sun shadow cascades)
+        vec4 ShadowSplit; // view-space far distance of each cascade
+        vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
+        vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
 } Frame;
 
 layout(push_constant) uniform PushData
@@ -32,6 +37,8 @@ layout(push_constant) uniform PushData
         mat4 Model;
         vec4 BaseColor;
         vec4 MaterialParams; // x: roughness, y: metallic, z: normal scale, w: alpha cutoff
+        vec4 Emissive; // rgb emission color, w emission strength (the fragment stage writes the emissive target)
+        vec4 UvTransforms[8]; // the Mapping node (KHR_texture_transform) affine uv matrix per texture slot: two vec4s each, (a, b, offset.x, 0) and (c, d, offset.y, 0)
 } Push;
 
 layout(location = 0) in vec3 InPosition;

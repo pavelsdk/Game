@@ -98,7 +98,10 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
         return RendererMemory_CreateImageMips(Out, Width, Height, 1, Format, Usage, Aspect);
 }
 
-Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
+/* The image creation every shape funnels through: ArrayLayers > 1 builds a
+ * 2D array with a whole-array 2D_ARRAY view (the caller creates per-layer
+ * views itself when it needs them, like the shadow cascades). */
+static Bool RendererMemory_CreateImageEx(RendererImage* Out, U32 Width, U32 Height, U32 ArrayLayers, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect, VkImageViewType ViewType)
 {
         VkImageCreateInfo ImageInfo;
         VkMemoryRequirements Requirements;
@@ -107,7 +110,7 @@ Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U
         VkResult Result;
         U32 MemoryType;
 
-        if (!GlobalRenderer.Initialized || Out == NULL || Width == 0 || Height == 0 || MipLevels == 0)
+        if (!GlobalRenderer.Initialized || Out == NULL || Width == 0 || Height == 0 || ArrayLayers == 0 || MipLevels == 0)
         {
                 return false;
         }
@@ -121,7 +124,7 @@ Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U
         ImageInfo.extent.height = Height;
         ImageInfo.extent.depth = 1;
         ImageInfo.mipLevels = MipLevels;
-        ImageInfo.arrayLayers = 1;
+        ImageInfo.arrayLayers = ArrayLayers;
         ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         ImageInfo.usage = Usage;
@@ -164,11 +167,11 @@ Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U
         memset(&ViewInfo, 0, sizeof(ViewInfo));
         ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ViewInfo.image = Out->Image;
-        ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ViewInfo.viewType = ViewType;
         ViewInfo.format = Format;
         ViewInfo.subresourceRange.aspectMask = Aspect;
         ViewInfo.subresourceRange.levelCount = MipLevels;
-        ViewInfo.subresourceRange.layerCount = 1;
+        ViewInfo.subresourceRange.layerCount = ArrayLayers;
         Result = Vk.CreateImageView(GlobalRenderer.Device, &ViewInfo, NULL, &Out->View);
         if (Result != VK_SUCCESS)
         {
@@ -182,6 +185,16 @@ Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U
         Out->Height = Height;
         Out->MipLevels = MipLevels;
         return true;
+}
+
+Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
+{
+        return RendererMemory_CreateImageEx(Out, Width, Height, 1, MipLevels, Format, Usage, Aspect, VK_IMAGE_VIEW_TYPE_2D);
+}
+
+Bool RendererMemory_CreateImageArray(RendererImage* Out, U32 Width, U32 Height, U32 ArrayLayers, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
+{
+        return RendererMemory_CreateImageEx(Out, Width, Height, ArrayLayers, 1, Format, Usage, Aspect, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
 }
 
 void RendererMemory_DestroyImage(RendererImage* Image)
@@ -876,10 +889,13 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         const RendererTexture* AlbedoTexture;
         const RendererTexture* NormalTexture;
         const RendererTexture* MetallicRoughnessTexture;
+        const RendererTexture* EmissiveTexture;
         VkDeviceSize VertexSize;
         VkDeviceSize IndexSize;
         ShaderFlags Flags;
         U32 GBufferVariant;
+        U32 ForwardVariant;
+        U32 ShadowVariant;
         Bool Textured;
 
         if (!GlobalRenderer.Initialized || Params == NULL
@@ -893,13 +909,15 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         AlbedoTexture = RendererMemory_ResolveTextureOr(Params->BaseColorTexture, GlobalRenderer.DefaultWhiteTexture);
         MetallicRoughnessTexture = RendererMemory_ResolveTextureOr(Params->MetallicRoughnessTexture, GlobalRenderer.DefaultWhiteTexture);
         NormalTexture = RendererMemory_ResolveTextureOr(Params->NormalTexture, GlobalRenderer.DefaultNormalTexture);
-        if (AlbedoTexture == NULL || NormalTexture == NULL || MetallicRoughnessTexture == NULL)
+        EmissiveTexture = RendererMemory_ResolveTextureOr(Params->EmissiveTexture, GlobalRenderer.DefaultWhiteTexture); // white: the emission stays the factor color
+        if (AlbedoTexture == NULL || NormalTexture == NULL || MetallicRoughnessTexture == NULL || EmissiveTexture == NULL)
         {
                 return RENDERER_MESH_INVALID; // the module defaults are missing (early initialization): no textured mesh yet
         }
         Textured = Params->BaseColorTexture != RENDERER_TEXTURE_INVALID
                 || Params->NormalTexture != RENDERER_TEXTURE_INVALID
-                || Params->MetallicRoughnessTexture != RENDERER_TEXTURE_INVALID;
+                || Params->MetallicRoughnessTexture != RENDERER_TEXTURE_INVALID
+                || Params->EmissiveTexture != RENDERER_TEXTURE_INVALID;
         Flags = Params->Flags;
         if (Textured)
         {
@@ -913,6 +931,37 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         if (GBufferVariant == (U32)-1)
         {
                 return RENDERER_MESH_INVALID; // the masked flags match no compiled G-buffer variant
+        }
+        ForwardVariant = (U32)-1;
+        if ((Flags & ShaderFlagAlphaBlend) != 0) // the blended materials render forward, after the deferred lights
+        {
+                ForwardVariant = Shaders_ResolveVariantIndex(ShaderForward, Flags);
+                if (ForwardVariant == (U32)-1)
+                {
+                        return RENDERER_MESH_INVALID; // the masked flags match no compiled forward variant
+                }
+        }
+        // every opaque and cutout mesh casts a shadow (the cutout through its
+        // alpha tested shadow variant: Blender's Alpha Hashed foliage punches
+        // holes); blended glass does not. An untextured cutout casts solid:
+        // its alpha is one number for the whole surface (the record drops the
+        // draw when it fails the cutoff), and the shadow shader's cutout
+        // variants sample the base color texture
+        {
+                // only the alpha tested cutout variants sample the base color:
+                // a solid shadow needs neither the texture nor the cutout
+                ShaderFlags ShadowFlags = Flags;
+
+                if (!Textured || (Flags & ShaderFlagAlphaTest) == 0)
+                {
+                        ShadowFlags &= ~(ShaderFlagTextures | ShaderFlagAlphaTest);
+                }
+                ShadowVariant = (ShadowFlags & ShaderFlagAlphaBlend) != 0 ? (U32)-1
+                        : Shaders_ResolveVariantIndex(ShaderShadow, ShadowFlags);
+                if ((ShadowFlags & ShaderFlagAlphaBlend) == 0 && ShadowVariant == (U32)-1)
+                {
+                        return RENDERER_MESH_INVALID; // the masked flags match no compiled shadow variant
+                }
         }
         Mesh = (RendererMesh*)HandlePool_Acquire(GlobalRenderer.MeshPool, &Handle);
         if (Mesh == NULL)
@@ -953,7 +1002,7 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         // shares the module default set (never freed individually)
         if (Textured)
         {
-                if (!RendererPipeline_AllocateMaterialSet(&Mesh->MaterialSet, &Mesh->MaterialSetPool, AlbedoTexture, NormalTexture, MetallicRoughnessTexture))
+                if (!RendererPipeline_AllocateMaterialSet(&Mesh->MaterialSet, &Mesh->MaterialSetPool, AlbedoTexture, NormalTexture, MetallicRoughnessTexture, EmissiveTexture))
                 {
                         RendererMemory_DestroyBuffer(&Mesh->IndexBuffer);
                         RendererMemory_DestroyBuffer(&Mesh->VertexBuffer);
@@ -981,14 +1030,50 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         }
         Mesh->Roughness = Params->Roughness <= 0.0f ? 0.5f : (Params->Roughness > 1.0f ? 1.0f : Params->Roughness);
         Mesh->Metallic = Params->Metallic < 0.0f ? 0.0f : (Params->Metallic > 1.0f ? 1.0f : Params->Metallic);
+        // emission keeps its HDR range (a strength above 1 brightens past white
+        // before the tone map); only negatives clamp, black stays black
+        Mesh->Emissive[0] = Params->Emissive[0] > 0.0f ? Params->Emissive[0] : 0.0f;
+        Mesh->Emissive[1] = Params->Emissive[1] > 0.0f ? Params->Emissive[1] : 0.0f;
+        Mesh->Emissive[2] = Params->Emissive[2] > 0.0f ? Params->Emissive[2] : 0.0f;
+        Mesh->EmissiveStrength = Params->EmissiveStrength <= 0.0f ? 1.0f : Params->EmissiveStrength;
         Mesh->Alpha = Params->Alpha <= 0.0f ? 1.0f : (Params->Alpha > 1.0f ? 1.0f : Params->Alpha);
         Mesh->NormalScale = Params->NormalScale <= 0.0f ? 1.0f : (Params->NormalScale > 16.0f ? 16.0f : Params->NormalScale);
         Mesh->AlphaCutoff = Params->AlphaCutoff <= 0.0f ? 0.5f : (Params->AlphaCutoff > 1.0f ? 1.0f : Params->AlphaCutoff);
         Mesh->BaseColorTexture = Params->BaseColorTexture;
         Mesh->NormalTexture = Params->NormalTexture;
         Mesh->MetallicRoughnessTexture = Params->MetallicRoughnessTexture;
+        Mesh->EmissiveTexture = Params->EmissiveTexture;
+        {
+                // the Mapping node uv transforms: an all-zero slot is identity
+                // (a missing KHR_texture_transform leaves the fields zeroed,
+                // and a zero matrix would collapse every uv to the offset)
+                U32 Slot;
+
+                for (Slot = 0; Slot < 4; ++Slot)
+                {
+                        const F32* In = Params->UvTransforms[Slot];
+
+                        if (In[0] == 0.0f && In[1] == 0.0f && In[4] == 0.0f && In[5] == 0.0f)
+                        {
+                                Mesh->UvTransforms[Slot][0] = 1.0f;
+                                Mesh->UvTransforms[Slot][1] = 0.0f;
+                                Mesh->UvTransforms[Slot][2] = 0.0f;
+                                Mesh->UvTransforms[Slot][3] = 0.0f;
+                                Mesh->UvTransforms[Slot][4] = 0.0f;
+                                Mesh->UvTransforms[Slot][5] = 1.0f;
+                                Mesh->UvTransforms[Slot][6] = 0.0f;
+                                Mesh->UvTransforms[Slot][7] = 0.0f;
+                        }
+                        else
+                        {
+                                memcpy(Mesh->UvTransforms[Slot], In, sizeof(F32) * 8);
+                        }
+                }
+        }
         Mesh->Flags = Flags;
         Mesh->GBufferVariant = GBufferVariant;
+        Mesh->ForwardVariant = ForwardVariant;
+        Mesh->ShadowVariant = ShadowVariant;
         return Handle;
 }
 

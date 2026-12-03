@@ -12,6 +12,7 @@
 #include "../Kernel/Logging/Logging.h"
 #include "../Kernel/Utils/Utils.h"
 #include "../Kernel/Scenes/Scenes.h"
+#include "../Kernel/Gi/Gi.h"
 
 #include <string.h>
 
@@ -73,6 +74,7 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->AmbientColor[1] = 0.03f;
         Environment->AmbientColor[2] = 0.04f;
         Environment->Exposure = 1.0f; // Blender's default exposure (0 EV): the tone map below matches the viewport
+        Environment->SunAngularDiameter = 0.0091829f; // Blender's default Sun Angle (0.526 degrees): the shadow penumbra of the cascades
         Environment->ToneMapping = RendererToneMapAgX; // Blender 4.x's default view transform
         DevTools_Reset();
         Scenes_RegisterLogic("StartGame", GameLogicStartGame, NULL);
@@ -121,6 +123,23 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
         SceneFrame.Output = Frame->Output;
         SceneFrame.Camera = Camera;
         Scenes_Update(&SceneFrame); // the click picking of the active scene's logic
+
+        // the GI frame entry before the render: the clip origins walk with
+        // the camera, the pending slab work settles for the passes
+        {
+                GiFrameInfo GiFrame;
+                I32 Width = 0;
+                I32 Height = 0;
+
+                UiWindow_GetFramebufferSize(Frame->Window, &Width, &Height);
+                memset(&GiFrame, 0, sizeof(GiFrame));
+                GiFrame.ViewPosition[0] = Camera.Position[0];
+                GiFrame.ViewPosition[1] = Camera.Position[1];
+                GiFrame.ViewPosition[2] = Camera.Position[2];
+                GiFrame.Width = Width > 0 ? (U32)Width : 0;
+                GiFrame.Height = Height > 0 ? (U32)Height : 0;
+                Gi_BeginFrame(&GiFrame);
+        }
 
         // the scene state: the loads complete between updates (through Jobs_RunCompletions)
         Scenes_GetInfo(&Info);

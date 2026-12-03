@@ -19,14 +19,19 @@
 #include <stdlib.h>
 #include <math.h>
 
-// Timestamps written per frame slot: frame start, after the G-buffer pass,
-// after light binning, after lighting, after the TAA resolve, after
-// composition.
-#define RENDERER_TIMESTAMP_QUERIES 6
+// Timestamps written per frame slot: frame start, after the shadow cascades,
+// after the G-buffer pass, after light binning, after lighting, after the
+// forward alpha pass, after the TAA resolve, after composition.
+#define RENDERER_TIMESTAMP_QUERIES 8
 
 // Bounded surface format enumeration; a surface with more formats than this
 // is scanned truncated (the bounded query returns VK_INCOMPLETE).
 #define RENDERER_MAX_FORMATS 16
+
+/* The sun shadow map: RENDERER_SHADOW_CASCADES array layers of
+ * RENDERER_SHADOW_SIZE square depth, one cascade per layer. */
+#define RENDERER_SHADOW_CASCADES 4
+#define RENDERER_SHADOW_SIZE 2048
 
 /* Every Vulkan command the module uses, resolved at initialization
  * (instance level via vkGetInstanceProcAddr, device level via
@@ -165,7 +170,7 @@ typedef struct RendererState
         RendererOutput* Outputs; // every live output, for deferred delete progress tracking
         HandlePool* MeshPool; // the live meshes, generational handles (a stale handle resolves to NULL)
         HandlePool* TexturePool; // the live textures, generational handles (same shape as the meshes)
-        VkDescriptorSetLayout MaterialSetLayout; // set 1 of every G-buffer pipeline: three combined image samplers, output independent
+        VkDescriptorSetLayout MaterialSetLayout; // set 1 of every G-buffer pipeline: four combined image samplers, output independent
         ContainerArray* SetPools; // VkDescriptorPool elements: the growable pool chain of the mesh material sets
         VkDescriptorSet DefaultMaterialSet; // the shared set of the untextured meshes (binds the two module defaults), never freed individually
         RendererTextureHandle DefaultWhiteTexture; // 1x1 white, the albedo / metallic-roughness fallback
@@ -173,7 +178,9 @@ typedef struct RendererState
         ContainerArray* DeferredDeletes; // RendererDeferredDelete* elements, mesh and texture resources waiting for their last frame to retire
         VkFormat AlbedoFormat; // R8G8B8A8_UNORM
         VkFormat NormalFormat; // R16G16B16A16_SFLOAT
+        VkFormat EmissiveFormat; // R16G16B16A16_SFLOAT, the HDR emission channel
         VkFormat DepthFormat; // D32_SFLOAT or D24_UNORM_S8_UINT
+        VkFormat ShadowFormat; // the sun shadow cascades: D32_SFLOAT, D24_UNORM_S8_UINT or D16_UNORM
         VkCommandPool UploadCommandPool;
         VkCommandBuffer UploadCommand;
         VkFence UploadFence;
@@ -204,6 +211,11 @@ typedef struct RendererGpuFrame
         F32 Reproject[16]; // view space to the previous frame's unjittered clip space (the TAA reprojection)
         F32 Jitter[4]; // x,y: current subpixel jitter, z,w: previous (texels; 0 without antialiasing)
         F32 TaaParams[4]; // x: history feedback (0 disables), y: history valid, z,w unused
+        F32 ShadowViewProj[RENDERER_SHADOW_CASCADES][16]; // view space to cascade light clip (cascade order)
+        F32 ShadowSplit[4]; // view-space far distance of each cascade
+        F32 ShadowTexel[4]; // world texel size of each cascade (the normal offset scale)
+        F32 ShadowKernel[4]; // PCF kernel radius of each cascade, in texels (the sun penumbra)
+        F32 ShadowParams[4]; // x: shadows on, y: normal offset strength, z,w unused
 } RendererGpuFrame;
 
 typedef struct RendererGpuLight
@@ -275,6 +287,14 @@ typedef struct RendererDraw
         F32 Model[16];
 } RendererDraw;
 
+// One blended draw of the forward pass: the index into the draw list and
+// its view-space depth (the sorting key, far to near).
+typedef struct RendererForwardDraw
+{
+        U32 DrawIndex;
+        F32 Depth;
+} RendererForwardDraw;
+
 typedef struct RendererMesh
 {
         RendererBuffer VertexBuffer;
@@ -283,16 +303,22 @@ typedef struct RendererMesh
         F32 BaseColor[3];
         F32 Roughness;
         F32 Metallic;
-        F32 Alpha; // opacity pushed to alpha tested G-buffer variants
+        F32 Emissive[3]; // emission color (linear, may exceed 1 with the strength)
+        F32 EmissiveStrength; // emission strength multiplied into Emissive (black stays black)
+        F32 Alpha; // opacity pushed to alpha tested G-buffer and forward blended variants
         F32 NormalScale; // normal map strength pushed to the textured G-buffer variants
         F32 AlphaCutoff; // alpha test threshold pushed to the alpha tested G-buffer variants
+        F32 UvTransforms[4][8]; // the KHR_texture_transform uv matrix per texture slot, two vec4s each (the push constant tail)
         RendererTextureHandle BaseColorTexture; // resolved: a real texture or the module default (a stale input handle maps to the default)
         RendererTextureHandle NormalTexture;
         RendererTextureHandle MetallicRoughnessTexture;
-        VkDescriptorSet MaterialSet; // set 1: the three material textures
+        RendererTextureHandle EmissiveTexture; // the emission image (the white default keeps untextured materials exact)
+        VkDescriptorSet MaterialSet; // set 1: the four material textures
         VkDescriptorPool MaterialSetPool; // the pool the set was allocated from, freed at the deferred retire
         ShaderFlags Flags; // ShaderFlag* bits of the mesh material
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
+        U32 ForwardVariant; // resolved forward variant of a blended mesh, (U32)-1 when the mesh renders deferred only
+        U32 ShadowVariant; // resolved shadow cascade variant, (U32)-1 when the mesh never casts a shadow
 } RendererMesh;
 
 struct RendererOutput
@@ -316,6 +342,7 @@ struct RendererOutput
         Bool PresentModeHasVsync;
         RendererImage Albedo;
         RendererImage Normal;
+        RendererImage Emissive; // the emission color * strength (HDR): added by the lighting pass after the lights
         RendererImage Depth;
         RendererImage Hdr;
         RendererImage Resolve[2]; // the TAA ping-pong: ResolveIndex is written, the other is the history
@@ -328,17 +355,27 @@ struct RendererOutput
         VkSampler LinearSampler;
         VkDescriptorSetLayout FrameSetLayout; // set 0: frame uniform
         VkDescriptorSetLayout ComputeSetLayout; // set 1: g-buffer, lights, clusters, hdr
+        VkDescriptorSetLayout ForwardSetLayout; // set 1 of the forward pass: lights and cluster light lists
         VkDescriptorSetLayout TaaSetLayout; // set 1 of the resolve: hdr, history, depth, resolve
         VkDescriptorSetLayout CompositionSetLayout; // set 0: resolve sampler
         VkDescriptorPool DescriptorPool;
         VkDescriptorSet ComputeSets[RENDERER_MAX_FRAMES]; // set 1 per frame (lights binding differs)
+        VkDescriptorSet ForwardSets[RENDERER_MAX_FRAMES]; // set 1 of the forward pass per frame (lights binding differs)
         VkDescriptorSet TaaSets[2]; // parity of the resolve: 0 writes Resolve[0], 1 writes Resolve[1]
         VkDescriptorSet CompositionSets[2]; // parity of the resolve: samples the just-resolved image
         VkPipelineLayout GBufferPipelineLayout;
         VkPipelineLayout LightingPipelineLayout;
+        VkPipelineLayout ForwardPipelineLayout;
         VkPipelineLayout TaaPipelineLayout;
         VkPipelineLayout CompositionPipelineLayout;
         VkPipeline GBufferPipelines[SHADER_MAX_VARIANTS]; // one per compiled G-buffer variant
+        VkPipeline ForwardPipelines[SHADER_MAX_VARIANTS]; // one per compiled forward variant (the alpha blended materials)
+        VkPipeline ShadowPipelines[SHADER_MAX_VARIANTS]; // one per compiled shadow variant (the sun cascades)
+        VkPipelineLayout ShadowPipelineLayout; // the material set (set 0) plus the cascade push constants
+        RendererImage Shadow; // the cascade array image; View is the whole-array 2D_ARRAY view (sampled by the light passes)
+        VkImageView ShadowLayerViews[RENDERER_SHADOW_CASCADES]; // one 2D view per layer (the cascade rendering attachments)
+        VkSampler ShadowSampler; // the comparison sampler of the PCF lookup
+        Bool Shadows; // the sun cascades render and shade (RendererOutputParams.Shadows picks the initial state)
         VkPipeline BinningPipeline;
         VkPipeline LightingPipeline;
         VkPipeline TaaPipeline;
@@ -350,6 +387,7 @@ struct RendererOutput
         VkQueryPool TimestampPool; // RENDERER_TIMESTAMP_QUERIES per frame slot
         RendererClusterGrid Cluster;
         ContainerArray* Draws; // RendererDraw elements, cleared every frame
+        ContainerArray* ForwardDraws; // RendererForwardDraw elements, the sorted blended draws of the frame
         Bool FrameBegun;
         Bool Recreate; // swapchain out of date or suboptimal, rebuild at next begin
         Bool FrameValid; // BeginFrame succeeded, EndFrame may record
@@ -414,6 +452,11 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
  * path stays at one level through RendererMemory_CreateImage above). */
 Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
 
+/* Create a 2D array image (ArrayLayers > 1) with a whole-array 2D_ARRAY
+ * view; create per-layer views yourself when a pass renders into single
+ * layers (the shadow cascades). */
+Bool RendererMemory_CreateImageArray(RendererImage* Out, U32 Width, U32 Height, U32 ArrayLayers, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
+
 void RendererMemory_DestroyImage(RendererImage* Image);
 
 /* Synchronous device upload: copy Src into Dst at DstOffset through the
@@ -470,6 +513,8 @@ Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output);
  * snapshots and retires the previous objects itself). Returns false on
  * failure with the half-created objects destroyed. */
 Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldSwapchain);
+Bool RendererSwapchain_CreateShadowMap(RendererOutput* Output);
+void RendererSwapchain_DestroyShadowMap(RendererOutput* Output);
 
 /* Destroy swapchain and targets (keeps surface, pipelines, layouts and
  * pools alive; the caller guarantees the device is idle). */
@@ -488,10 +533,10 @@ Bool RendererPipeline_CreateModuleObjects();
 void RendererPipeline_DestroyModuleObjects();
 
 /* Allocate one material descriptor set from the pool chain and bind the
- * three textures (they must be resolved, non-NULL texture objects). Returns
+ * four textures (they must be resolved, non-NULL texture objects). Returns
  * false when no set can be allocated; OutPool receives the owning pool so
  * the retire path can free the set back into it. */
-Bool RendererPipeline_AllocateMaterialSet(VkDescriptorSet* OutSet, VkDescriptorPool* OutPool, const RendererTexture* Albedo, const RendererTexture* Normal, const RendererTexture* MetallicRoughness);
+Bool RendererPipeline_AllocateMaterialSet(VkDescriptorSet* OutSet, VkDescriptorPool* OutPool, const RendererTexture* Albedo, const RendererTexture* Normal, const RendererTexture* MetallicRoughness, const RendererTexture* Emissive);
 
 /* Create the size-independent objects (samplers, set layouts, descriptor
  * pool and sets, pipeline layouts and the pipelines, one G-buffer pipeline

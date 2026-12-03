@@ -32,18 +32,22 @@
                         DoubleSided, Metallic -> Metallic (b channel of the
                         metallic-roughness texture), Roughness -> Roughness (g
                         channel), the Normal Map node -> NormalTexture with its
-                        Strength -> NormalScale, Emission -> Emissive +
+                        Strength -> NormalScale, the Mapping node
+                        (Offset / Rotation / Scale) -> KHR_texture_transform
+                        per texture slot -> UvTransforms, Emission -> Emissive +
                         EmissiveTexture (sRGB), Emission Strength -> EmissiveStrength
                         (KHR_emissive_strength). The metallic-roughness texture packs
                         occlusion in r, roughness in g, metallic in b exactly as the
                         exporter writes it.
         - The deferred pipeline renders AlphaModeMask through the alpha tested
                         G-buffer variants with the material's cutoff; AlphaModeBlend
-                        is recorded faithfully but rendered as a cutout until the
-                        forward pass lands (deferred blending needs its own pass).
-        - Emissive and EmissiveStrength ride along in the record (the future
-                        emissive G-buffer target consumes them); the current lighting
-                        pass does not yet.
+                        renders through the forward alpha pass after the deferred
+                        lights (blended into the HDR target, sorted back to front).
+        - Emissive and EmissiveStrength ride with EmissiveTexture into the
+                        mesh: the G-buffer emission channel carries the glTF
+                        emissive formula (factor * texture * strength) and the
+                        lighting pass adds it after the lights, so a lamp mesh
+                        with a colored Emission renders its authored color.
         - The dedup key hashes the whole record (factors, flags and texture
                         handles) through the Hash module; a hash collision costs a
                         second record, never a wrong material (the record comparison
@@ -107,6 +111,7 @@ typedef struct MaterialParams
         F32 EmissiveStrength; // Emission Strength
         MaterialAlphaMode AlphaMode; // Blend Mode
         F32 AlphaCutoff; // Clip Threshold (0.5 when left at zero)
+        F32 UvTransforms[4][8]; // the Mapping node's KHR_texture_transform per texture slot: two vec4s each, (a, b, offset.x, 0) and (c, d, offset.y, 0), uv' = R * S * uv + offset; all zero -> identity (the renderer maps it back)
         Bool DoubleSided; // Backface Culling off (Blender's default)
         STR Name; // optional, copied into the record (truncated at 63 chars)
 } MaterialParams;

@@ -111,6 +111,25 @@ static inline void MathPerspective(F32 Out[16], F32 FovYRadians, F32 Aspect, F32
     Out[14] = NearZ * FarZ / (NearZ - FarZ);
 }
 
+/* Orthographic projection: the axis-aligned box [Left, Right] x [Bottom,
+ * Top] x [NearZ, FarZ] (view space, z negative in front) mapped to the
+ * Vulkan clip volume (x, y in [-1, 1], depth in [0, 1], y down). */
+static inline void MathOrtho(F32 Out[16], F32 Left, F32 Right, F32 Bottom, F32 Top, F32 NearZ, F32 FarZ)
+{
+    F32 InvRight = 1.0f / (Right - Left);
+    F32 InvTop = 1.0f / (Top - Bottom);
+    F32 InvDepth = 1.0f / (FarZ - NearZ);
+
+    memset(Out, 0, 16 * sizeof(F32));
+    Out[0] = 2.0f * InvRight;
+    Out[5] = -2.0f * InvTop;
+    Out[10] = InvDepth;
+    Out[12] = -(Right + Left) * InvRight;
+    Out[13] = (Top + Bottom) * InvTop;
+    Out[14] = -NearZ * InvDepth;
+    Out[15] = 1.0f;
+}
+
 static inline Bool MathInverse(F32 Out[16], const F32 M[16])
 {
     F32 A00 = M[0], A01 = M[1], A02 = M[2], A03 = M[3];

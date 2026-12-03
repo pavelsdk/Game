@@ -30,6 +30,11 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 Reproject; // view space to the previous frame's unjittered clip space
         vec4 Jitter; // x,y: current jitter, z,w: previous jitter (texels)
         vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
+        mat4 ShadowViewProj[4]; // view space -> cascade light clip (the sun shadow cascades)
+        vec4 ShadowSplit; // view-space far distance of each cascade
+        vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
+        vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
 } Frame;
 
 layout(set = 1, binding = 0) uniform sampler2D CurrentSampler; // this frame's HDR (jittered)

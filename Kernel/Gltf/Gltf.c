@@ -24,8 +24,15 @@
 // Path buffer of a request (the .gltf path and the resolved image paths).
 #define GLTF_PATH_CHARS 512
 
-// The largest node name copied into an instance (NUL included).
+// The largest name copied into an instance (NUL included).
 #define GLTF_NAME_CHARS 64
+
+/* Images decode and upload in chained batches of this many: every decode
+ * buffer is a large gp block of the next power of two (a 4096x4096 RGBA8
+ * decode is exactly 64 MiB of pixels and takes a 128 MiB block), so the
+ * buffers alive at once must stay bounded no matter how many images the
+ * scene references. The last completion of a batch submits the next one. */
+#define GLTF_IMAGE_BATCH 4
 
 // One encoded image of the file: a slice of the parse tree's buffer memory
 // (not owned) or bytes the loader read itself (owned).
@@ -35,6 +42,16 @@ typedef struct GltfImageSource
         ISize Size;
         Bool Owned;
 } GltfImageSource;
+
+/* One (color space role, sampler shape) pair a material texture view uses on
+ * an image: the upload creates the renderer texture of the pair once, every
+ * view with the same pair shares the handle. */
+typedef struct GltfImageCombo
+{
+        Bool Srgb;
+        TextureSampler Sampler;
+        TextureHandle Texture; // TEXTURE_INVALID until the upload ran (or when it failed)
+} GltfImageCombo;
 
 // One decoded mesh primitive with its node's world transform and material.
 typedef struct GltfPrimitive
@@ -54,6 +71,16 @@ typedef struct GltfPrimitive
         const cgltf_material* Material;
 } GltfPrimitive;
 
+// One decode-and-upload job of the streaming image pipeline: the pair rides
+// in the module gp because a job carries one UserData pointer.
+typedef struct GltfRequest GltfRequest;
+
+typedef struct GltfImageJob
+{
+        GltfRequest* Request;
+        U32 Image;
+} GltfImageJob;
+
 // One load: the shared state of the worker stages and the assembly.
 typedef struct GltfRequest
 {
@@ -69,7 +96,13 @@ typedef struct GltfRequest
         GltfImageSource* ImageSources;
         U32 ImageCount;
         TexturePixels* ImagePixels; // one per image, Data NULL until decoded (a failed decode stays NULL)
-        U8* ImageUsed; // one flag per image, set when a material references it (the failed-load count counts referenced images only)
+        GltfImageCombo** ImageCombos; // one array per image, NULL when no material references it
+        U32* ImageComboCounts;
+        U32 ReferencedImageCount; // images with at least one combo
+        U32 SubmittedImages; // decode jobs queued by the batches (main thread only)
+        U32 CompletedImages; // image completions that ran (main thread only)
+        U32 NextImage; // the next image a batch submits
+        Bool Abandoned; // a batch submit failed mid-load: the queued work winds down without the callback
         GltfPrimitive* Primitives;
         U32 PrimitiveCount;
         U32 SkippedPrimitiveCount;
@@ -122,7 +155,10 @@ static void GltfFreeRequest(GltfRequest* Request);
 static void GltfUnregisterRequest(GltfRequest* Request);
 static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request);
 static Bool GltfParseStage(GltfRequest* Request);
+static Bool GltfScanCombos(GltfRequest* Request);
 static void GltfQueueAssembly(GltfRequest* Request);
+static void GltfFillSampler(const cgltf_texture* Texture, TextureSampler* Out);
+static void GltfSubmitBatch(GltfRequest* Request);
 
 // cgltf adapters (route the parse tree and its file reads through the engine)
 
@@ -174,7 +210,7 @@ Bool Gltf_Initialize(const GltfParams* Params)
         // of a real Blender scene), so the arena dwarfs the gp's 64 MiB
         // default: the pages commit on use, the reservation is address space
         // only
-        GpParams.LargeArenaSize = Params && Params->LargeArenaSize ? Params->LargeArenaSize : (ISize)512 << 20;
+        GpParams.LargeArenaSize = Params && Params->LargeArenaSize ? Params->LargeArenaSize : (ISize)1 << 30;
         GlobalGltf.Gp = MemoryGp_Create(&GpParams);
         GlobalGltf.Scenes = HandlePool_Create(GlobalGltf.Gp, (ISize)sizeof(GltfSceneRecord), 16, MemoryTagAssets);
         GlobalGltf.LiveScenes = ContainerArray_Create(GlobalGltf.Gp, sizeof(GltfSceneHandle), MemoryTagAssets);
@@ -326,9 +362,32 @@ static void GltfFreeRequest(GltfRequest* Request)
                 }
                 MemoryGp_Free(GlobalGltf.Gp, Request->ImagePixels);
         }
-        if (Request->ImageUsed != NULL)
+        if (Request->ImageCombos != NULL)
         {
-                MemoryGp_Free(GlobalGltf.Gp, Request->ImageUsed);
+                // the combos hold the uploads' initial references: the scene
+                // took its own (a retain per view) at the assembly
+                for (I = 0; I < Request->ImageCount; ++I)
+                {
+                        U32 C;
+
+                        if (Request->ImageCombos[I] == NULL)
+                        {
+                                continue;
+                        }
+                        for (C = 0; C < Request->ImageComboCounts[I]; ++C)
+                        {
+                                if (Request->ImageCombos[I][C].Texture != TEXTURE_INVALID)
+                                {
+                                        Textures_Release(Request->ImageCombos[I][C].Texture);
+                                }
+                        }
+                        MemoryGp_Free(GlobalGltf.Gp, Request->ImageCombos[I]);
+                }
+                MemoryGp_Free(GlobalGltf.Gp, Request->ImageCombos);
+        }
+        if (Request->ImageComboCounts != NULL)
+        {
+                MemoryGp_Free(GlobalGltf.Gp, Request->ImageComboCounts);
         }
         if (Request->Primitives != NULL)
         {
@@ -1101,25 +1160,36 @@ static Bool GltfParseStage(GltfRequest* Request)
                 }
         }
 
-        // the image sources (buffer view slices, sibling files, data URIs)
+        // the image sources (buffer view slices, sibling files, data URIs) and
+        // the (color space role, sampler) combinations the materials use on
+        // them (the streaming upload creates one renderer texture per pair,
+        // every view with the same pair shares it)
         Request->ImageCount = (U32)Request->Data->images_count;
         if (Request->ImageCount > 0)
         {
                 Request->ImageSources = (GltfImageSource*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(GltfImageSource), MemoryTagAssets);
                 Request->ImagePixels = (TexturePixels*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(TexturePixels), MemoryTagAssets);
-                Request->ImageUsed = (U8*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(U8), MemoryTagAssets);
-                if (Request->ImageSources == NULL || Request->ImagePixels == NULL || Request->ImageUsed == NULL)
+                Request->ImageCombos = (GltfImageCombo**)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(GltfImageCombo*), MemoryTagAssets);
+                Request->ImageComboCounts = (U32*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(U32), MemoryTagAssets);
+                if (Request->ImageSources == NULL || Request->ImagePixels == NULL
+                        || Request->ImageCombos == NULL || Request->ImageComboCounts == NULL)
                 {
                         Request->Failed = true;
                         return false;
                 }
                 memset(Request->ImagePixels, 0, (USize)Request->ImageCount * sizeof(TexturePixels));
-                memset(Request->ImageUsed, 0, (USize)Request->ImageCount);
+                memset(Request->ImageCombos, 0, (USize)Request->ImageCount * sizeof(GltfImageCombo*));
+                memset(Request->ImageComboCounts, 0, (USize)Request->ImageCount * sizeof(U32));
                 for (I = 0; I < Request->Data->images_count; ++I)
                 {
                         // a failed source keeps an empty slot: that texture is
                         // skipped, the material falls back to its factors
                         GltfReadImageSource(Request, I, &Request->ImageSources[I]);
+                }
+                if (!GltfScanCombos(Request))
+                {
+                        Request->Failed = true;
+                        return false;
                 }
         }
 
@@ -1152,21 +1222,186 @@ static Bool GltfParseStage(GltfRequest* Request)
 
 // The jobs plumbing of the asynchronous load
 
-/* The parallel-for entry: decode a chunk of the file's images. */
-static void GltfWorkerDecodeImages(void* UserData, U64 Index, U64 Count)
+/* The combinations every material texture view uses on its image: for each
+ * (image, color space role, sampler shape) pair the file's materials
+ * reference, one combo entry. The upload creates the renderer texture of a
+ * pair once and every view with the same pair shares the handle (identical
+ * pairs duplicate, the texture store's content addressing collapses them).
+ * The parse tree is complete when this runs, so the whole material set is
+ * known before the first image decodes. */
+static Bool GltfScanCombos(GltfRequest* Request)
 {
-        GltfRequest* Request = (GltfRequest*)UserData;
-        U64 I;
+        U32* Cursors;
+        cgltf_size M;
+        U32 I;
 
-        for (I = Index; I < Index + Count && I < Request->ImageCount; ++I)
+        // count per image first, so every combo array allocates exactly
+        for (M = 0; M < Request->Data->materials_count; ++M)
         {
-                if (Request->ImageSources[I].Data != NULL)
+                const cgltf_material* Material = &Request->Data->materials[M];
+                cgltf_size V;
+
+                for (V = 0; V < 4; ++V)
                 {
-                        Textures_Decode(Request->ImageSources[I].Data, Request->ImageSources[I].Size, &Request->ImagePixels[I]);
-                        // a failed decode leaves the slot zeroed: the texture is
-                        // skipped, the material falls back to its factors
+                        const cgltf_texture_view* View = V == 0 ? &Material->pbr_metallic_roughness.base_color_texture
+                                : V == 1 ? &Material->pbr_metallic_roughness.metallic_roughness_texture
+                                : V == 2 ? &Material->normal_texture : &Material->emissive_texture;
+
+                        if (View->texture != NULL && View->texture->image != NULL
+                                && cgltf_image_index(Request->Data, View->texture->image) < Request->ImageCount)
+                        {
+                                ++Request->ImageComboCounts[cgltf_image_index(Request->Data, View->texture->image)];
+                        }
                 }
         }
+        Request->ReferencedImageCount = 0;
+        for (I = 0; I < Request->ImageCount; ++I)
+        {
+                if (Request->ImageComboCounts[I] > 0)
+                {
+                        ++Request->ReferencedImageCount;
+                        Request->ImageCombos[I] = (GltfImageCombo*)MemoryGp_Alloc(GlobalGltf.Gp,
+                                (ISize)Request->ImageComboCounts[I] * sizeof(GltfImageCombo), MemoryTagAssets);
+                        if (Request->ImageCombos[I] == NULL)
+                        {
+                                return false;
+                        }
+                }
+        }
+
+        Cursors = (U32*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(U32), MemoryTagAssets);
+        if (Cursors == NULL)
+        {
+                return false;
+        }
+        memset(Cursors, 0, (USize)Request->ImageCount * sizeof(U32));
+        for (M = 0; M < Request->Data->materials_count; ++M)
+        {
+                const cgltf_material* Material = &Request->Data->materials[M];
+                cgltf_size V;
+
+                for (V = 0; V < 4; ++V)
+                {
+                        // the color space roles of the four slots, exactly the
+                        // sRGB flags the assembly resolves them with
+                        const cgltf_texture_view* View = V == 0 ? &Material->pbr_metallic_roughness.base_color_texture
+                                : V == 1 ? &Material->pbr_metallic_roughness.metallic_roughness_texture
+                                : V == 2 ? &Material->normal_texture : &Material->emissive_texture;
+                        Bool Srgb = V == 0 || V == 3; // base color and emission decode sRGB
+                        cgltf_size ImageIndex;
+
+                        if (View->texture == NULL || View->texture->image == NULL)
+                        {
+                                continue;
+                        }
+                        ImageIndex = cgltf_image_index(Request->Data, View->texture->image);
+                        if (ImageIndex >= Request->ImageCount)
+                        {
+                                continue;
+                        }
+                        {
+                                GltfImageCombo* Combo = &Request->ImageCombos[ImageIndex][Cursors[ImageIndex]];
+
+                                ++Cursors[ImageIndex];
+                                Combo->Srgb = Srgb;
+                                GltfFillSampler(View->texture, &Combo->Sampler);
+                                Combo->Texture = TEXTURE_INVALID;
+                        }
+                }
+        }
+        MemoryGp_Free(GlobalGltf.Gp, Cursors);
+        return true;
+}
+
+/* Decode one image and release its owned source bytes right away (the
+ * encoded file data is dead weight once the pixels exist; the decode buffer
+ * itself is freed after the upload). Worker thread safe. */
+static void GltfDecodeImage(GltfRequest* Request, U32 Image)
+{
+        if (Request->ImageSources[Image].Data != NULL)
+        {
+                Textures_Decode(Request->ImageSources[Image].Data, Request->ImageSources[Image].Size,
+                        &Request->ImagePixels[Image]);
+                // a failed decode leaves the slot zeroed: the texture is
+                // skipped, the material falls back to its factors
+        }
+        if (Request->ImageSources[Image].Owned)
+        {
+                MemoryGp_Free(GlobalGltf.Gp, (void*)Request->ImageSources[Image].Data);
+        }
+        Request->ImageSources[Image].Data = NULL; // consumed: the free path must not touch it again
+        Request->ImageSources[Image].Size = 0;
+        Request->ImageSources[Image].Owned = false;
+}
+
+/* Upload one decoded image's combinations to the texture store and free the
+ * decode buffer (the peak live decode memory is the batch size, not the
+ * scene's image count). Main thread only. */
+static void GltfUploadImage(GltfRequest* Request, U32 Image)
+{
+        if (Request->ImagePixels[Image].Data == NULL)
+        {
+                return;
+        }
+        {
+                U32 C;
+
+                for (C = 0; C < Request->ImageComboCounts[Image]; ++C)
+                {
+                        GltfImageCombo* Combo = &Request->ImageCombos[Image][C];
+                        TextureParams Params;
+
+                        memset(&Params, 0, sizeof(Params));
+                        Params.Pixels = Request->ImagePixels[Image];
+                        Params.Srgb = Combo->Srgb;
+                        Params.Mipmaps = Request->Mipmaps;
+                        Params.Sampler = Combo->Sampler;
+                        Params.Name = Request->Data->images[Image].name;
+                        Combo->Texture = Textures_Create(&Params); // content addressed: identical pairs share
+                }
+                Textures_FreePixels(&Request->ImagePixels[Image]);
+        }
+}
+
+/* The worker entry of one image: GltfDecodeImage in the jobs plumbing shape. */
+static void GltfWorkerDecodeImage(void* UserData)
+{
+        GltfImageJob* Job = (GltfImageJob*)UserData;
+
+        GltfDecodeImage(Job->Request, Job->Image);
+}
+
+/* The main-thread completion of one image: upload it, then drive the batch
+ * chain: the last completion of a batch submits the next one, the last of
+ * the last batch runs the assembly (which frees the request and fires the
+ * caller's callback). An abandoned request (a submit failed mid-load) only
+ * winds down. Main thread only. */
+static void GltfImageComplete(void* UserData)
+{
+        GltfImageJob* Job = (GltfImageJob*)UserData;
+        GltfRequest* Request = Job->Request;
+
+        GltfUploadImage(Request, Job->Image);
+        MemoryGp_Free(GlobalGltf.Gp, Job);
+        ++Request->CompletedImages;
+        if (Request->CompletedImages != Request->SubmittedImages)
+        {
+                return; // more of this batch is still in flight
+        }
+        if (Request->Abandoned)
+        {
+                // a submit failed: nothing else can arrive, the request dies
+                // here without its callback (the established give-up shape)
+                GltfUnregisterRequest(Request);
+                GltfFreeRequest(Request);
+                return;
+        }
+        if (Request->NextImage < Request->ImageCount)
+        {
+                GltfSubmitBatch(Request); // the next batch chains from here
+                return;
+        }
+        GltfAssembleRequest(Request);
 }
 
 /* The assembly completion: runs on the main thread through
@@ -1178,12 +1413,22 @@ static void GltfAssemblyComplete(void* UserData)
         GltfAssembleRequest(Request);
 }
 
-/* A no-op entry: the trampoline exists only to carry the assembly
- * completion to the main thread when the parallel-for path cannot run (no
- * images, or the wave could not be submitted). */
+/* A no-op entry: the trampoline exists only to carry a completion to the
+ * main thread (the assembly of a failed parse or an imageless scene, and the
+ * first decode batch: its bookkeeping - the submitted / completed counters -
+ * is main thread only, so every batch submits from the main thread). */
 static void GltfAssemblyTrampoline(void* UserData)
 {
         UTILS_UNUSED(UserData);
+}
+
+/* The first decode batch: the completion lands on the main thread, so the
+ * request bookkeeping never touches a worker. */
+static void GltfBatchComplete(void* UserData)
+{
+        GltfRequest* Request = (GltfRequest*)UserData;
+
+        GltfSubmitBatch(Request);
 }
 
 /* Queue the assembly completion onto the main thread. A failed submit gives
@@ -1205,34 +1450,84 @@ static void GltfQueueAssembly(GltfRequest* Request)
         }
 }
 
-/* The first worker entry: parse and decode, then fan the image decodes out
- * over the pool (or queue the assembly directly when there is nothing to
- * parallelize). Never blocks: the assembly lands through a completion. */
+/* Submit the next decode batch of at most GLTF_IMAGE_BATCH referenced images
+ * (unreferenced ones are skipped without a job). Safe from the worker (the
+ * first batch) and the completions (every following one). */
+static void GltfSubmitBatch(GltfRequest* Request)
+{
+        U32 Batch = 0;
+
+        while (!Request->Abandoned && Batch < GLTF_IMAGE_BATCH && Request->NextImage < Request->ImageCount)
+        {
+                GltfImageJob* Job;
+                JobsSubmit Submit;
+
+                if (Request->ImageComboCounts[Request->NextImage] == 0)
+                {
+                        ++Request->NextImage; // no material references it: nothing to decode
+                        continue;
+                }
+                Job = (GltfImageJob*)MemoryGp_Alloc(GlobalGltf.Gp, sizeof(GltfImageJob), MemoryTagAssets);
+                if (Job == NULL)
+                {
+                        Request->Abandoned = true;
+                        break;
+                }
+                Job->Request = Request;
+                Job->Image = Request->NextImage;
+                memset(&Submit, 0, sizeof(Submit));
+                Submit.Entry = GltfWorkerDecodeImage;
+                Submit.UserData = Job;
+                Submit.Complete = GltfImageComplete;
+                if (!Jobs_Submit(&Submit))
+                {
+                        MemoryGp_Free(GlobalGltf.Gp, Job);
+                        Request->Abandoned = true; // the queued work winds down in the completions
+                        break;
+                }
+                ++Request->SubmittedImages;
+                ++Request->NextImage;
+                ++Batch;
+        }
+        if (Request->Abandoned && Request->SubmittedImages == 0)
+        {
+                // nothing was queued, so no completion can arrive: the request
+                // dies here without its callback
+                GltfUnregisterRequest(Request);
+                GltfFreeRequest(Request);
+                return;
+        }
+        if (!Request->Abandoned && Request->NextImage >= Request->ImageCount
+                && Request->CompletedImages == Request->SubmittedImages)
+        {
+                // the walk reached the end without queueing anything new (a
+                // tail of unreferenced images): nothing else can arrive, the
+                // assembly runs from here
+                GltfAssembleRequest(Request);
+        }
+}
+
+/* The first worker entry: parse and pre-scan, then hand the streaming to
+ * the main thread (every batch - the first one included - submits from a
+ * completion, so the request bookkeeping stays main thread only; or queue
+ * the assembly directly when there is nothing to stream). Never blocks: the
+ * assembly lands through a completion. */
 static void GltfWorkerParse(void* UserData)
 {
         GltfRequest* Request = (GltfRequest*)UserData;
+        JobsSubmit Job;
 
         GltfParseStage(Request);
-        if (Request->Failed || Request->ImageCount == 0)
+        memset(&Job, 0, sizeof(Job));
+        Job.Entry = GltfAssemblyTrampoline;
+        Job.UserData = Request;
+        Job.Complete = Request->Failed || Request->ReferencedImageCount == 0 ? GltfAssemblyComplete : GltfBatchComplete;
+        if (!Jobs_Submit(&Job))
         {
-                GltfQueueAssembly(Request);
-                return;
-        }
-        {
-                JobsParallelFor For;
-
-                memset(&For, 0, sizeof(For));
-                For.Entry = GltfWorkerDecodeImages;
-                For.UserData = Request;
-                For.Complete = GltfAssemblyComplete;
-                For.Count = Request->ImageCount;
-                For.ChunkSize = 0; // the helper derives it from the worker count
-                if (!Jobs_ParallelFor(&For))
-                {
-                        // the wave could not start: the trampoline job carries
-                        // the assembly (a broken jobs module drops it)
-                        GltfQueueAssembly(Request);
-                }
+                // the jobs module is gone: the request dies here without its
+                // callback (the established give-up shape)
+                GltfUnregisterRequest(Request);
+                GltfFreeRequest(Request);
         }
 }
 
@@ -1253,14 +1548,60 @@ static void GltfFillSampler(const cgltf_texture* Texture, TextureSampler* Out)
         }
 }
 
-/* Create (or share) the texture of one material texture view. The image
- * decodes to nothing (a failed source or decode) or the slot is absent:
- * TEXTURE_INVALID, the material falls back to its factors. */
+/* The KHR_texture_transform (Blender's Mapping node: Offset / Rotation /
+ * Scale) of one material texture slot, as the shader's affine uv matrix: two
+ * vec4s, (a, b, offset.x, 0) and (c, d, offset.y, 0), with
+ * uv' = R * S * uv + offset (the glTF order: scale, then rotation, then
+ * offset). Identity when the view carries no transform. */
+static void GltfFillUvTransform(const cgltf_texture_view* View, F32 Out[8])
+{
+        F32 Cos;
+        F32 Sin;
+        F32 ScaleX = 1.0f;
+        F32 ScaleY = 1.0f;
+
+        Out[0] = 1.0f;
+        Out[1] = 0.0f;
+        Out[2] = 0.0f;
+        Out[3] = 0.0f;
+        Out[4] = 0.0f;
+        Out[5] = 1.0f;
+        Out[6] = 0.0f;
+        Out[7] = 0.0f;
+        if (View == NULL || !View->has_transform)
+        {
+                return;
+        }
+        if (View->transform.scale[0] != 0.0f) // zero is never authored: the exporter writes 1
+        {
+                ScaleX = View->transform.scale[0];
+        }
+        if (View->transform.scale[1] != 0.0f)
+        {
+                ScaleY = View->transform.scale[1];
+        }
+        Cos = cosf(View->transform.rotation);
+        Sin = sinf(View->transform.rotation);
+        Out[0] = Cos * ScaleX;
+        Out[1] = -Sin * ScaleY;
+        Out[2] = View->transform.offset[0];
+        Out[3] = 0.0f;
+        Out[4] = Sin * ScaleX;
+        Out[5] = Cos * ScaleY;
+        Out[6] = View->transform.offset[1];
+        Out[7] = 0.0f;
+}
+
+/* Resolve one material texture view against the image's pre-scanned combo
+ * table: the pair's uploaded texture, retained for the scene (a new reference
+ * per view, released at the scene destroy). The view is absent, its image is
+ * out of range, or the upload failed: TEXTURE_INVALID, the material falls
+ * back to its factors. */
 static TextureHandle GltfTextureForView(GltfRequest* Request, const cgltf_texture_view* View, Bool Srgb, TextureHandle* SceneTextures, U32* SceneTextureCount)
 {
         cgltf_size ImageIndex;
-        TextureParams Params;
-        TextureHandle Texture;
+        TextureSampler Sampler;
+        U32 I;
 
         if (View == NULL || View->texture == NULL || View->texture->image == NULL)
         {
@@ -1271,24 +1612,26 @@ static TextureHandle GltfTextureForView(GltfRequest* Request, const cgltf_textur
         {
                 return TEXTURE_INVALID;
         }
-        Request->ImageUsed[ImageIndex] = 1; // a referenced image that fails to load counts in the scene stats
-        if (Request->ImagePixels[ImageIndex].Data == NULL)
+        GltfFillSampler(View->texture, &Sampler);
+        for (I = 0; I < Request->ImageComboCounts[ImageIndex]; ++I)
         {
-                return TEXTURE_INVALID;
+                const GltfImageCombo* Combo = &Request->ImageCombos[ImageIndex][I];
+
+                if (Combo->Srgb == Srgb
+                        && Combo->Sampler.NearestFilter == Sampler.NearestFilter
+                        && Combo->Sampler.AddressModeU == Sampler.AddressModeU
+                        && Combo->Sampler.AddressModeV == Sampler.AddressModeV)
+                {
+                        if (Combo->Texture == TEXTURE_INVALID)
+                        {
+                                return TEXTURE_INVALID; // the upload failed: the slot renders with its factor
+                        }
+                        SceneTextures[*SceneTextureCount] = Textures_Retain(Combo->Texture);
+                        ++*SceneTextureCount;
+                        return SceneTextures[*SceneTextureCount - 1];
+                }
         }
-        memset(&Params, 0, sizeof(Params));
-        Params.Pixels = Request->ImagePixels[ImageIndex];
-        Params.Srgb = Srgb;
-        Params.Mipmaps = Request->Mipmaps;
-        GltfFillSampler(View->texture, &Params.Sampler);
-        Params.Name = Request->Data->images[ImageIndex].name;
-        Texture = Textures_Create(&Params);
-        if (Texture != TEXTURE_INVALID)
-        {
-                SceneTextures[*SceneTextureCount] = Texture;
-                ++*SceneTextureCount;
-        }
-        return Texture;
+        return TEXTURE_INVALID;
 }
 
 /* The material record of one glTF material: the Blender Principled mapping
@@ -1348,6 +1691,12 @@ static MaterialHandle GltfMaterialForPrimitive(GltfRequest* Request, const cgltf
                 Params.MetallicRoughnessTexture = GltfTextureForView(Request, &Material->pbr_metallic_roughness.metallic_roughness_texture, false, SceneTextures, SceneTextureCount);
                 Params.NormalTexture = GltfTextureForView(Request, &Material->normal_texture, false, SceneTextures, SceneTextureCount);
                 Params.EmissiveTexture = GltfTextureForView(Request, &Material->emissive_texture, true, SceneTextures, SceneTextureCount);
+                // the Mapping node's transform per texture slot, in the four
+                // slots' order
+                GltfFillUvTransform(&Material->pbr_metallic_roughness.base_color_texture, Params.UvTransforms[0]);
+                GltfFillUvTransform(&Material->pbr_metallic_roughness.metallic_roughness_texture, Params.UvTransforms[1]);
+                GltfFillUvTransform(&Material->normal_texture, Params.UvTransforms[2]);
+                GltfFillUvTransform(&Material->emissive_texture, Params.UvTransforms[3]);
                 // a connected metallic-roughness texture that failed to load must
                 // not stay fully metallic under the renderer's white fallback: the
                 // exporter writes 1.0 factors next to a connected texture, so the
@@ -1381,7 +1730,7 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
         if (Scene != NULL)
         {
                 memset(Scene, 0, sizeof(*Scene));
-                TextureCapacity = Request->PrimitiveCount * 4; // the four slots of a material, at most
+                TextureCapacity = Request->PrimitiveCount * 4; // the four texture slots of a material, at most
                 MaterialCapacity = Request->PrimitiveCount;
                 // every array allocates only when it has entries: the memory
                 // module refuses zero sizes and an empty scene stays empty
@@ -1497,14 +1846,25 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                                 MeshParams.Metallic = Record->Metallic;
                                 MeshParams.NormalScale = Record->NormalScale;
                                 MeshParams.DoubleSided = Record->DoubleSided;
+                                MeshParams.Emissive[0] = Record->Emissive[0];
+                                MeshParams.Emissive[1] = Record->Emissive[1];
+                                MeshParams.Emissive[2] = Record->Emissive[2];
+                                MeshParams.EmissiveStrength = Record->EmissiveStrength; // Blender's Emission: the emissive G-buffer channel carries it into the lighting pass
+                                memcpy(MeshParams.UvTransforms, Record->UvTransforms, sizeof(MeshParams.UvTransforms)); // the Mapping node's transform per texture slot
                                 MeshParams.BaseColorTexture = Textures_GetRendererTexture(Record->BaseColorTexture);
                                 MeshParams.NormalTexture = Textures_GetRendererTexture(Record->NormalTexture);
                                 MeshParams.MetallicRoughnessTexture = Textures_GetRendererTexture(Record->MetallicRoughnessTexture);
+                                MeshParams.EmissiveTexture = Textures_GetRendererTexture(Record->EmissiveTexture);
                                 if (Record->AlphaMode == MaterialAlphaModeMask) // the cutout path: Blender's Alpha Clip / Alpha Hashed
                                 {
                                         MeshParams.Flags = ShaderFlagAlphaTest;
                                         MeshParams.Alpha = Record->BaseColor[3] > 0.0f ? Record->BaseColor[3] : 1.0f;
                                         MeshParams.AlphaCutoff = Record->AlphaCutoff;
+                                }
+                                else if (Record->AlphaMode == MaterialAlphaModeBlend) // the forward path: Blender's Alpha Blend
+                                {
+                                        MeshParams.Flags = ShaderFlagAlphaBlend;
+                                        MeshParams.Alpha = Record->BaseColor[3] > 0.0f ? Record->BaseColor[3] : 1.0f; // Blender's Alpha socket
                                 }
                         }
                         Mesh = RendererMesh_Create(&MeshParams);
@@ -1533,9 +1893,9 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                 Scene->Stats.TextureCount = Scene->TextureCount;
                 Scene->Stats.MaterialCount = Scene->MaterialCount;
                 Scene->Stats.SkippedPrimitiveCount = Request->SkippedPrimitiveCount;
-                for (I = 0; I < Request->ImageCount; ++I) // a referenced image without pixels failed to read or decode
+                for (I = 0; I < Request->ImageCount; ++I) // a referenced image whose upload produced no texture
                 {
-                        if (Request->ImageUsed[I] && Request->ImagePixels[I].Data == NULL)
+                        if (Request->ImageComboCounts[I] > 0 && Request->ImageCombos[I][0].Texture == TEXTURE_INVALID)
                         {
                                 ++Scene->Stats.FailedTextureCount;
                         }
@@ -1591,11 +1951,12 @@ GltfSceneHandle Gltf_Load(const GltfLoadParams* Params)
                 return GLTF_SCENE_INVALID;
         }
         GltfParseStage(Request);
-        for (I = 0; I < Request->ImageCount; ++I) // the synchronous path decodes inline
+        for (I = 0; I < Request->ImageCount; ++I) // the synchronous path decodes and uploads inline
         {
-                if (Request->ImageSources[I].Data != NULL)
+                if (Request->ImageComboCounts[I] > 0)
                 {
-                        Textures_Decode(Request->ImageSources[I].Data, Request->ImageSources[I].Size, &Request->ImagePixels[I]);
+                        GltfDecodeImage(Request, I);
+                        GltfUploadImage(Request, I);
                 }
         }
         return GltfAssembleRequest(Request);

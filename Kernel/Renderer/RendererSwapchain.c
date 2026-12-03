@@ -281,10 +281,12 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage(&Output->Normal, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage(&Output->Emissive, Output->Width, Output->Height, GlobalRenderer.EmissiveFormat,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
                 || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) // the color attachment usage is the forward alpha pass
                 || !RendererMemory_CreateImage(&Output->Resolve[0], Output->Width, Output->Height, GlobalRenderer.NormalFormat,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage(&Output->Resolve[1], Output->Width, Output->Height, GlobalRenderer.NormalFormat,
@@ -295,8 +297,10 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         }
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Albedo.Image, "g-buffer albedo + metallic");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer normal + roughness");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Emissive.Image, "g-buffer emission");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
+
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Resolve[0].Image, "taa resolve 0");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Resolve[1].Image, "taa resolve 1");
         Output->HistoryValid = false; // the new size has no resolved frame yet
@@ -313,6 +317,82 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         return true;
 }
 
+/* The sun shadow map: one square depth layer per cascade, sampled as one
+ * array by the light passes while each cascade renders through its own
+ * per-layer view. Size independent, so it lives once per output instead of
+ * recreating with the render targets. */
+Bool RendererSwapchain_CreateShadowMap(RendererOutput* Output)
+{
+        VkImageViewCreateInfo LayerInfo;
+        VkSamplerCreateInfo SamplerInfo;
+        U32 C;
+
+        if (!RendererMemory_CreateImageArray(&Output->Shadow, RENDERER_SHADOW_SIZE, RENDERER_SHADOW_SIZE,
+                RENDERER_SHADOW_CASCADES, GlobalRenderer.ShadowFormat,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
+        {
+                return false;
+        }
+        memset(&LayerInfo, 0, sizeof(LayerInfo));
+        LayerInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        LayerInfo.image = Output->Shadow.Image;
+        LayerInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        LayerInfo.format = GlobalRenderer.ShadowFormat;
+        LayerInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        LayerInfo.subresourceRange.levelCount = 1;
+        LayerInfo.subresourceRange.layerCount = 1;
+        for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
+        {
+                LayerInfo.subresourceRange.baseArrayLayer = C;
+                if (Vk.CreateImageView(GlobalRenderer.Device, &LayerInfo, NULL, &Output->ShadowLayerViews[C]) != VK_SUCCESS)
+                {
+                        RendererSwapchain_DestroyShadowMap(Output);
+                        return false;
+                }
+        }
+        // the comparison sampler IS the PCF: LINEAR filtering with a compare
+        // op turns the hardware's bilinear unit into a 4-tap
+        // percentage-closer filter
+        memset(&SamplerInfo, 0, sizeof(SamplerInfo));
+        SamplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        SamplerInfo.magFilter = VK_FILTER_LINEAR;
+        SamplerInfo.minFilter = VK_FILTER_LINEAR;
+        SamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        SamplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        SamplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        SamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        SamplerInfo.maxLod = 0.0f;
+        SamplerInfo.compareEnable = VK_TRUE;
+        SamplerInfo.compareOp = VK_COMPARE_OP_LESS;
+        if (Vk.CreateSampler(GlobalRenderer.Device, &SamplerInfo, NULL, &Output->ShadowSampler) != VK_SUCCESS)
+        {
+                RendererSwapchain_DestroyShadowMap(Output);
+                return false;
+        }
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Shadow.Image, "sun shadow cascades");
+        return true;
+}
+
+void RendererSwapchain_DestroyShadowMap(RendererOutput* Output)
+{
+        U32 I;
+
+        if (Output->ShadowSampler != VK_NULL_HANDLE)
+        {
+                Vk.DestroySampler(GlobalRenderer.Device, Output->ShadowSampler, NULL);
+                Output->ShadowSampler = VK_NULL_HANDLE;
+        }
+        for (I = 0; I < RENDERER_SHADOW_CASCADES; ++I)
+        {
+                if (Output->ShadowLayerViews[I] != VK_NULL_HANDLE)
+                {
+                        Vk.DestroyImageView(GlobalRenderer.Device, Output->ShadowLayerViews[I], NULL);
+                        Output->ShadowLayerViews[I] = VK_NULL_HANDLE;
+                }
+        }
+        RendererMemory_DestroyImage(&Output->Shadow);
+}
+
 void RendererSwapchain_DestroyTargets(RendererOutput* Output)
 {
         U32 I;
@@ -322,6 +402,7 @@ void RendererSwapchain_DestroyTargets(RendererOutput* Output)
         RendererMemory_DestroyImage(&Output->Resolve[0]);
         RendererMemory_DestroyImage(&Output->Hdr);
         RendererMemory_DestroyImage(&Output->Depth);
+        RendererMemory_DestroyImage(&Output->Emissive);
         RendererMemory_DestroyImage(&Output->Normal);
         RendererMemory_DestroyImage(&Output->Albedo);
         for (I = 0; I < Output->ImageCount; ++I)
@@ -387,6 +468,7 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         }
         Output->PresentModeHasVsync = Params->Vsync;
         Output->AntiAliasing = Params->AntiAliasing; // the resolve runs either way; off turns it into a copy
+        Output->Shadows = Params->Shadows;
         Output->Width = (U32)WindowWidth;
         Output->Height = (U32)WindowHeight;
 
@@ -477,15 +559,22 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         }
 
         Output->Draws = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererDraw), MemoryTagRenderer);
-        if (Output->Draws == NULL)
+        Output->ForwardDraws = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererForwardDraw), MemoryTagRenderer);
+        if (Output->Draws == NULL || Output->ForwardDraws == NULL)
         {
                 RendererOutput_Destroy(Output);
                 return NULL;
         }
 
-        // The size-independent pipeline objects exist before the first
-        // swapchain (the composition pipeline needs the surface format); the
+        // The size-independent objects exist before the first swapchain: the
+        // shadow map (the descriptor writes bind its views) and the pipeline
+        // objects (the composition pipeline needs the surface format); the
         // targets then only depend on the size and can be recreated alone.
+        if (!RendererSwapchain_CreateShadowMap(Output))
+        {
+                RendererOutput_Destroy(Output);
+                return NULL;
+        }
         if (!RendererPipeline_CreateStaticObjects(Output))
         {
                 RendererOutput_Destroy(Output);
@@ -512,6 +601,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
         RendererSwapchain_DestroyTargets(Output);
+        RendererSwapchain_DestroyShadowMap(Output);
         RendererPipeline_DestroyStaticObjects(Output);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
@@ -540,6 +630,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
                 Vk.DestroyCommandPool(GlobalRenderer.Device, Output->CommandPool, NULL);
         }
         RendererSwapchain_DestroySurface(Output);
+        ContainerArray_Destroy(Output->ForwardDraws);
         ContainerArray_Destroy(Output->Draws);
         // the idle device has retired every deferred deletion, whatever
         // output it was queued against
