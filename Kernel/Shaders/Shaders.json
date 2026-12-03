@@ -44,6 +44,13 @@
             ]
         },
         {
+            "Name": "GiProbeUpdate",
+            "Compute": "GiProbeUpdate.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
             "Name": "ClusterBinning",
             "Compute": "ClusterBinning.comp",
             "Variants": [

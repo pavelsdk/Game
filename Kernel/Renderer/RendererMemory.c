@@ -98,8 +98,8 @@ Bool RendererMemory_CreateImage(RendererImage* Out, U32 Width, U32 Height, VkFor
         return RendererMemory_CreateImageMips(Out, Width, Height, 1, Format, Usage, Aspect);
 }
 
-/* The image creation every shape funnels through: ArrayLayers > 1 builds a
- * 2D array with a whole-array 2D_ARRAY view (the caller creates per-layer
+/* The 2D image creation every shape funnels through: ArrayLayers > 1 builds
+ * a 2D array with a whole-array 2D_ARRAY view (the caller creates per-layer
  * views itself when it needs them, like the shadow cascades). */
 static Bool RendererMemory_CreateImageEx(RendererImage* Out, U32 Width, U32 Height, U32 ArrayLayers, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect, VkImageViewType ViewType)
 {
@@ -187,6 +187,94 @@ static Bool RendererMemory_CreateImageEx(RendererImage* Out, U32 Width, U32 Heig
         return true;
 }
 
+/* The 3D image creation (the GI probe grids): Depth slices through one
+ * whole-volume 3D view. */
+static Bool RendererMemory_CreateImageEx3D(RendererImage* Out, U32 Width, U32 Height, U32 Depth, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect, VkImageViewType ViewType)
+{
+        VkImageCreateInfo ImageInfo;
+        VkMemoryRequirements Requirements;
+        VkMemoryAllocateInfo AllocInfo;
+        VkImageViewCreateInfo ViewInfo;
+        VkResult Result;
+        U32 MemoryType;
+
+        if (!GlobalRenderer.Initialized || Out == NULL || Width == 0 || Height == 0 || Depth == 0 || MipLevels == 0)
+        {
+                return false;
+        }
+        memset(Out, 0, sizeof(*Out));
+
+        memset(&ImageInfo, 0, sizeof(ImageInfo));
+        ImageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ImageInfo.imageType = VK_IMAGE_TYPE_3D;
+        ImageInfo.format = Format;
+        ImageInfo.extent.width = Width;
+        ImageInfo.extent.height = Height;
+        ImageInfo.extent.depth = Depth;
+        ImageInfo.mipLevels = MipLevels;
+        ImageInfo.arrayLayers = 1;
+        ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ImageInfo.usage = Usage;
+        ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        Result = Vk.CreateImage(GlobalRenderer.Device, &ImageInfo, NULL, &Out->Image);
+        if (Result != VK_SUCCESS)
+        {
+                memset(Out, 0, sizeof(*Out)); // the caller destroys on failure: no stale handles
+                return false;
+        }
+
+        Vk.GetImageMemoryRequirements(GlobalRenderer.Device, Out->Image, &Requirements);
+        MemoryType = RendererCore_FindMemoryType(Requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (MemoryType == (U32)-1)
+        {
+                Vk.DestroyImage(GlobalRenderer.Device, Out->Image, NULL);
+                memset(Out, 0, sizeof(*Out));
+                return false;
+        }
+        memset(&AllocInfo, 0, sizeof(AllocInfo));
+        AllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        AllocInfo.allocationSize = Requirements.size;
+        AllocInfo.memoryTypeIndex = MemoryType;
+        Result = Vk.AllocateMemory(GlobalRenderer.Device, &AllocInfo, NULL, &Out->Memory);
+        if (Result != VK_SUCCESS)
+        {
+                Vk.DestroyImage(GlobalRenderer.Device, Out->Image, NULL);
+                memset(Out, 0, sizeof(*Out));
+                return false;
+        }
+        if (Vk.BindImageMemory(GlobalRenderer.Device, Out->Image, Out->Memory, 0) != VK_SUCCESS)
+        {
+                Vk.DestroyImage(GlobalRenderer.Device, Out->Image, NULL);
+                Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
+                memset(Out, 0, sizeof(*Out));
+                return false;
+        }
+
+        memset(&ViewInfo, 0, sizeof(ViewInfo));
+        ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ViewInfo.image = Out->Image;
+        ViewInfo.viewType = ViewType;
+        ViewInfo.format = Format;
+        ViewInfo.subresourceRange.aspectMask = Aspect;
+        ViewInfo.subresourceRange.levelCount = MipLevels;
+        ViewInfo.subresourceRange.layerCount = 1; // the 3D view spans the depth through its extent
+        Result = Vk.CreateImageView(GlobalRenderer.Device, &ViewInfo, NULL, &Out->View);
+        if (Result != VK_SUCCESS)
+        {
+                Vk.DestroyImage(GlobalRenderer.Device, Out->Image, NULL);
+                Vk.FreeMemory(GlobalRenderer.Device, Out->Memory, NULL);
+                memset(Out, 0, sizeof(*Out));
+                return false;
+        }
+        Out->Format = Format;
+        Out->Width = Width;
+        Out->Height = Height;
+        Out->MipLevels = MipLevels;
+        return true;
+}
+
 Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U32 MipLevels, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
 {
         return RendererMemory_CreateImageEx(Out, Width, Height, 1, MipLevels, Format, Usage, Aspect, VK_IMAGE_VIEW_TYPE_2D);
@@ -195,6 +283,11 @@ Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U
 Bool RendererMemory_CreateImageArray(RendererImage* Out, U32 Width, U32 Height, U32 ArrayLayers, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
 {
         return RendererMemory_CreateImageEx(Out, Width, Height, ArrayLayers, 1, Format, Usage, Aspect, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+}
+
+Bool RendererMemory_CreateImage3D(RendererImage* Out, U32 Width, U32 Height, U32 Depth, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect)
+{
+        return RendererMemory_CreateImageEx3D(Out, Width, Height, Depth, 1, Format, Usage, Aspect, VK_IMAGE_VIEW_TYPE_3D);
 }
 
 void RendererMemory_DestroyImage(RendererImage* Image)
@@ -1016,6 +1109,38 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
                 Mesh->MaterialSetPool = VK_NULL_HANDLE;
         }
         Mesh->IndexCount = Params->IndexCount;
+        // the culling shape: an inverted box (Min > Max on an axis) marks
+        // "no bounds" and an all-axes-equal box is a point (a params the
+        // caller left zeroed) - both keep the sentinel and never cull; a
+        // flat box (equal on one axis only) is a valid shape
+        {
+                Bool Unset = Params->BoundsMin[0] > Params->BoundsMax[0] || Params->BoundsMin[1] > Params->BoundsMax[1]
+                        || Params->BoundsMin[2] > Params->BoundsMax[2];
+                U32 K;
+
+                for (K = 0; K < 3; ++K)
+                {
+                        if (Params->BoundsMin[K] != Params->BoundsMax[K])
+                        {
+                                break;
+                        }
+                }
+                if (K == 3)
+                {
+                        Unset = true;
+                }
+                if (Unset)
+                {
+                        Mesh->BoundsMin[0] = 1.0f;
+                        Mesh->BoundsMax[0] = -1.0f;
+                        Mesh->BoundsMin[1] = Mesh->BoundsMin[2] = Mesh->BoundsMax[1] = Mesh->BoundsMax[2] = 0.0f;
+                }
+                else
+                {
+                        memcpy(Mesh->BoundsMin, Params->BoundsMin, sizeof(Mesh->BoundsMin));
+                        memcpy(Mesh->BoundsMax, Params->BoundsMax, sizeof(Mesh->BoundsMax));
+                }
+        }
         if (Params->BaseColor[0] == 0.0f && Params->BaseColor[1] == 0.0f && Params->BaseColor[2] == 0.0f)
         {
                 Mesh->BaseColor[0] = 1.0f;

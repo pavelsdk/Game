@@ -40,6 +40,8 @@ struct Light
 {
         vec4 PositionRadius; // view-space xyz, radius
         vec4 ColorIntensity; // rgb, intensity
+        vec4 SpotDirection; // view-space xyz (normalized), w: cos(outer half angle)
+        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point
 };
 
 layout(std430, set = 1, binding = 0) readonly buffer LightsBuffer
@@ -53,6 +55,14 @@ layout(std430, set = 1, binding = 1) readonly buffer ClusterLightsBuffer
         uint ClusterLightData[];
 };
 layout(set = 1, binding = 2) uniform sampler2DArrayShadow ShadowMap; // the sun shadow cascades (comparison sampled: hardware PCF)
+layout(set = 1, binding = 3) uniform sampler3D GiProbesA; // the probe grid's A term + age
+layout(set = 1, binding = 4) uniform sampler3D GiProbesB; // the probe grid's B term (the linear direction)
+layout(std140, set = 1, binding = 5) uniform GiData // keep in sync with Gi.h's GiGpuUniform
+{
+        vec4 Origin[3]; // per level: xyz = the min corner (world, snapped), w = the voxel size
+        vec4 Params; // x: active, y: the update level, z: the sample count, w: the frame seed
+        vec4 Gather; // x: the gather intensity (1 neutral)
+} Gi;
 
 #ifdef SHADER_TEXTURES
 layout(set = 2, binding = 0) uniform sampler2D AlbedoTexture;
@@ -141,7 +151,11 @@ float ShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL)
         vec3 OffsetPosition = ViewPosition + Normal * Frame.ShadowTexel[Cascade]
                 * Frame.ShadowParams.y * (1.0 + 2.0 * (1.0 - clamp(NdotL, 0.0, 1.0)));
         vec4 Clip = LightViewProj * vec4(OffsetPosition, 1.0);
-        vec3 Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z * 0.5 + 0.5);
+        // x/y flip the [-1,1] clip window into [0,1]; z does not - the ortho
+        // writes Vulkan depth directly ([0,1], no viewport remap), so the
+        // reference must meet the rasterized depth as-is (a half-and-add on
+        // z compresses every reference into [0.5,1] and shadows the world)
+        vec3 Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z);
         if (Uvd.x < 0.0 || Uvd.x > 1.0 || Uvd.y < 0.0 || Uvd.y > 1.0 || Uvd.z > 1.0)
         {
                 return 1.0; // outside the fitted box: lit
@@ -155,7 +169,62 @@ float ShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL)
                         Shadow += texture(ShadowMap, vec4(Uvd.xy + vec2(X, Y) * Radius / 2048.0, float(Cascade), Uvd.z));
                 }
         }
-        return Shadow / 9.0;
+        // the fitting range ends at ShadowParams.z: the SHADOW fades out
+        // over the last tenth toward fully lit, so the boxes' far edge never
+        // pops shadows off and the sun never dies with the map's coverage
+        float Fade = clamp((Frame.ShadowParams.z - Depth) / max(Frame.ShadowParams.z * 0.1, 1e-3), 0.0, 1.0);
+        return mix(1.0, Shadow / 9.0, Fade);
+}
+
+// The indirect diffuse irradiance of PhosphorGI's probe clipmap at a shaded
+// point: the covering level's eight nearest probes blended trilinearly
+// (weighted by their convergence age), each probe's directional irradiance
+// E(n) = A + B*n clamped at zero. Returns the flat ambient's mean
+// irradiance when no probe has converged yet, so the shading never sees a
+// hole. Keep the level ladder in sync with GiClipLevelForDistance.
+vec3 GiIrradiance(vec3 ViewPosition, vec3 Normal)
+{
+        mat3 InvRotation = transpose(mat3(Frame.View)); // view -> world for the rigid view
+        vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
+        vec3 WorldNormal = normalize(InvRotation * Normal);
+        int Width = textureSize(GiProbesA, 0).x; // the probe count per axis
+        int Levels = max(textureSize(GiProbesA, 0).z / Width, 1); // the levels stack along the depth
+        float Dist = distance(WorldPosition, Frame.ViewPosition.xyz);
+        float Reach = float(Width) * Gi.Origin[0].w * 0.5; // level 0's half extent
+        int Level = 0;
+        while (Level + 1 < Levels && Dist > Reach)
+        {
+                ++Level;
+                Reach *= 2.0;
+        }
+        if (Dist > Reach)
+        {
+                return Frame.Ambient.rgb * 3.14159265; // beyond the outermost clip: the miss term is the flat ambient, not the edge probes smeared to infinity
+        }
+        float Voxel = Gi.Origin[Level].w;
+        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        ivec3 Base = ivec3(floor(T));
+        vec3 Frac = T - vec3(Base);
+        vec3 E = vec3(0.0);
+        float Weight = 0.0;
+        for (int Corner = 0; Corner < 8; ++Corner)
+        {
+                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
+                        (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
+                        (Corner >> 2) != 0 ? Frac.z : 1.0 - Frac.z);
+                ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
+                vec4 A = texelFetch(GiProbesA, Texel, 0);
+                vec3 B = texelFetch(GiProbesB, Texel, 0).rgb;
+                float Wt = W.x * W.y * W.z * clamp(A.a / 8.0, 0.0, 1.0); // the convergence fade-in
+                E += max(A.rgb + vec3(dot(B, WorldNormal)), vec3(0.0)) * Wt;
+                Weight += Wt;
+        }
+        if (Weight < 0.001)
+        {
+                return Frame.Ambient.rgb * 3.14159265; // no converged probe: the flat ambient as the mean irradiance
+        }
+        return E / Weight * Gi.Gather.x;
 }
 
 void main()
@@ -222,7 +291,14 @@ void main()
         uint ClusterIndex = (ClusterX + ClusterY * GridX) * SliceCount + Slice; // tile major, like the binning pass
 
         vec3 View = normalize(-ViewPosition);
-        vec3 Color = Frame.Ambient.rgb * BaseColor.rgb;
+        // the ambient term turns into the gathered indirect irradiance while
+        // the GI is active (a Lambertian: albedo / pi times the irradiance)
+        vec3 Ambient = Frame.Ambient.rgb;
+        if (Gi.Params.x > 0.5)
+        {
+                Ambient = GiIrradiance(ViewPosition, Normal) * (1.0 / 3.14159265);
+        }
+        vec3 Color = Ambient * BaseColor.rgb;
         if (dot(Frame.SunColor.rgb, Frame.SunColor.rgb) > 0.0)
         {
                 vec3 Direction = normalize(-Frame.SunDirection.xyz);
@@ -245,8 +321,16 @@ void main()
                         // glTF attenuation: (1 - (d/range)^4)^2 / d^2
                         float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
                         float Attenuation = Window * Window / (Distance * Distance);
+                        // the spot cone: the axis dot ramps over the penumbra between the
+                        // outer and inner half-angle cosines (Blender's Spot Size and
+                        // Blend); a point light keeps the neutral cone (SpotParams.y is 0,
+                        // the mix stays 1)
+                        vec4 SpotDirection = LightsData[LightIndex].SpotDirection;
+                        vec4 SpotParams = LightsData[LightIndex].SpotParams;
+                        float ConeDot = -dot(Direction, SpotDirection.xyz); // Direction points at the light, the axis away from it
+                        float ConeFactor = mix(1.0, smoothstep(SpotDirection.w, SpotParams.x, ConeDot), SpotParams.y);
                         Color += Shade(BaseColor.rgb, Metallic, clamp(Roughness, 0.05, 1.0), Normal, View, Direction,
-                                ColorIntensity.rgb * ColorIntensity.w * Attenuation);
+                                ColorIntensity.rgb * ColorIntensity.w * Attenuation * ConeFactor);
                 }
         }
 

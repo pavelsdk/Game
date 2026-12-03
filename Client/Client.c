@@ -296,7 +296,7 @@ int main()
         }
         memset(&Adapter, 0, sizeof(Adapter));
         Renderer_GetAdapter(&Adapter);
-        Logging_Write(LoggingLevelInfo, LoggingCategoryRenderer, "renderer adapter: %s", Adapter.Name);
+        Logging_Write(LoggingLevelInfo, LoggingCategoryRenderer, "renderer adapter: %s (%u MiB dedicated)", Adapter.Name, (U32)(Adapter.DedicatedVideoBytes >> 20));
         Crash_Mark("renderer module initialized");
         memset(&ClientGiArguments, 0, sizeof(ClientGiArguments));
         if (!Gi_Initialize(&ClientGiArguments)) // the defaults of the design document: 5 SDF clips, 128 texels, 0.15 m voxels, quality 1

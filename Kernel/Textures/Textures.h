@@ -54,6 +54,13 @@
         - The module's gp backs the records, the decode buffers and the map;
                         the renderer owns the GPU side (device-local image, sampler,
                         descriptor bindings).
+        - Scene textures stream under a device-memory budget: a scene with
+                        more image bytes than the budget downscales each oversize image to
+                        its fair share at the decode (an area average on the load job), so
+                        the whole set fits without the renderer failing allocations or
+                        spilling into shared memory. The loader reads each image file only
+                        for its decode job, so no stage of the load pins the scene's whole
+                        image set in memory.
 
         Build
         ================================================================================
@@ -74,6 +81,7 @@ typedef struct TexturesParams
 {
         STR Name; // optional, copied into memory reports ("textures" when NULL)
         ISize LargeArenaSize; // optional, the gp buddy arena of the decode buffers, 0 -> 1 GiB, (ISize)-1 disables the large path
+        U64 StreamingBudgetBytes; // optional, the device-local bytes a scene's texture set streams into, 0 -> automatic (45% of the adapter's dedicated video memory, 1..4 GiB; the fixed default without dedicated memory)
 } TexturesParams;
 
 /* Create the module's internal gp allocator and containers. Returns false
@@ -103,7 +111,15 @@ typedef struct TexturePixels
 * gp allocation). Returns false when the bytes are not a decodable image or
 * the allocation fails; on success free the pixels with Textures_FreePixels
 * (or hand them to Textures_Create, which consumes them). */
-Bool Textures_Decode(const void* SourceData, ISize SourceSize, TexturePixels* OutPixels);
+Bool Textures_Decode(const void* SourceData, ISize SourceSize, U32 MaxPixels, TexturePixels* OutPixels);
+
+/* The per-image pixel share of the streaming budget: the budget spread
+* evenly over the scene's image count (a device pixel costs 4 bytes of RGBA8
+* plus a third again for the mip chain), clamped so a small scene keeps full
+* resolution (2048x2048) and a huge one never starves below 256x256. Pass the
+* result to Textures_Decode as MaxPixels; 0 images returns the clamp ceiling
+* (nothing streams, nothing downscales). */
+U32 Textures_GetStreamingSharePixels(U32 ImageCount);
 
 /* Free a decode buffer (main thread; NULL-safe). */
 void Textures_FreePixels(TexturePixels* Pixels);

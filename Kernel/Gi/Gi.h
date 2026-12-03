@@ -14,12 +14,22 @@
         - The whole module is main thread only, like every engine module: the
                         frame entry (Gi_BeginFrame) runs before the renderer's frame so
                         the GI state of the frame is settled when the passes record.
-        - The module owns no Vulkan objects and no shaders yet: this is the
-                        foundation (the clipmap state, the quality settings, the
-                        invalidation queue and the refill work of the frame) that the
-                        SDF, surface cache and probe passes of the design document's
-                        milestones build on. The GPU passes will record through the
-                        renderer's command buffers when they land.
+        - The GPU side lives in the module (GiGpu.c): the irradiance probe
+                        clipmap of the design document's radiance/irradiance grid
+                        (sections 5.1, 6.4). Two level-stacked 3D textures hold each
+                        probe's directional irradiance E(n) = A + B*n (A the mean,
+                        B the linear direction term, the A texture's alpha the
+                        convergence age); the update pass (GiProbeUpdate.comp) gathers
+                        a stochastic subset of the frame's lit pixels per probe -
+                        form factor weighted, one level rotating per frame - and
+                        blends toward them; the lighting and forward passes gather
+                        the covering level's eight nearest probes trilinearly and
+                        replace the flat ambient with albedo / pi * E(n). The lit
+                        HDR feeds the probes with its own indirect light, so the
+                        bounces accumulate over frames. Initialize the module after
+                        Memory and before the first output: the shading sets bind
+                        the module's textures at target creation (neutral renderer
+                        dummies stand in while it is off).
         - Failures never crash the process: functions return false / 0. The
                         module is silent.
 
@@ -55,6 +65,8 @@
 #include "../Utils/Types.h"
 #include "../Memory/Memory.h"
 
+#include <vulkan/vulkan.h>
+
 // Defaults of the design document's settings table (section 8), used when a
 // GiParams field is left at zero.
 #define GI_SDF_CLIPS_DEFAULT 5
@@ -64,6 +76,9 @@
 #define GI_SURFACE_CACHE_ENTRIES_DEFAULT 393216
 #define GI_SCREEN_PROBE_TILE_DEFAULT 16
 #define GI_FEED_PIXELS_DEFAULT 32768
+#define GI_PROBE_VOXEL_DEFAULT 1.0f
+#define GI_PROBE_WIDTH_DEFAULT 32
+#define GI_PROBE_CLIPS_MAX 3 // the GiGpuUniform origins are sized for this
 
 typedef struct GiParams
 {
@@ -72,9 +87,11 @@ typedef struct GiParams
         U32 SdfClips; // 0 -> 5
         U32 SdfWidth; // 0 -> 128 (texels per axis, a power of two)
         F32 SdfVoxelSize; // 0 -> 0.15 (meters, the finest clip's voxel)
-        U32 RadianceClips; // 0 -> 3
+        U32 RadianceClips; // 0 -> 3, the irradiance probe clipmap's levels (clamped to 3)
         U32 SurfaceCacheEntries; // 0 -> 393216
         U32 ScreenProbeTileSize; // 0 -> 16 (pixels)
+        F32 ProbeVoxelSize; // 0 -> 1.0 (meters, the finest probe grid's voxel)
+        U32 ProbeWidth; // 0 -> 16 (probes per axis, a power of two)
 } GiParams;
 
 /* Create the module's gp allocator, the clip state and the queues. Returns
@@ -118,6 +135,62 @@ void Gi_InvalidateBox(const F32 Min[3], const F32 Max[3]);
 /* Invalidate everything (a teleport or a level change): every clip refills. */
 void Gi_InvalidateAll();
 
+// The GPU side (the irradiance probe clipmap of the design document's
+// radiance/irradiance grid: sections 5.1, 6.4 - every probe blends toward the
+// lit world by gathering stochastic screen samples of the finished HDR
+// image, the shading passes read the directional E(n) = A + B*n irradiance
+// blended trilinearly over the probes of the covering level; the HDR feeds
+// the probes with its own indirect light too, so bounces accumulate over
+// frames)
+
+/* The per-frame GPU uniform of the probe pass and the shading gathers. Keep
+ * in sync with the GiData block of GiProbeUpdate.comp, Lighting.comp and
+ * Forward.frag. */
+typedef struct GiGpuUniform
+{
+        F32 Origin[GI_PROBE_CLIPS_MAX][4]; // per level: xyz = the min corner (world, snapped to the voxel), w = the voxel size
+        F32 Params[4]; // x: active, y: the update level, z: the sample count, w: the frame seed (the jitter)
+        F32 Gather[4]; // x: the gather intensity (1 neutral), y: the clips walked this frame (the update takes the fresh data whole), z,w unused
+} GiGpuUniform;
+
+/* One update pass: the frame's lit images the pass gathers from. The
+ * renderer fills and records it between its lighting and its resolve. */
+typedef struct GiGpuFrame
+{
+        VkImageView HdrView; // the lit HDR image, read-only after the lighting pass's handoff barrier
+        VkImageView AlbedoView; // SHADER_READ_ONLY
+        VkImageView NormalView; // SHADER_READ_ONLY
+        VkImageView DepthView; // SHADER_READ_ONLY
+        U32 Width; // the render resolution
+        U32 Height;
+        U32 FrameSlot; // the renderer's frame slot (the idle per-slot set is rewritten)
+        VkDescriptorSet FrameSet; // set 0: the renderer's frame uniform
+} GiGpuFrame;
+
+/* Record the probe update pass (the pipeline, the sets and the handoff
+ * barrier) into the frame's command buffer. Returns false without recording
+ * anything when the module is off or its GPU objects could not be created;
+ * the frame then just runs without GI. The frame slot's fence was waited on
+ * at BeginFrame, so the per-slot uniform and set are idle to rewrite. */
+Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame);
+
+/* Fill the probe pass's GPU uniform from the module state (the level
+ * origins, the rotating update level, the sample count, the frame seed). */
+void Gi_WriteProbeUniform(GiGpuUniform* Out);
+
+/* The probe grid bindings for the shading passes (two 3D image views of the
+ * level-stacked probe textures, sampled through the renderer's point
+ * sampler) and the per-slot GPU uniform buffer. Returns false when the
+ * module is off: the caller binds its own neutral fallbacks instead. */
+Bool Gi_GetProbeViews(VkImageView OutViews[2]);
+VkBuffer Gi_GetFrameUniformBuffer(U32 FrameSlot);
+
+/* Switch the GPU side on or off at runtime (the probe update stops and the
+ * shading passes fall back to the flat ambient). The initial state is on. */
+void Gi_SetActive(Bool Active);
+
+Bool Gi_GetActive();
+
 // Snapshots
 
 /* The effective settings: the configured values and the quality-scaled
@@ -131,6 +204,9 @@ typedef struct GiSettings
         U32 RadianceClips;
         U32 SurfaceCacheEntries;
         U32 ScreenProbeTileSize;
+        F32 ProbeVoxelSize;
+        U32 ProbeWidth;
+        U32 ProbeSamples; // the screen samples each updated probe gathers, 16..64 by the quality
         U32 FeedPixels; // the G-buffer feed budget of the frame, 32768 at quality 1
         F32 TraceDistance; // the coarsest clip's coverage radius, scaled by the quality
         U32 FilterPasses; // the edge-aware filter pass count, 1..3

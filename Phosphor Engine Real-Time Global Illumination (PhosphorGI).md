@@ -292,3 +292,15 @@ The foundation landed in the Kernel as the Gi module (`Kernel/Gi`):
   a penumbra scaled by Blender's Sun Angle), sampled by the deferred
   lighting compute and the forward pass alike - the surface cache
   relighting of section 7 will read the same map.
+- The radiance/irradiance grid of sections 5.1 and 6.4 landed as the
+  module's GPU side (Kernel/Gi/GiGpu.c): the probe clipmap ladder (3
+  levels, 16^3 probes, 1 m base voxels, the origins snapped and walked by
+  Gi_BeginFrame), the level-stacked A/B probe textures, the stochastic
+  screen-sample update pass (one level rotating per frame, form factor
+  weighted, age-blended history) and the trilinear E(n) = A + B*n gather
+  that replaces the flat ambient in the deferred lighting and forward
+  passes. The sky fallback of the gather is the flat ambient; the bounces
+  accumulate over frames through the lit HDR. The screen probes of section
+  6.5, the SDF tracing of 6.2 and the hashed surface cache of 6.3 remain
+  future work - v1 gathers only what the camera sees, so the probe update
+  is screen fed.

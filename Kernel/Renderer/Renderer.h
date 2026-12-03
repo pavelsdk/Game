@@ -43,14 +43,21 @@
                         back to front, testing but not writing depth), (6) the temporal
                         antialiasing resolve (a subpixel-jittered projection, depth
                         reprojection and a neighborhood-clamped history blend; disabling
-                        it turns the pass into a copy), (7) fullscreen tone mapping
-                        (AgX by default - Blender's view transform - or ACES / linear)
-                        into the swapchain image.
-        - Lights are glTF / KHR_lights_punctual lights: a light's Intensity is
-                        candela (point / spot) and the falloff is window / d^2, the
-                        sun's color carries lux, so a scene authored and lit in
-                        Blender renders with comparable brightness (the tone map
-                        matches Blender's default view transform). Emissive
+                        it turns the pass into a copy), (7) the PhosphorGI probe
+                        update (the irradiance probe clipmap blends toward a
+                        stochastic sample of the lit frame; Gi_RecordUpdate of
+                        Kernel/Gi records it here, one level rotating per frame),
+                        (8) fullscreen tone mapping (AgX by default - Blender's
+                        view transform - or ACES / linear) into the swapchain image.
+        - Lights are glTF / KHR_lights_punctual lights: the loader converts
+                        Blender's exported photometry to the radiometric units the
+                        engine shades (a light's Intensity W/sr, the sun's color
+                        W/m^2 - the exporter's candela and lux carry the 683 lm/W
+                        luminous efficacy, which the parse divides out), the falloff
+                        is window / d^2 with an effectively unbounded range for
+                        Blender's cutoff-free default lights, so a scene authored
+                        and lit in Blender renders with comparable brightness (the
+                        tone map matches Blender's default view transform). Emissive
                         materials (Blender's Emission with its strength) ride the
                         G-buffer's emission channel, so a colored lamp mesh
                         renders its color even without a light object.
@@ -209,6 +216,8 @@ typedef struct RendererMeshParams
         F32 AlphaCutoff; // alpha test threshold of the AlphaTest variants, 0 -> 0.5
         F32 UvTransforms[4][8]; // the KHR_texture_transform (Blender's Mapping node) affine uv matrix per texture slot: two vec4s each, (a, b, offset.x, 0) and (c, d, offset.y, 0); all zero -> identity
         Bool DoubleSided; // the DoubleSided variants cull nothing and flip back-face normals (Blender's Backface Culling off)
+        F32 BoundsMin[3]; // local-space AABB of the vertices, the frustum culling's shape; Min > Max on an axis means no bounds (the mesh never culls)
+        F32 BoundsMax[3];
 } RendererMeshParams;
 
 /* Generational mesh handle (index and generation packed into one U64, the
@@ -278,16 +287,20 @@ typedef struct RendererCamera
         F32 FarZ; // > NearZ
 } RendererCamera;
 
-/* Point light in world space. Color is linear, Intensity is candela (the
-* glTF / KHR_lights_punctual unit, what Blender's exporter writes for a
-* point or spot light), Radius is the light's range: the falloff is
-* (1 - (d/Radius)^4)^2 / d^2. */
+/* Point light in world space. Color is linear, Intensity is radiometric
+* W/sr (Blender's exporter writes candela, W x 683 / 4pi; the loader
+* divides the 683 out so a scene lit in Blender renders with comparable
+* brightness), Radius is the light's range: the falloff is
+* (1 - (d/Radius)^4)^2 / d^2 (exactly zero at the range). */
 typedef struct RendererLight
 {
         F32 Position[3];
         F32 Color[3];
         F32 Intensity;
         F32 Radius;
+        F32 Direction[3]; // the spot's world-space aim (the node's -Z axis), zero for a point
+        F32 InnerCone; // the spot's inner half angle in radians (the penumbra's inner edge)
+        F32 OuterCone; // the spot's outer half angle in radians; > 0 marks a spot light
 } RendererLight;
 
 // Tone mapping of the composition pass (the view transform).
@@ -300,8 +313,9 @@ enum
 
 /* Directional "sun" plus ambient; the direction is the way the light travels
 * (from the scene towards the surfaces). Set AmbientColor to 0 for a pitch
-* black sky. SunColor scales like a light's color and intensity combined
-* (its magnitude is the sun's illuminance in lux, the glTF unit). */
+* black sky. SunColor scales like a light's color and intensity combined (radiometric
+* W/m^2; Blender's exporter writes lux, W/m^2 x 683, and the loader divides
+* the 683 out). */
 typedef struct RendererEnvironment
 {
         F32 SunDirection[3]; // does not need to be normalized
@@ -392,9 +406,11 @@ typedef struct RendererStats
         F32 GpuBinningMs; // GPU time of the last light binning dispatch
         F32 GpuLightingMs; // GPU time of the last lighting dispatch
         F32 GpuForwardMs; // GPU time of the last forward alpha pass (0 on frames without blended draws)
+        F32 GpuGiMs; // GPU time of the last PhosphorGI probe update (0 while the GI is off)
         F32 GpuTaaMs; // GPU time of the last temporal antialiasing resolve
         F32 GpuCompositionMs; // GPU time of the last tone mapping pass
         U32 DrawCalls; // draws recorded by the last frame
+        U32 CulledDraws; // recorded draws the last frame's culling skipped (outside the frustum, outside every cascade box)
         U32 LightCount; // lights accepted by the last frame
         U32 ClusterCount; // clusters of the current grid
         U32 Width; // current render resolution

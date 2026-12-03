@@ -35,13 +35,20 @@ typedef struct GiState
         GiParams Params; // the configured values (defaults filled in)
         GiClip Clips[GI_SDF_CLIPS_MAX];
         U32 ClipCount;
+        GiClip ProbeClips[GI_PROBE_CLIPS_MAX]; // the irradiance probe clipmap ladder: no refill queue, the update pass rotates whole levels, so every level refreshes within LevelCount frames
+        U32 ProbeClipCount;
+        Bool ProbesMoved; // a probe clip walked this frame: the update takes the fresh data whole (the ages reset)
         ContainerArray* Refills; // GiClipRefillBox elements (the slab refill work)
         ContainerArray* Invalidations; // GiClipRefillBox elements (the marked boxes)
         Bool FullyInvalidated; // InvalidateAll: every clip refills
+        Bool Active; // the GPU side's on/off switch
         U64 FrameCount;
 } GiState;
 
 static GiState GlobalGi;
+
+// the GPU side's release (GiGpu.c: the probe textures and the update pass)
+void GiGpu_Shutdown();
 
 // Lifetime
 
@@ -87,6 +94,14 @@ static void GiFillDefaults(GiParams* Params)
         {
                 Params->ScreenProbeTileSize = GI_SCREEN_PROBE_TILE_DEFAULT;
         }
+        if (Params->ProbeVoxelSize <= 0.0f)
+        {
+                Params->ProbeVoxelSize = GI_PROBE_VOXEL_DEFAULT;
+        }
+        if (Params->ProbeWidth < 4)
+        {
+                Params->ProbeWidth = GI_PROBE_WIDTH_DEFAULT;
+        }
 }
 
 Bool Gi_Initialize(const GiParams* Params)
@@ -130,13 +145,26 @@ Bool Gi_Initialize(const GiParams* Params)
                 memset(GlobalGi.Clips[I].Origin, 0, sizeof(GlobalGi.Clips[I].Origin));
                 GlobalGi.Clips[I].Snapped = false;
         }
+        if (GlobalGi.Params.RadianceClips > GI_PROBE_CLIPS_MAX) // the GPU uniform's origins stop there
+        {
+                GlobalGi.Params.RadianceClips = GI_PROBE_CLIPS_MAX;
+        }
+        GlobalGi.ProbeClipCount = GlobalGi.Params.RadianceClips;
+        for (I = 0; I < GlobalGi.ProbeClipCount; ++I)
+        {
+                GlobalGi.ProbeClips[I].VoxelSize = GiClipVoxelSize(GlobalGi.Params.ProbeVoxelSize, I);
+                memset(GlobalGi.ProbeClips[I].Origin, 0, sizeof(GlobalGi.ProbeClips[I].Origin));
+                GlobalGi.ProbeClips[I].Snapped = false;
+        }
         GlobalGi.FullyInvalidated = true; // the first frame refills everything
+        GlobalGi.Active = true;
         GlobalGi.Initialized = true;
         return true;
 }
 
 void Gi_Shutdown()
 {
+        GiGpu_Shutdown(); // the probe textures and the update pass (the device is still alive at this point)
         ContainerArray_Destroy(GlobalGi.Refills);
         ContainerArray_Destroy(GlobalGi.Invalidations);
         if (GlobalGi.Gp != NULL)
@@ -161,6 +189,7 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
         {
                 return;
         }
+        GlobalGi.ProbesMoved = false;
         if (GlobalGi.FullyInvalidated)
         {
                 // a full invalidation refills every clip around the new
@@ -222,7 +251,90 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
                         }
                 }
         }
+        // the irradiance probe clipmap walks with the camera the same way (the
+        // snapped origins ride the GPU uniform; the update pass rotates whole
+        // levels, so a moved clip needs no refill queue - its slabs' probes
+        // blend toward the fresh lighting within the rotation)
+        for (I = 0; I < GlobalGi.ProbeClipCount; ++I)
+        {
+                GiClip* Clip = &GlobalGi.ProbeClips[I];
+                F32 NewOrigin[3];
+
+                GiClipSnapOrigin(NewOrigin, Frame->ViewPosition, Clip->VoxelSize);
+                if (memcmp(NewOrigin, Clip->Origin, sizeof(NewOrigin)) != 0)
+                {
+                        // the clip walked with the camera: every probe position
+                        // is new, the update below must not let the aged
+                        // history damp the refresh
+                        GlobalGi.ProbesMoved = true;
+                }
+                memcpy(Clip->Origin, NewOrigin, sizeof(NewOrigin));
+                Clip->Snapped = true;
+        }
         ++GlobalGi.FrameCount;
+}
+
+/* Fill the GPU uniform of the probe pass: the level ladder's snapped
+ * origins with the voxel sizes, the rotating update level, the quality-scaled
+ * sample count and the frame seed of the jitter. A NULL Out is ignored; an
+ * uninitialized module zeroes it (the shading passes fall back to the flat
+ * ambient through Params.x = 0). */
+void Gi_WriteProbeUniform(GiGpuUniform* Out)
+{
+        U32 I;
+
+        if (Out == NULL)
+        {
+                return;
+        }
+        memset(Out, 0, sizeof(*Out));
+        if (!GlobalGi.Initialized || !GlobalGi.Active)
+        {
+                return; // Params.x stays 0: the shading gathers fall back to the ambient
+        }
+        for (I = 0; I < GlobalGi.ProbeClipCount && I < GI_PROBE_CLIPS_MAX; ++I)
+        {
+                const GiClip* Clip = &GlobalGi.ProbeClips[I];
+                U32 K;
+
+                for (K = 0; K < 3; ++K)
+                {
+                        // the clip's origin is the coverage CENTRE (the
+                        // snapped camera position, see GiClipSnapOrigin): the
+                        // uniform carries the min corner the shaders index
+                        // from - the grid stays centred on the camera
+                        Out->Origin[I][K] = Clip->Origin[K]
+                                - (F32)(GlobalGi.Params.ProbeWidth / 2) * Clip->VoxelSize;
+                }
+                Out->Origin[I][3] = Clip->VoxelSize;
+        }
+        {
+                GiSettings Settings;
+
+                Gi_GetSettings(&Settings);
+                Out->Params[0] = 1.0f; // active
+                Out->Params[1] = (F32)(GlobalGi.FrameCount % GlobalGi.ProbeClipCount); // the update level rotates
+                Out->Params[2] = (F32)Settings.ProbeSamples;
+        }
+        Out->Params[3] = (F32)(U32)(GlobalGi.FrameCount & 0xffff); // the jitter seed
+        Out->Gather[0] = 1.0f; // the gather intensity, 1 neutral
+        Out->Gather[1] = GlobalGi.ProbesMoved ? 1.0f : 0.0f; // the clips walked: the update takes the fresh data whole
+}
+
+// The active switch
+
+void Gi_SetActive(Bool Active)
+{
+        if (!GlobalGi.Initialized)
+        {
+                return;
+        }
+        GlobalGi.Active = Active;
+}
+
+Bool Gi_GetActive()
+{
+        return GlobalGi.Initialized && GlobalGi.Active;
 }
 
 // Quality and invalidation
@@ -315,10 +427,13 @@ void Gi_GetSettings(GiSettings* Out)
         Out->RadianceClips = Params->RadianceClips;
         Out->SurfaceCacheEntries = Params->SurfaceCacheEntries;
         Out->ScreenProbeTileSize = Params->ScreenProbeTileSize;
+        Out->ProbeVoxelSize = Params->ProbeVoxelSize;
+        Out->ProbeWidth = Params->ProbeWidth;
         // the quality-scaled budgets (the design document section 8: the
         // value scales the feed pixels, the trace distance and the filter
         // passes; at 0 the same algorithm runs as cheaply as possible)
         Out->FeedPixels = (U32)((F32)GI_FEED_PIXELS_DEFAULT * Params->Quality);
+        Out->ProbeSamples = 16 + (U32)(Params->Quality * 48.0f + 0.5f); // 16 at 0, 64 at 1
         Out->TraceDistance = GiClipHalfExtent(Params->SdfWidth,
                 GiClipVoxelSize(Params->SdfVoxelSize, GiClipClampLevel(Params->SdfClips - 1, Params->SdfClips))) * Params->Quality;
         Out->FilterPasses = 1 + (U32)(Params->Quality * 2.0f + 0.5f); // 1 at 0, 3 at 1

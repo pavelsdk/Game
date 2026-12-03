@@ -9,6 +9,7 @@
 */
 
 #include "RendererInternal.h"
+#include "../Gi/Gi.h" // the probe grid bindings of the light passes (the Gi module, or the neutral dummies)
 
 // Material sets of one descriptor pool of the module chain (a new pool joins
 // the chain whenever every set of the previous one is allocated).
@@ -225,8 +226,8 @@ static Bool RendererPipeline_CreateSamplers(RendererOutput* Output)
 static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
 {
         VkDescriptorSetLayoutBinding FrameBindings[1];
-        VkDescriptorSetLayoutBinding ComputeBindings[8];
-        VkDescriptorSetLayoutBinding ForwardBindings[3];
+        VkDescriptorSetLayoutBinding ComputeBindings[11];
+        VkDescriptorSetLayoutBinding ForwardBindings[6];
         VkDescriptorSetLayoutBinding TaaBindings[4];
         VkDescriptorSetLayoutBinding CompositionBindings[1];
         VkDescriptorSetLayoutCreateInfo Info;
@@ -254,6 +255,9 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         ComputeBindings[5].binding = 5; // hdr storage image
         ComputeBindings[6].binding = 6; // emission (the lighting pass adds it after the lights)
         ComputeBindings[7].binding = 7; // the sun shadow cascade array (the sun term of the lighting pass)
+        ComputeBindings[8].binding = 8; // the GI probe grid's A term
+        ComputeBindings[9].binding = 9; // the GI probe grid's B term
+        ComputeBindings[10].binding = 10; // the GI frame data (the probe origins and the update state)
         ComputeBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         ComputeBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         ComputeBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -262,9 +266,12 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         ComputeBindings[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         ComputeBindings[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         ComputeBindings[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ComputeBindings[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ComputeBindings[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ComputeBindings[10].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         {
                 U32 I;
-                for (I = 0; I < 8; ++I)
+                for (I = 0; I < 11; ++I)
                 {
                         ComputeBindings[I].descriptorCount = 1;
                         ComputeBindings[I].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -272,7 +279,7 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         }
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        Info.bindingCount = 8;
+        Info.bindingCount = 11;
         Info.pBindings = ComputeBindings;
         if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->ComputeSetLayout) != VK_SUCCESS)
         {
@@ -288,18 +295,30 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         ForwardBindings[0].binding = 0; // lights (frame in flight)
         ForwardBindings[1].binding = 1; // cluster light lists
         ForwardBindings[2].binding = 2; // the sun shadow cascade array
+        ForwardBindings[3].binding = 3; // the GI probe grid's A term
+        ForwardBindings[4].binding = 4; // the GI probe grid's B term
+        ForwardBindings[5].binding = 5; // the GI frame data
         ForwardBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         ForwardBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         ForwardBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ForwardBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ForwardBindings[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ForwardBindings[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         ForwardBindings[0].descriptorCount = 1;
         ForwardBindings[1].descriptorCount = 1;
         ForwardBindings[2].descriptorCount = 1;
+        ForwardBindings[3].descriptorCount = 1;
+        ForwardBindings[4].descriptorCount = 1;
+        ForwardBindings[5].descriptorCount = 1;
         ForwardBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         ForwardBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         ForwardBindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        ForwardBindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        ForwardBindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        ForwardBindings[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        Info.bindingCount = 3;
+        Info.bindingCount = 6;
         Info.pBindings = ForwardBindings;
         if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->ForwardSetLayout) != VK_SUCCESS)
         {
@@ -387,11 +406,11 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
         SetCount = Output->FrameSlotCount * 3 + 4;
         memset(Sizes, 0, sizeof(Sizes));
         Sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        Sizes[0].descriptorCount = Output->FrameSlotCount;
+        Sizes[0].descriptorCount = Output->FrameSlotCount * 3; // the frame uniform, the Gi frame data of the compute sets and of the forward sets
         Sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        Sizes[1].descriptorCount = Output->FrameSlotCount * 6 + 8; // compute: 5 each (albedo, normal, depth, emission, shadows), forward: 1 each (shadows), TAA: 3 each, composition: 1 each
+        Sizes[1].descriptorCount = Output->FrameSlotCount * 10 + 8; // compute: 7 each (albedo, normal, depth, emission, shadows, two GI probe grids), forward: 3 each (shadows, two GI probe grids), TAA: 3 each, composition: 1 each
         Sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        Sizes[2].descriptorCount = Output->FrameSlotCount * 3; // compute: lights + clusters, forward: lights + clusters
+        Sizes[2].descriptorCount = Output->FrameSlotCount * 4; // compute: lights + clusters, forward: lights + clusters
         Sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         Sizes[3].descriptorCount = Output->FrameSlotCount + 2; // compute HDR + TAA resolve
         memset(&PoolInfo, 0, sizeof(PoolInfo));
@@ -464,9 +483,9 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
 
 void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 {
-        VkWriteDescriptorSet Writes[8];
-        VkDescriptorBufferInfo BufferInfos[2];
-        VkDescriptorImageInfo ImageInfos[6];
+        VkWriteDescriptorSet Writes[11];
+        VkDescriptorBufferInfo BufferInfos[3];
+        VkDescriptorImageInfo ImageInfos[8];
         U32 I;
         U32 P;
 
@@ -490,12 +509,30 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         ImageInfos[5].sampler = Output->ShadowSampler;
         ImageInfos[5].imageView = Output->Shadow.View; // the whole cascade array, the layer is the shader's cascade index
         ImageInfos[5].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        // the GI probe grid: the Gi module's textures while it is on, the
+        // neutral dummies while it is off (the shaders never sample through
+        // the off state's zeroed uniform, but the descriptors must exist)
+        ImageInfos[6].sampler = Output->PointSampler; // the gathers fetch texels only
+        ImageInfos[7].sampler = Output->PointSampler;
+        {
+                VkImageView GiViews[2];
+
+                if (!Gi_GetProbeViews(GiViews))
+                {
+                        GiViews[0] = Output->GiDummyA.View;
+                        GiViews[1] = Output->GiDummyB.View;
+                }
+                ImageInfos[6].imageView = GiViews[0];
+                ImageInfos[7].imageView = GiViews[1];
+        }
+        ImageInfos[6].imageLayout = VK_IMAGE_LAYOUT_GENERAL; // the probe grids live and die in GENERAL (storage writes and sampled fetches)
+        ImageInfos[7].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         BufferInfos[0].offset = 0;
         BufferInfos[0].range = VK_WHOLE_SIZE;
         BufferInfos[1].buffer = Output->Cluster.Lights.Buffer;
         BufferInfos[1].offset = 0;
         BufferInfos[1].range = VK_WHOLE_SIZE;
-        for (I = 0; I < 8; ++I)
+        for (I = 0; I < 11; ++I)
         {
                 Writes[I].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 Writes[I].dstBinding = I;
@@ -509,26 +546,40 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         Writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         Writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         Writes[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        Writes[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        Writes[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        Writes[10].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         Writes[0].pImageInfo = &ImageInfos[0];
         Writes[1].pImageInfo = &ImageInfos[1];
         Writes[2].pImageInfo = &ImageInfos[2];
         Writes[5].pImageInfo = &ImageInfos[3];
         Writes[6].pImageInfo = &ImageInfos[4];
         Writes[7].pImageInfo = &ImageInfos[5];
+        Writes[8].pImageInfo = &ImageInfos[6];
+        Writes[9].pImageInfo = &ImageInfos[7];
+        Writes[10].pBufferInfo = &BufferInfos[2]; // the GI frame data (its own info: [1] is the clusters storage buffer)
         Writes[4].pBufferInfo = &BufferInfos[1];
 
-        // Compute sets (one per frame in flight: the lights buffer differs)
+        // Compute sets (one per frame in flight: the lights buffer and the GI
+        // frame data differ)
         for (I = 0; I < Output->FrameSlotCount; ++I)
         {
                 U32 W;
 
                 BufferInfos[0].buffer = Output->Frames[I].LightBuffer.Buffer;
                 Writes[3].pBufferInfo = &BufferInfos[0];
-                for (W = 0; W < 8; ++W)
+                BufferInfos[2].buffer = Gi_GetFrameUniformBuffer(I); // the per-slot GI uniform, or the zeroed dummy while the module is off
+                BufferInfos[2].offset = 0;
+                BufferInfos[2].range = VK_WHOLE_SIZE;
+                if (BufferInfos[2].buffer == VK_NULL_HANDLE)
+                {
+                        BufferInfos[2].buffer = Output->GiDummyUniform.Buffer;
+                }
+                for (W = 0; W < 11; ++W)
                 {
                         Writes[W].dstSet = Output->ComputeSets[I];
                 }
-                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 8, Writes, 0, NULL);
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 11, Writes, 0, NULL);
         }
 
         // Forward sets (one per frame in flight: the lights buffer differs):
@@ -536,9 +587,10 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         // cascade array
         for (I = 0; I < Output->FrameSlotCount; ++I)
         {
-                VkWriteDescriptorSet ForwardWrites[3];
-                VkDescriptorBufferInfo ForwardBuffers[2];
+                VkWriteDescriptorSet ForwardWrites[6];
+                VkDescriptorBufferInfo ForwardBuffers[3];
                 VkDescriptorImageInfo ShadowInfo;
+                VkDescriptorImageInfo GiInfos[2];
                 U32 W;
 
                 memset(ForwardBuffers, 0, sizeof(ForwardBuffers));
@@ -552,8 +604,24 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
                 ShadowInfo.sampler = Output->ShadowSampler;
                 ShadowInfo.imageView = Output->Shadow.View;
                 ShadowInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                memset(GiInfos, 0, sizeof(GiInfos));
+                {
+                        VkImageView GiViews[2];
+
+                        if (!Gi_GetProbeViews(GiViews))
+                        {
+                                GiViews[0] = Output->GiDummyA.View;
+                                GiViews[1] = Output->GiDummyB.View;
+                        }
+                        GiInfos[0].sampler = Output->PointSampler;
+                        GiInfos[1].sampler = Output->PointSampler;
+                        GiInfos[0].imageView = GiViews[0];
+                        GiInfos[1].imageView = GiViews[1];
+                        GiInfos[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        GiInfos[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                }
                 memset(ForwardWrites, 0, sizeof(ForwardWrites));
-                for (W = 0; W < 3; ++W)
+                for (W = 0; W < 6; ++W)
                 {
                         ForwardWrites[W].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                         ForwardWrites[W].dstSet = Output->ForwardSets[I];
@@ -566,7 +634,20 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
                 ForwardWrites[1].pBufferInfo = &ForwardBuffers[1];
                 ForwardWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 ForwardWrites[2].pImageInfo = &ShadowInfo;
-                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 3, ForwardWrites, 0, NULL);
+                ForwardWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                ForwardWrites[3].pImageInfo = &GiInfos[0];
+                ForwardWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                ForwardWrites[4].pImageInfo = &GiInfos[1];
+                ForwardWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                ForwardWrites[5].pBufferInfo = &ForwardBuffers[2];
+                ForwardBuffers[2].buffer = Gi_GetFrameUniformBuffer(I);
+                ForwardBuffers[2].offset = 0;
+                ForwardBuffers[2].range = VK_WHOLE_SIZE;
+                if (ForwardBuffers[2].buffer == VK_NULL_HANDLE)
+                {
+                        ForwardBuffers[2].buffer = Output->GiDummyUniform.Buffer;
+                }
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 6, ForwardWrites, 0, NULL);
         }
 
         // TAA sets, one per resolve parity: set P resolves into Resolve[P]
@@ -1210,6 +1291,10 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         // shader's normal offset adds the rest.
         for (I = 0; Success && I < Shaders_GetVariantCount(ShaderShadow); ++I)
         {
+                VkPipelineVertexInputStateCreateInfo ShadowVertexInput;
+                VkVertexInputAttributeDescription ShadowAttributes[2];
+                U32 AttributeCount;
+
                 C8 Name[48];
 
                 if (!Shaders_GetVariantByIndex(ShaderShadow, I, &Variant))
@@ -1217,11 +1302,36 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
                         Success = false;
                         break;
                 }
+                // the shadow vertex stage consumes the position alone (the uv
+                // only in the cutout variants, which sample the base color's
+                // alpha): binding the full G-buffer vertex input here leaves
+                // attributes 1..3 unconsumed, which the validation layer
+                // reports and some drivers reject
+                memset(ShadowAttributes, 0, sizeof(ShadowAttributes));
+                ShadowAttributes[0].location = 0;
+                ShadowAttributes[0].binding = 0;
+                ShadowAttributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+                ShadowAttributes[0].offset = 0;
+                AttributeCount = 1;
+                if ((Variant.Flags & ShaderFlagTextures) != 0)
+                {
+                        ShadowAttributes[1].location = 2; // the renderer's fixed vertex layout: location 2 is the uv
+                        ShadowAttributes[1].binding = 0;
+                        ShadowAttributes[1].format = VK_FORMAT_R32G32_SFLOAT;
+                        ShadowAttributes[1].offset = sizeof(F32) * 6;
+                        AttributeCount = 2;
+                }
+                memset(&ShadowVertexInput, 0, sizeof(ShadowVertexInput));
+                ShadowVertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+                ShadowVertexInput.vertexBindingDescriptionCount = 1;
+                ShadowVertexInput.pVertexBindingDescriptions = &VertexBinding;
+                ShadowVertexInput.vertexAttributeDescriptionCount = AttributeCount;
+                ShadowVertexInput.pVertexAttributeDescriptions = ShadowAttributes;
                 Rasterization.cullMode = (Variant.Flags & ShaderFlagDoubleSided) != 0 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
                 Rasterization.depthBiasEnable = VK_TRUE;
                 Rasterization.depthBiasConstantFactor = 2.0f;
                 Rasterization.depthBiasSlopeFactor = 2.0f;
-                if (!RendererPipeline_CreateShadowPipeline(Output, &Variant, &Output->ShadowPipelines[I], &VertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DynamicState))
+                if (!RendererPipeline_CreateShadowPipeline(Output, &Variant, &Output->ShadowPipelines[I], &ShadowVertexInput, &InputAssembly, &ViewportState, &Rasterization, &Multisample, &DynamicState))
                 {
                         Success = false;
                         break;
@@ -1281,6 +1391,24 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
 
 Bool RendererPipeline_CreateStaticObjects(RendererOutput* Output)
 {
+        // the neutral GI fallbacks: the lighting and forward sets always bind
+        // the probe grid and the GI frame data, so a shutdown or never started
+        // Gi module needs valid stand-ins (the shaders never sample them - the
+        // active flag stays 0 - but the descriptors must exist)
+        if (!RendererMemory_CreateImage3D(&Output->GiDummyA, 1, 1, 1,
+                VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage3D(&Output->GiDummyB, 1, 1, 1,
+                VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateBuffer(&Output->GiDummyUniform, (VkDeviceSize)sizeof(F32) * 4,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        {
+                RendererPipeline_DestroyStaticObjects(Output);
+                return false;
+        }
+        if (Output->GiDummyUniform.Mapped != NULL)
+        {
+                memset(Output->GiDummyUniform.Mapped, 0, (ISize)sizeof(F32) * 4); // Params.x = 0: the GI stays off
+        }
         if (!RendererPipeline_CreateSamplers(Output)
                 || !RendererPipeline_CreateSetLayouts(Output)
                 || !RendererPipeline_CreateDescriptorSets(Output)
@@ -1297,6 +1425,9 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
 {
         U32 I;
 
+        RendererMemory_DestroyBuffer(&Output->GiDummyUniform);
+        RendererMemory_DestroyImage(&Output->GiDummyB);
+        RendererMemory_DestroyImage(&Output->GiDummyA);
         for (I = 0; I < SHADER_MAX_VARIANTS; ++I)
         {
                 Vk.DestroyPipeline(GlobalRenderer.Device, Output->GBufferPipelines[I], NULL);

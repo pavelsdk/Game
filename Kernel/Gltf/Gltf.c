@@ -67,6 +67,8 @@ typedef struct GltfPrimitive
         C8 LogicScene[GLTF_LOGIC_SCENE_CHARS];
         F32 BoundsMin[3];
         F32 BoundsMax[3];
+        F32 LocalBoundsMin[3]; // the local box of the raw vertices (the mesh's culling shape)
+        F32 LocalBoundsMax[3];
         F32 Transform[16];
         const cgltf_material* Material;
 } GltfPrimitive;
@@ -93,8 +95,9 @@ typedef struct GltfRequest
         cgltf_data* Data;
         void* FileBytes; // the .gltf / .glb file itself
         ISize FileSize;
-        GltfImageSource* ImageSources;
         U32 ImageCount;
+        U32 StreamPixels; // the per-image streaming share of the texture budget (0 without images)
+        U64 StreamedTextureBytes; // estimated device bytes of the textures the uploads created
         TexturePixels* ImagePixels; // one per image, Data NULL until decoded (a failed decode stays NULL)
         GltfImageCombo** ImageCombos; // one array per image, NULL when no material references it
         U32* ImageComboCounts;
@@ -342,17 +345,6 @@ static void GltfFreeRequest(GltfRequest* Request)
         if (Request->FileBytes != NULL)
         {
                 MemoryGp_Free(GlobalGltf.Gp, Request->FileBytes);
-        }
-        if (Request->ImageSources != NULL)
-        {
-                for (I = 0; I < Request->ImageCount; ++I)
-                {
-                        if (Request->ImageSources[I].Owned && Request->ImageSources[I].Data != NULL)
-                        {
-                                MemoryGp_Free(GlobalGltf.Gp, (void*)Request->ImageSources[I].Data);
-                        }
-                }
-                MemoryGp_Free(GlobalGltf.Gp, Request->ImageSources);
         }
         if (Request->ImagePixels != NULL)
         {
@@ -901,7 +893,9 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
                 GltfComputeFlatNormals(Primitive); // the glTF spec's flat normal fallback
         }
 
-        // the world bounds of the transformed vertices (the scene system's picking shape)
+        // the world bounds of the transformed vertices (the scene system's
+        // picking shape) and the local bounds of the raw vertices (the
+        // mesh's culling shape)
         {
                 F32 WorldMin[3];
                 F32 WorldMax[3];
@@ -911,6 +905,8 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
                 {
                         WorldMin[K] = Primitive->Vertices[0].Position[K];
                         WorldMax[K] = Primitive->Vertices[0].Position[K];
+                        Primitive->LocalBoundsMin[K] = Primitive->Vertices[0].Position[K];
+                        Primitive->LocalBoundsMax[K] = Primitive->Vertices[0].Position[K];
                 }
                 for (I = 0; I < Primitive->VertexCount; ++I)
                 {
@@ -919,6 +915,14 @@ static Bool GltfDecodePrimitive(GltfRequest* Request, const cgltf_primitive* Sou
                         MathTransformPoint(Transform, Primitive->Vertices[I].Position, World);
                         for (K = 0; K < 3; ++K)
                         {
+                                if (Primitive->Vertices[I].Position[K] < Primitive->LocalBoundsMin[K])
+                                {
+                                        Primitive->LocalBoundsMin[K] = Primitive->Vertices[I].Position[K];
+                                }
+                                if (Primitive->Vertices[I].Position[K] > Primitive->LocalBoundsMax[K])
+                                {
+                                        Primitive->LocalBoundsMax[K] = Primitive->Vertices[I].Position[K];
+                                }
                                 if (World[K] < WorldMin[K])
                                 {
                                         WorldMin[K] = World[K];
@@ -1043,7 +1047,10 @@ static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
 
                 if (Light->type == cgltf_light_type_directional)
                 {
-                        if (!Request->HasSun)
+                        // a disabled sun (zero intensity or a black color) must not
+                        // override the engine's default sun with darkness
+                        if (!Request->HasSun && Light->intensity > 0.0
+                                && (Light->color[0] > 0.0 || Light->color[1] > 0.0 || Light->color[2] > 0.0))
                         {
                                 cgltf_float World[16];
                                 F32 Length;
@@ -1062,9 +1069,12 @@ static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
                                         Request->SunDirection[1] = -1.0f;
                                         Request->SunDirection[2] = 0.0f;
                                 }
-                                Request->SunColor[0] = (F32)Light->color[0] * (F32)Light->intensity;
-                                Request->SunColor[1] = (F32)Light->color[1] * (F32)Light->intensity;
-                                Request->SunColor[2] = (F32)Light->color[2] * (F32)Light->intensity;
+                                // Blender's exporter writes the sun's intensity in lux
+                                // (W/m^2 x 683, the luminous efficacy); the engine shades
+                                // radiometric W/m^2 like Blender's viewport, so the 683 goes
+                                Request->SunColor[0] = (F32)Light->color[0] * (F32)Light->intensity / 683.0f;
+                                Request->SunColor[1] = (F32)Light->color[1] * (F32)Light->intensity / 683.0f;
+                                Request->SunColor[2] = (F32)Light->color[2] * (F32)Light->intensity / 683.0f;
                                 Request->HasSun = true;
                         }
                 }
@@ -1082,8 +1092,47 @@ static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
                                 Out->Color[0] = (F32)Light->color[0];
                                 Out->Color[1] = (F32)Light->color[1];
                                 Out->Color[2] = (F32)Light->color[2];
-                                Out->Intensity = (F32)Light->intensity; // candela (the glTF unit, Blender's exporter writes W / 4pi)
-                                Out->Radius = Light->range > 0.0 ? (F32)Light->range : 100.0f; // no range in the file: an effectively unbounded reach (Blender's default point light has no cutoff)
+                                // Blender's exporter writes candela (W x 683 / 4pi); the engine
+                                // shades radiometric W/sr like Blender's viewport, so the 683 goes
+                                Out->Intensity = (F32)Light->intensity / 683.0f;
+                                // no range in the file: a reach so wide the window falloff stays
+                                // within a rounding of 1/d^2 everywhere it can matter (Blender's
+                                // default point and spot lights have no cutoff; the window is
+                                // exactly zero at the radius, so 100 m would cliff them dead)
+                                Out->Radius = Light->range > 0.0 ? (F32)Light->range : 10000.0f;
+                                if (Light->type == cgltf_light_type_spot)
+                                {
+                                        // the spot's aim and cone: glTF shines along the
+                                        // node's -Z. Blender's Spot Size is the full cone
+                                        // angle (the exporter writes the half), Blend widens
+                                        // the penumbra inward (the exporter writes the inner
+                                        // half angle); the defaults match Blender's
+                                        // unconfigured spot (Size 45 deg, Blend 0.15)
+                                        F32 Length = (F32)sqrt(World[8] * World[8] + World[9] * World[9] + World[10] * World[10]);
+
+                                        Out->OuterCone = Light->spot_outer_cone_angle > 0.0 ? (F32)Light->spot_outer_cone_angle : 0.3926991f; // 45 deg full cone
+                                        if (Out->OuterCone > 1.5707963f)
+                                        {
+                                                Out->OuterCone = 1.5707963f; // a hemisphere at the widest
+                                        }
+                                        Out->InnerCone = Light->spot_inner_cone_angle > 0.0 ? (F32)Light->spot_inner_cone_angle : Out->OuterCone * 0.85f;
+                                        if (Out->InnerCone > Out->OuterCone * 0.995f)
+                                        {
+                                                Out->InnerCone = Out->OuterCone * 0.995f; // the penumbra keeps a width (a hard edge degenerates the smoothstep)
+                                        }
+                                        if (Length > 1e-6f)
+                                        {
+                                                Out->Direction[0] = -(F32)World[8] / Length;
+                                                Out->Direction[1] = -(F32)World[9] / Length;
+                                                Out->Direction[2] = -(F32)World[10] / Length;
+                                        }
+                                        else
+                                        {
+                                                Out->Direction[0] = 0.0f;
+                                                Out->Direction[1] = 0.0f;
+                                                Out->Direction[2] = -1.0f; // an unrotated node aims down -Z anyway
+                                        }
+                                }
                                 ++Request->LightCount;
                         }
                 }
@@ -1160,18 +1209,18 @@ static Bool GltfParseStage(GltfRequest* Request)
                 }
         }
 
-        // the image sources (buffer view slices, sibling files, data URIs) and
-        // the (color space role, sampler) combinations the materials use on
-        // them (the streaming upload creates one renderer texture per pair,
-        // every view with the same pair shares it)
+        // the decoded pixels and the (color space role, sampler)
+        // combinations the materials use on them (the streaming upload
+        // creates one renderer texture per pair, every view with the same
+        // pair shares it); each image's source bytes stream into its decode
+        // job below, nothing pins them here
         Request->ImageCount = (U32)Request->Data->images_count;
         if (Request->ImageCount > 0)
         {
-                Request->ImageSources = (GltfImageSource*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(GltfImageSource), MemoryTagAssets);
                 Request->ImagePixels = (TexturePixels*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(TexturePixels), MemoryTagAssets);
                 Request->ImageCombos = (GltfImageCombo**)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(GltfImageCombo*), MemoryTagAssets);
                 Request->ImageComboCounts = (U32*)MemoryGp_Alloc(GlobalGltf.Gp, (ISize)Request->ImageCount * sizeof(U32), MemoryTagAssets);
-                if (Request->ImageSources == NULL || Request->ImagePixels == NULL
+                if (Request->ImagePixels == NULL
                         || Request->ImageCombos == NULL || Request->ImageComboCounts == NULL)
                 {
                         Request->Failed = true;
@@ -1180,17 +1229,15 @@ static Bool GltfParseStage(GltfRequest* Request)
                 memset(Request->ImagePixels, 0, (USize)Request->ImageCount * sizeof(TexturePixels));
                 memset(Request->ImageCombos, 0, (USize)Request->ImageCount * sizeof(GltfImageCombo*));
                 memset(Request->ImageComboCounts, 0, (USize)Request->ImageCount * sizeof(U32));
-                for (I = 0; I < Request->Data->images_count; ++I)
-                {
-                        // a failed source keeps an empty slot: that texture is
-                        // skipped, the material falls back to its factors
-                        GltfReadImageSource(Request, I, &Request->ImageSources[I]);
-                }
                 if (!GltfScanCombos(Request))
                 {
                         Request->Failed = true;
                         return false;
                 }
+                // the per-image streaming share: the texture budget spread
+                // over the referenced images (every decode down from its
+                // share keeps the scene's whole set inside the budget)
+                Request->StreamPixels = Textures_GetStreamingSharePixels(Request->ReferencedImageCount);
         }
 
         // the geometry
@@ -1313,25 +1360,26 @@ static Bool GltfScanCombos(GltfRequest* Request)
         return true;
 }
 
-/* Decode one image and release its owned source bytes right away (the
- * encoded file data is dead weight once the pixels exist; the decode buffer
- * itself is freed after the upload). Worker thread safe. */
+/* Decode one image: its source bytes stream in here (a file read on this
+ * worker, or a slice of the parse tree's buffer) and die right after the
+ * decode, so no stage of the load pins the scene's whole image set in
+ * memory. A decode over the streaming share arrives downscaled. Worker
+ * thread safe. */
 static void GltfDecodeImage(GltfRequest* Request, U32 Image)
 {
-        if (Request->ImageSources[Image].Data != NULL)
+        GltfImageSource Source;
+
+        GltfReadImageSource(Request, Image, &Source);
+        if (Source.Data != NULL && Source.Size > 0)
         {
-                Textures_Decode(Request->ImageSources[Image].Data, Request->ImageSources[Image].Size,
-                        &Request->ImagePixels[Image]);
+                Textures_Decode(Source.Data, Source.Size, Request->StreamPixels, &Request->ImagePixels[Image]);
                 // a failed decode leaves the slot zeroed: the texture is
                 // skipped, the material falls back to its factors
         }
-        if (Request->ImageSources[Image].Owned)
+        if (Source.Owned && Source.Data != NULL)
         {
-                MemoryGp_Free(GlobalGltf.Gp, (void*)Request->ImageSources[Image].Data);
+                MemoryGp_Free(GlobalGltf.Gp, (void*)Source.Data);
         }
-        Request->ImageSources[Image].Data = NULL; // consumed: the free path must not touch it again
-        Request->ImageSources[Image].Size = 0;
-        Request->ImageSources[Image].Owned = false;
 }
 
 /* Upload one decoded image's combinations to the texture store and free the
@@ -1358,6 +1406,11 @@ static void GltfUploadImage(GltfRequest* Request, U32 Image)
                         Params.Sampler = Combo->Sampler;
                         Params.Name = Request->Data->images[Image].name;
                         Combo->Texture = Textures_Create(&Params); // content addressed: identical pairs share
+                        if (Combo->Texture != TEXTURE_INVALID)
+                        {
+                                // RGBA8 plus the full mip chain: a third again
+                                Request->StreamedTextureBytes += (U64)Request->ImagePixels[Image].Width * Request->ImagePixels[Image].Height * 16 / 3;
+                        }
                 }
                 Textures_FreePixels(&Request->ImagePixels[Image]);
         }
@@ -1851,6 +1904,8 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                                 MeshParams.Emissive[2] = Record->Emissive[2];
                                 MeshParams.EmissiveStrength = Record->EmissiveStrength; // Blender's Emission: the emissive G-buffer channel carries it into the lighting pass
                                 memcpy(MeshParams.UvTransforms, Record->UvTransforms, sizeof(MeshParams.UvTransforms)); // the Mapping node's transform per texture slot
+                                memcpy(MeshParams.BoundsMin, Primitive->LocalBoundsMin, sizeof(MeshParams.BoundsMin)); // the culling shape
+                                memcpy(MeshParams.BoundsMax, Primitive->LocalBoundsMax, sizeof(MeshParams.BoundsMax));
                                 MeshParams.BaseColorTexture = Textures_GetRendererTexture(Record->BaseColorTexture);
                                 MeshParams.NormalTexture = Textures_GetRendererTexture(Record->NormalTexture);
                                 MeshParams.MetallicRoughnessTexture = Textures_GetRendererTexture(Record->MetallicRoughnessTexture);
@@ -1900,6 +1955,7 @@ static GltfSceneHandle GltfAssembleRequest(GltfRequest* Request)
                                 ++Scene->Stats.FailedTextureCount;
                         }
                 }
+                Scene->Stats.StreamedTextureBytes = Request->StreamedTextureBytes;
         }
         GltfUnregisterRequest(Request);
         GltfFreeRequest(Request);

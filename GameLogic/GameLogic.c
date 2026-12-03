@@ -147,10 +147,23 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
         {
                 if (Info.ActivePath[0] != '\0')
                 {
-                        Logging_Write(LoggingLevelInfo, LoggingCategoryAssets, "scene active: %s (%u instances, %u textures)", Info.ActivePath, Info.InstanceCount, Info.TextureCount);
+                        Logging_Write(LoggingLevelInfo, LoggingCategoryAssets, "scene active: %s (%u instances, %u textures, %u MiB streamed)", Info.ActivePath, Info.InstanceCount, Info.TextureCount, (U32)(Info.StreamedTextureBytes >> 20));
                         if (Info.FailedTextureCount > 0)
                         {
                                 Logging_Write(LoggingLevelWarning, LoggingCategoryAssets, "scene texture loads failed: %u (unreadable or undecodable images, those materials render with their factors)", Info.FailedTextureCount);
+                        }
+                        {
+                                F32 SunDirection[3];
+                                F32 SunColor[3];
+
+                                if (Scenes_GetSun(SunDirection, SunColor)) // the scene's directional light drives the sun
+                                {
+                                        Logging_Write(LoggingLevelInfo, LoggingCategoryAssets, "scene sun: direction (%.2f, %.2f, %.2f), color (%.2f, %.2f, %.2f)", SunDirection[0], SunDirection[1], SunDirection[2], SunColor[0], SunColor[1], SunColor[2]);
+                                }
+                                else
+                                {
+                                        Logging_Write(LoggingLevelInfo, LoggingCategoryAssets, "no scene sun: the engine default drives the sun and the shadows");
+                                }
                         }
                 }
                 Utils_CopyString(State->LastActivePath, Info.ActivePath, (ISize)sizeof(State->LastActivePath));

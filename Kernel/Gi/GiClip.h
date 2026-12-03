@@ -55,6 +55,27 @@ static inline F32 GiClipHalfExtent(U32 Width, F32 VoxelSize)
         return (F32)Width * VoxelSize * 0.5f;
 }
 
+/* The clip level that covers a world point at Distance from the camera: the
+ * level whose half extent first reaches the distance (level 0 near, one
+ * coarser per doubling), clamped into the ladder. Keep in sync with the
+ * GiGather level selection of Lighting.comp / Forward.frag. */
+static inline U32 GiClipLevelForDistance(F32 Distance, U32 Width, F32 BaseVoxelSize, U32 ClipCount)
+{
+    F32 Reach = GiClipHalfExtent(Width, BaseVoxelSize);
+    U32 Level = 0;
+
+    if (ClipCount == 0)
+    {
+        return 0;
+    }
+    while (Level + 1 < ClipCount && Distance > Reach)
+    {
+        ++Level;
+        Reach *= 2.0f;
+    }
+    return Level;
+}
+
 /* The clip origin (coverage centre) of a camera position: snapped to a
  * multiple of the clip's own voxel size, per axis. */
 static inline void GiClipSnapOrigin(F32 Origin[3], const F32 CameraPosition[3], F32 VoxelSize)

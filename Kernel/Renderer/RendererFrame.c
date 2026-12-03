@@ -5,6 +5,7 @@
 */
 
 #include "RendererInternal.h"
+#include "../Gi/Gi.h" // the probe update pass records between the lighting and the resolve
 #include "../Utils/Math.h"
 #include "../Time/Time.h"
 
@@ -68,9 +69,10 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         Output->Stats.GpuBinningMs = (F32)Diff[2] * Scale;
         Output->Stats.GpuLightingMs = (F32)Diff[3] * Scale;
         Output->Stats.GpuForwardMs = (F32)Diff[4] * Scale;
-        Output->Stats.GpuTaaMs = (F32)Diff[5] * Scale;
-        Output->Stats.GpuCompositionMs = (F32)Diff[6] * Scale;
-        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3] + Diff[4] + Diff[5] + Diff[6]) * Scale;
+        Output->Stats.GpuGiMs = (F32)Diff[5] * Scale;
+        Output->Stats.GpuTaaMs = (F32)Diff[6] * Scale;
+        Output->Stats.GpuCompositionMs = (F32)Diff[7] * Scale;
+        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3] + Diff[4] + Diff[5] + Diff[6] + Diff[7]) * Scale;
         Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
 }
 
@@ -91,6 +93,74 @@ static F32 RendererFrame_Halton(U32 Index, U32 Base)
         return Result;
 }
 
+/* The six boundary planes of a clip matrix (world to clip): the four side
+ * frustum planes, near and far. The rows of the combined matrix (column
+ * major storage) carry them directly; every plane normalizes, so the box
+ * test below compares apples to apples. */
+static void RendererFrame_ClipPlanes(F32 Planes[6][4], const F32 Matrix[16])
+{
+        // the row pairs: [row3+row0, row3-row0, row3+row1, row3-row1, row2, row3-row2]
+        static const U32 RowIndices[6][2] = {
+                { 3, 0 }, { 3, 0 }, { 3, 1 }, { 3, 1 }, { 2, 2 }, { 3, 2 }
+        };
+        static const F32 Signs[6] = { 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f };
+        U32 P;
+
+        for (P = 0; P < 6; ++P)
+        {
+                F32 Plane[4];
+                F32 Length;
+                U32 K;
+
+                for (K = 0; K < 4; ++K)
+                {
+                        Plane[K] = Matrix[RowIndices[P][0] + K * 4] + Signs[P] * Matrix[RowIndices[P][1] + K * 4];
+                }
+                Length = sqrtf(Plane[0] * Plane[0] + Plane[1] * Plane[1] + Plane[2] * Plane[2]);
+                if (Length > 1e-12f)
+                {
+                        for (K = 0; K < 4; ++K)
+                        {
+                                Planes[P][K] = Plane[K] / Length;
+                        }
+                }
+                else
+                {
+                        memset(Planes[P], 0, sizeof(Planes[P])); // a degenerate plane rejects nothing
+                }
+        }
+}
+
+/* The axis-aligned box against the clip planes: the positive vertex (the
+ * box corner furthest along each plane normal) must stay inside every
+ * plane. An inverted box (Min > Max on an axis) carries no bounds: always
+ * visible, the caller's shape for unbounded draws. */
+static Bool RendererFrame_BoxVisible(const F32 Planes[6][4], const F32 Min[3], const F32 Max[3])
+{
+        U32 P;
+
+        if (Min[0] > Max[0] || Min[1] > Max[1] || Min[2] > Max[2])
+        {
+                return true;
+        }
+        for (P = 0; P < 6; ++P)
+        {
+                const F32* Plane = Planes[P];
+                F32 Positive[3];
+                U32 K;
+
+                for (K = 0; K < 3; ++K)
+                {
+                        Positive[K] = Plane[K] > 0.0f ? Max[K] : Min[K];
+                }
+                if (Plane[0] * Positive[0] + Plane[1] * Positive[1] + Plane[2] * Positive[2] + Plane[3] < 0.0f)
+                {
+                        return false;
+                }
+        }
+        return true;
+}
+
 /* The sun shadow cascades (the shadow term of the GI design document: one
  * orthographic box per frustum slice, fitted in light space and snapped onto
  * its own texel grid). The light basis depends only on the sun direction and
@@ -107,6 +177,7 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
         F32 Forward[3];
         F32 Split[RENDERER_SHADOW_CASCADES];
         F32 Texel[RENDERER_SHADOW_CASCADES];
+        F32 ShadowFar;
         F32 TanHalf;
         F32 Aspect;
         F32 AngularDiameter;
@@ -163,14 +234,20 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
         Aspect = (F32)Output->Width / (F32)Output->Height;
         // Blender's default sun disc: 0.526 degrees
         AngularDiameter = Environment->SunAngularDiameter > 0.0f ? Environment->SunAngularDiameter : 0.0091829f;
+        // the fitting range: a kilometres far plane must not blow the first
+        // cascade to hundreds of metres and smear every penumbra, so the
+        // cascades cover the bounded distance and the shadow term fades out
+        // over its last tenth (the shaders read it from ShadowParams.z)
+        ShadowFar = Camera->FarZ > RENDERER_SHADOW_DISTANCE ? RENDERER_SHADOW_DISTANCE : Camera->FarZ;
+        Uniform->ShadowParams[2] = ShadowFar;
         for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
         {
                 F32 Blend = (F32)(C + 1) / (F32)RENDERER_SHADOW_CASCADES;
                 F32 HalfExtent;
 
                 // the practical split blend: geometric near the camera, uniform far
-                Split[C] = 0.8f * Camera->NearZ * powf(Camera->FarZ / Camera->NearZ, Blend)
-                        + 0.2f * (Camera->NearZ + (Camera->FarZ - Camera->NearZ) * Blend);
+                Split[C] = 0.8f * Camera->NearZ * powf(ShadowFar / Camera->NearZ, Blend)
+                        + 0.2f * (Camera->NearZ + (ShadowFar - Camera->NearZ) * Blend);
                 // the texel size depends only on the cascade depth, the fov and the
                 // resolution: never on the camera pose, so the grid stays put
                 HalfExtent = Split[C] * TanHalf * (Aspect > 1.0f ? Aspect : 1.0f);
@@ -411,6 +488,52 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
                 Gpu->ColorIntensity[1] = Lights[I].Color[1];
                 Gpu->ColorIntensity[2] = Lights[I].Color[2];
                 Gpu->ColorIntensity[3] = Lights[I].Intensity;
+                // the spot cone (Blender's Spot Size and Blend): the aim rotates
+                // into view space (a rigid transform keeps the unit length), the w
+                // pair carries the outer and inner half-angle cosines; a point
+                // light carries the neutral cone, where the shader's mix stays 1
+                if (Lights[I].OuterCone > 0.0f && Lights[I].OuterCone < 3.14159265f)
+                {
+                        F32 Direction[3];
+                        F32 Length;
+                        U32 K;
+
+                        Length = 0.0f;
+                        for (K = 0; K < 3; ++K)
+                        {
+                                Length += Lights[I].Direction[K] * Lights[I].Direction[K];
+                        }
+                        Length = sqrtf(Length);
+                        if (Length > 1e-6f)
+                        {
+                                for (K = 0; K < 3; ++K)
+                                {
+                                        Direction[K] = Lights[I].Direction[K] / Length;
+                                }
+                                Gpu->SpotDirection[0] = Uniform->View[0] * Direction[0] + Uniform->View[4] * Direction[1] + Uniform->View[8] * Direction[2];
+                                Gpu->SpotDirection[1] = Uniform->View[1] * Direction[0] + Uniform->View[5] * Direction[1] + Uniform->View[9] * Direction[2];
+                                Gpu->SpotDirection[2] = Uniform->View[2] * Direction[0] + Uniform->View[6] * Direction[1] + Uniform->View[10] * Direction[2];
+                        }
+                        else
+                        {
+                                Gpu->SpotDirection[0] = 0.0f;
+                                Gpu->SpotDirection[1] = 0.0f;
+                                Gpu->SpotDirection[2] = -1.0f; // no aim in the data: straight down the view axis
+                        }
+                        Gpu->SpotDirection[3] = cosf(Lights[I].OuterCone);
+                        Gpu->SpotParams[0] = cosf(Lights[I].InnerCone > 0.0f && Lights[I].InnerCone < Lights[I].OuterCone * 0.995f
+                                ? Lights[I].InnerCone : Lights[I].OuterCone * 0.85f); // Blender's default Blend: a 15 percent penumbra
+                        Gpu->SpotParams[1] = 1.0f;
+                }
+                else
+                {
+                        Gpu->SpotDirection[0] = 0.0f;
+                        Gpu->SpotDirection[1] = 0.0f;
+                        Gpu->SpotDirection[2] = -1.0f;
+                        Gpu->SpotDirection[3] = -2.0f;
+                        Gpu->SpotParams[0] = -1.0f; // the neutral cone: the smoothstep never ramps, the mix stays 1
+                        Gpu->SpotParams[1] = 0.0f;
+                }
         }
 
         // this frame's unjittered state becomes the next frame's reprojection
@@ -660,15 +783,56 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
 Bool RendererOutput_DrawMesh(RendererOutput* Output, RendererMeshHandle Mesh, const F32 Transform[16])
 {
         RendererDraw Draw;
+        const RendererMesh* Record;
 
         if (!GlobalRenderer.Initialized || Output == NULL || Mesh == RENDERER_MESH_INVALID || Transform == NULL
                 || !Output->FrameBegun || !Output->FrameValid
-                || HandlePool_Resolve(GlobalRenderer.MeshPool, Mesh) == NULL) // a stale handle draws nothing
+                || (Record = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Mesh)) == NULL) // a stale handle draws nothing
         {
                 return false;
         }
         Draw.Mesh = Mesh;
         memcpy(Draw.Model, Transform, sizeof(F32) * 16);
+        // the world box: the mesh's local box through the model transform
+        // (the eight corners, axis aligned again); a mesh without bounds
+        // keeps the inverted sentinel and never culls
+        if (Record->BoundsMin[0] > Record->BoundsMax[0] || Record->BoundsMin[1] > Record->BoundsMax[1]
+                || Record->BoundsMin[2] > Record->BoundsMax[2])
+        {
+                Draw.BoundsMin[0] = 1.0f;
+                Draw.BoundsMax[0] = -1.0f;
+                Draw.BoundsMin[1] = Draw.BoundsMin[2] = Draw.BoundsMax[1] = Draw.BoundsMax[2] = 0.0f;
+        }
+        else
+        {
+                F32 Corner[3];
+                U32 CornerIndex;
+
+                Draw.BoundsMin[0] = Draw.BoundsMin[1] = Draw.BoundsMin[2] = 1e30f;
+                Draw.BoundsMax[0] = Draw.BoundsMax[1] = Draw.BoundsMax[2] = -1e30f;
+                for (CornerIndex = 0; CornerIndex < 8; ++CornerIndex)
+                {
+                        F32 World[3];
+                        U32 K;
+
+                        for (K = 0; K < 3; ++K)
+                        {
+                                Corner[K] = (CornerIndex & (1 << K)) != 0 ? Record->BoundsMax[K] : Record->BoundsMin[K];
+                        }
+                        MathTransformPoint(Draw.Model, Corner, World);
+                        for (K = 0; K < 3; ++K)
+                        {
+                                if (World[K] < Draw.BoundsMin[K])
+                                {
+                                        Draw.BoundsMin[K] = World[K];
+                                }
+                                if (World[K] > Draw.BoundsMax[K])
+                                {
+                                        Draw.BoundsMax[K] = World[K];
+                                }
+                        }
+                }
+        }
         if (ContainerArray_Push(Output->Draws, &Draw) == NULL) // the array keeps its state, the draw is skipped
         {
                 return false;
@@ -689,6 +853,7 @@ Bool RendererOutput_EndFrame(RendererOutput* Output)
         {
                 return true; // minimized frame: nothing recorded, nothing submitted
         }
+        Output->Stats.CulledDraws = 0;
         Success = RendererFrame_Record(Output) && RendererFrame_RecordComposition(Output);
         if (Success)
         {
@@ -876,6 +1041,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 const RendererDraw* ShadowDraws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
                 const RendererGpuFrame* ShadowUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
                 U32 ShadowDrawCount = ContainerArray_GetCount(Output->Draws);
+                F32 CascadePlanes[RENDERER_SHADOW_CASCADES][6][4]; // each cascade's fitted light box in world space
                 VkImageMemoryBarrier2 ShadowBarrier;
                 VkRenderingAttachmentInfo ShadowAttachment;
                 VkRenderingInfo ShadowInfo;
@@ -884,6 +1050,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 U32 C;
                 U32 D;
                 U32 BoundVariant = (U32)-1;
+
+                for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
+                {
+                        F32 ClipWorld[16];
+
+                        MathMultiply(ClipWorld, ShadowUniform->ShadowViewProj[C], ShadowUniform->View); // world -> light clip
+                        RendererFrame_ClipPlanes(CascadePlanes[C], ClipWorld);
+                }
 
                 memset(&ShadowBarrier, 0, sizeof(ShadowBarrier));
                 ShadowBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -932,6 +1106,13 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         Vk.CmdBeginRendering(Command, &ShadowInfo);
                         Vk.CmdSetViewport(Command, 0, 1, &ShadowViewport);
                         Vk.CmdSetScissor(Command, 0, 1, &ShadowScissor);
+                        // local -> light clip, per cascade the world transform of the
+                        // fitted light box composed ahead of the draws (the cascade's
+                        // ShadowViewProj maps view space; the vertex stage feeds it
+                        // local positions, so each draw rides View * Model through it)
+                        F32 LightClip[16];
+
+                        MathMultiply(LightClip, ShadowUniform->ShadowViewProj[C], ShadowUniform->View);
                         for (D = 0; D < ShadowDrawCount; ++D)
                         {
                                 const RendererDraw* Draw = &ShadowDraws[D];
@@ -939,6 +1120,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
                                 F32 ShadowPush[28]; // cascade light view-projection, alpha cutoff, the base color Mapping node transform
                                 VkDeviceSize Offset = 0;
 
+                                if (!RendererFrame_BoxVisible(CascadePlanes[C], Draw->BoundsMin, Draw->BoundsMax))
+                                {
+                                        continue; // outside this cascade's fitted light box: it cannot shadow the slice
+                                }
                                 if (Mesh == NULL || Mesh->ShadowVariant == (U32)-1)
                                 {
                                         continue; // a stale handle, or a mesh that never casts (the blended glass)
@@ -948,7 +1133,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                                         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipelines[Mesh->ShadowVariant]);
                                         BoundVariant = Mesh->ShadowVariant;
                                 }
-                                memcpy(ShadowPush, ShadowUniform->ShadowViewProj[C], sizeof(F32) * 16);
+                                MathMultiply(ShadowPush, LightClip, Draw->Model);
                                 ShadowPush[16] = Mesh->AlphaCutoff;
                                 ShadowPush[17] = 0.0f;
                                 ShadowPush[18] = 0.0f;
@@ -1059,9 +1244,11 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 const RendererDraw* Draws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
                 const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
                 U32 DrawCount = ContainerArray_GetCount(Output->Draws);
+                F32 FrustumPlanes[6][4]; // the main camera's frustum in world space
                 U32 I;
                 U32 BoundVariant = (U32)-1;
 
+                RendererFrame_ClipPlanes(FrustumPlanes, FrameUniform->ViewProj);
                 for (I = 0; I < DrawCount; ++I)
                 {
                         const RendererDraw* Draw = &Draws[I];
@@ -1069,6 +1256,11 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         F32 PushConstants[60]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms
                         VkDeviceSize Offset = 0;
 
+                        if (!RendererFrame_BoxVisible(FrustumPlanes, Draw->BoundsMin, Draw->BoundsMax))
+                        {
+                                ++Output->Stats.CulledDraws; // outside the frustum: neither the deferred nor the forward pass records it
+                                continue;
+                        }
                         if (Mesh == NULL)
                         {
                                 continue; // the handle went stale (a destroy after the draw was queued): skip the draw
@@ -1344,7 +1536,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 if (Output->TimestampPool != VK_NULL_HANDLE)
                 {
                         Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
                 }
 
                 // back to the layouts the resolve pass expects (the same state
@@ -1385,12 +1577,13 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 // the pass's span reads as zero (an unwritten query would
                 // corrupt the following deltas)
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
         }
 
-        // (9) HDR to the TAA resolve (the jittered samples, read back with the
-        // matching jittered InvProj so the reconstructed view position is
-        // exact)
+        // (9) HDR to the compute readers (the jittered samples, read back with
+        // the matching jittered InvProj so the reconstructed view position is
+        // exact): the GI probe update reads the lit frame here, the TAA
+        // resolve follows it
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1409,7 +1602,34 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (10) temporal antialiasing resolve: blends the reprojected history
+        // (10) the PhosphorGI probe update: every probe of the rotating level
+        // gathers a stochastic subset of the lit pixels (the finished HDR
+        // carries the direct light, the emissive surfaces and the previous
+        // frames' indirect light) and blends its directional irradiance
+        // toward them. The frame's own gathers already ran (the lighting and
+        // forward passes read the previous updates); the written probes hand
+        // off to the next frame's shading passes.
+        {
+                GiGpuFrame GiFrame;
+
+                memset(&GiFrame, 0, sizeof(GiFrame));
+                GiFrame.HdrView = Output->Hdr.View;
+                GiFrame.AlbedoView = Output->Albedo.View;
+                GiFrame.NormalView = Output->Normal.View;
+                GiFrame.DepthView = Output->Depth.View;
+                GiFrame.Width = Output->Width;
+                GiFrame.Height = Output->Height;
+                GiFrame.FrameSlot = Output->FrameIndex;
+                GiFrame.FrameSet = Frame->FrameSet;
+                Gi_RecordUpdate(Command, &GiFrame);
+        }
+        if (Output->TimestampPool != VK_NULL_HANDLE)
+        {
+                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+        }
+
+        // (11) temporal antialiasing resolve: blends the reprojected history
         // into the current HDR image (a copy while the antialiasing is off or
         // the history is invalid)
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipeline);
@@ -1419,10 +1639,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 7);
         }
 
-        // (11) the resolved image to the composition pass
+        // (12) the resolved image to the composition pass
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1525,7 +1745,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 7);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 8);
         }
 
         // (12) hand the swapchain image to the presentation engine

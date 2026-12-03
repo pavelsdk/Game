@@ -21,8 +21,9 @@
 
 // Timestamps written per frame slot: frame start, after the shadow cascades,
 // after the G-buffer pass, after light binning, after lighting, after the
-// forward alpha pass, after the TAA resolve, after composition.
-#define RENDERER_TIMESTAMP_QUERIES 8
+// forward alpha pass, after the GI probe update, after the TAA resolve,
+// after composition.
+#define RENDERER_TIMESTAMP_QUERIES 9
 
 // Bounded surface format enumeration; a surface with more formats than this
 // is scanned truncated (the bounded query returns VK_INCOMPLETE).
@@ -32,6 +33,12 @@
  * RENDERER_SHADOW_SIZE square depth, one cascade per layer. */
 #define RENDERER_SHADOW_CASCADES 4
 #define RENDERER_SHADOW_SIZE 2048
+
+/* The farthest world distance the cascades cover. The fitting splits the
+ * camera's frustum range, so a kilometres far plane would fit the first
+ * cascade to hundreds of metres and smear every penumbra to nothing; the
+ * shadow term fades out over the last tenth instead. */
+#define RENDERER_SHADOW_DISTANCE 256.0f
 
 /* Every Vulkan command the module uses, resolved at initialization
  * (instance level via vkGetInstanceProcAddr, device level via
@@ -215,13 +222,15 @@ typedef struct RendererGpuFrame
         F32 ShadowSplit[4]; // view-space far distance of each cascade
         F32 ShadowTexel[4]; // world texel size of each cascade (the normal offset scale)
         F32 ShadowKernel[4]; // PCF kernel radius of each cascade, in texels (the sun penumbra)
-        F32 ShadowParams[4]; // x: shadows on, y: normal offset strength, z,w unused
+        F32 ShadowParams[4]; // x: shadows on, y: normal offset strength, z: the fitted range's end (the fade), w unused
 } RendererGpuFrame;
 
 typedef struct RendererGpuLight
 {
         F32 PositionRadius[4]; // view-space xyz, radius
         F32 ColorIntensity[4]; // rgb, intensity
+        F32 SpotDirection[4]; // view-space xyz (normalized), w: cos(outer half angle)
+        F32 SpotParams[4]; // x: cos(inner half angle), y: 1 spot / 0 point
 } RendererGpuLight;
 
 // Per-allocation Vulkan resource wrappers (one dedicated VkDeviceMemory each)
@@ -285,6 +294,8 @@ typedef struct RendererDraw
 {
         RendererMeshHandle Mesh; // resolved at record time: a stale handle skips the draw
         F32 Model[16];
+        F32 BoundsMin[3]; // world-space AABB of the drawn mesh (the local box through the model transform)
+        F32 BoundsMax[3]; // Min > Max on an axis: no bounds, the draw always passes the culling
 } RendererDraw;
 
 // One blended draw of the forward pass: the index into the draw list and
@@ -300,6 +311,8 @@ typedef struct RendererMesh
         RendererBuffer VertexBuffer;
         RendererBuffer IndexBuffer;
         U32 IndexCount;
+        F32 BoundsMin[3]; // local-space AABB of the vertices (Min > Max on an axis: unset, the mesh never culls)
+        F32 BoundsMax[3];
         F32 BaseColor[3];
         F32 Roughness;
         F32 Metallic;
@@ -375,6 +388,9 @@ struct RendererOutput
         RendererImage Shadow; // the cascade array image; View is the whole-array 2D_ARRAY view (sampled by the light passes)
         VkImageView ShadowLayerViews[RENDERER_SHADOW_CASCADES]; // one 2D view per layer (the cascade rendering attachments)
         VkSampler ShadowSampler; // the comparison sampler of the PCF lookup
+        RendererImage GiDummyA; // the neutral GI bindings while the Gi module is off (a 1x1x1 probe grid)
+        RendererImage GiDummyB;
+        RendererBuffer GiDummyUniform; // zeroed: Params.x = 0 keeps the gathers off
         Bool Shadows; // the sun cascades render and shade (RendererOutputParams.Shadows picks the initial state)
         VkPipeline BinningPipeline;
         VkPipeline LightingPipeline;
@@ -456,6 +472,10 @@ Bool RendererMemory_CreateImageMips(RendererImage* Out, U32 Width, U32 Height, U
  * view; create per-layer views yourself when a pass renders into single
  * layers (the shadow cascades). */
 Bool RendererMemory_CreateImageArray(RendererImage* Out, U32 Width, U32 Height, U32 ArrayLayers, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
+
+/* Create a 3D image (Depth slices) with one whole-volume 3D view (the GI
+ * probe grids: the levels stack along the depth axis). */
+Bool RendererMemory_CreateImage3D(RendererImage* Out, U32 Width, U32 Height, U32 Depth, VkFormat Format, VkImageUsageFlags Usage, VkImageAspectFlags Aspect);
 
 void RendererMemory_DestroyImage(RendererImage* Image);
 

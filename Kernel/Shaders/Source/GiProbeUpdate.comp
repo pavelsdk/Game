@@ -1,0 +1,192 @@
+#version 450
+
+// GiProbeUpdate.comp - the PhosphorGI irradiance probe update (the design
+// document's radiance/irradiance grid, sections 5.1 and 6.4): one thread per
+// probe of the rotating update level (one level per frame, so every level
+// refreshes within LevelCount frames). Each probe gathers a stochastic
+// subset of the frame's lit pixels and blends its directional irradiance
+// E(n) = A + B*n toward them: A is the mean irradiance, B the linear
+// direction term (a first order fit of the hemisphere integral, exact for
+// constant and linear radiance over the sphere).
+//
+// The estimate integrates the visible lit surface as seen by the probe: a
+// sample's form factor weight is cos(surface normal, toward the probe) times
+// the pixel's solid angle at the probe ((pixel world footprint / distance)^2
+// = (view distance / probe distance)^2 through the camera's angular pixel
+// size), bounded so near surfaces cannot dominate. The finished HDR image
+// carries the direct light, the emissive surfaces and the previous frames'
+// indirect light, so the bounces accumulate over time.
+//
+// The push constant picks the level: -1 clears the whole stacked texture
+// (the first use defines the content; the clear invocation covers the full
+// depth of every level at once).
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(push_constant) uniform PushData
+{
+        float Level; // the level to update, -1 clears everything
+} Push;
+
+// set 1: the update pass bindings
+
+layout(std140, set = 1, binding = 0) uniform GiData
+{
+        vec4 Origin[3]; // per level: xyz = the min corner (world, snapped), w = the voxel size
+        vec4 Params; // x: active, y: the update level, z: the sample count, w: the frame seed
+        vec4 Gather; // x: the gather intensity (1 neutral)
+} Gi;
+layout(set = 1, binding = 1, rgba16f) uniform image3D ProbesAStorage; // rgb = the A term, a = the convergence age
+layout(set = 1, binding = 2, rgba16f) uniform image3D ProbesBStorage; // rgb = the B term
+layout(set = 1, binding = 3) uniform sampler3D ProbesA; // the history read
+layout(set = 1, binding = 4) uniform sampler3D ProbesB;
+layout(set = 1, binding = 5) uniform sampler2D HdrImage; // the lit frame (GENERAL)
+layout(set = 1, binding = 6) uniform sampler2D GAlbedo;
+layout(set = 1, binding = 7) uniform sampler2D GNormal;
+layout(set = 1, binding = 8) uniform sampler2D GDepth;
+
+// set 0: the renderer's frame uniform (the whole block, kept in sync with
+// GBuffer.vert / Lighting.comp - the pass only reads View, InvProj,
+// ViewPosition and Params)
+
+layout(std140, set = 0, binding = 0) uniform FrameData
+{
+        mat4 View;
+        mat4 Proj;
+        mat4 ViewProj;
+        mat4 InvProj;
+        vec4 ClusterGrid; // x,y,z: grid dims, w: cluster count
+        vec4 ClusterParams; // x: near, y: far, z: slice scale, w: unused
+        vec4 ViewPosition; // xyz in world space
+        vec4 Ambient; // rgb ambient color, w unused
+        vec4 SunDirection; // xyz view space, w unused
+        vec4 SunColor; // rgb, w unused
+        vec4 Params; // x: light count, y: exposure, z: output width, w: output height
+        mat4 Reproject; // view space to the previous frame's unjittered clip space (the TAA reprojection)
+        vec4 Jitter; // x,y: current subpixel jitter, z,w: previous (texels; 0 without antialiasing)
+        vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
+        mat4 ShadowViewProj[4]; // view space -> cascade light clip (the sun shadow cascades)
+        vec4 ShadowSplit; // view-space far distance of each cascade
+        vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
+        vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
+} Frame;
+
+uint Hash(uint V)
+{
+        V ^= V >> 16;
+        V *= 0x7feb352du;
+        V ^= V >> 15;
+        V *= 0x846ca68bu;
+        V ^= V >> 16;
+        return V;
+}
+
+void main()
+{
+        int Width = textureSize(ProbesA, 0).x; // the probe count per axis
+        ivec3 Cell = ivec3(gl_GlobalInvocationID.xyz);
+
+        // the clear mode: the invocation covers the whole stacked depth
+        if (Push.Level < -0.5)
+        {
+                imageStore(ProbesAStorage, Cell, vec4(0.0));
+                imageStore(ProbesBStorage, Cell, vec4(0.0));
+                return;
+        }
+        int Level = int(Push.Level + 0.5);
+        if (Cell.x >= Width || Cell.y >= Width || Cell.z >= Width)
+        {
+                return;
+        }
+        ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
+
+        vec3 Voxel = vec3(Gi.Origin[Level].w);
+        vec3 ProbePos = Gi.Origin[Level].xyz + (vec3(Cell) + 0.5) * Voxel;
+        vec4 HistoryA = texelFetch(ProbesA, Texel, 0);
+        vec3 HistoryB = texelFetch(ProbesB, Texel, 0).rgb;
+        float Age = HistoryA.a;
+
+        // the clips walked with the camera this frame: every probe position
+        // is new, the aged history must not damp the refresh
+        if (Gi.Gather.y > 0.5)
+        {
+                Age = 0.0;
+        }
+
+        // the seed walks per probe and per frame, so every probe samples its
+        // own stochastic subset of the screen and the subsets rotate
+        uint Seed = Hash((uint(Gi.Params.w) ^ 0x9e3779b9u) * 2654435761u
+                + uint(Cell.x) * 1597334677u + uint(Cell.y) * 3812015801u + uint(Cell.z) * 2798796415u);
+        mat3 InvRotation = transpose(mat3(Frame.View)); // view -> world for directions (the view is rigid)
+        float TanHalf = -Frame.InvProj[1].y; // the vertical half angle tangent
+        int Samples = int(Gi.Params.z);
+        vec3 SumA = vec3(0.0);
+        vec3 SumB = vec3(0.0);
+        float Count = 0.0;
+        for (int S = 0; S < Samples; ++S)
+        {
+                Seed = Hash(Seed);
+                uint Px = (Seed >> 8) % uint(Frame.Params.z); // width
+                Seed = Hash(Seed);
+                uint Py = (Seed >> 8) % uint(Frame.Params.w); // height
+                ivec2 Pixel = ivec2(Px, Py);
+
+                float Depth = texelFetch(GDepth, Pixel, 0).r;
+                if (Depth >= 1.0)
+                {
+                        continue; // sky: the gather's miss term is the flat ambient fallback
+                }
+                vec2 Uv = (vec2(Pixel) + 0.5) / vec2(Frame.Params.z, Frame.Params.w);
+                vec4 Clip = vec4(Uv * 2.0 - 1.0, Depth, 1.0);
+                vec4 ViewH = Frame.InvProj * Clip;
+                vec3 ViewPosition = ViewH.xyz / ViewH.w;
+                vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
+                vec3 WorldNormal = normalize(InvRotation * normalize(texelFetch(GNormal, Pixel, 0).xyz));
+                vec3 Delta = ProbePos - WorldPosition;
+                float Dist = length(Delta);
+                if (Dist < Gi.Origin[Level].w * 0.1)
+                {
+                        continue; // the probe sits on the surface itself
+                }
+                vec3 InDir = -Delta / Dist; // the direction the light arrives from at the probe
+                float CosSurface = dot(WorldNormal, Delta / Dist); // the surface must face the probe
+                if (CosSurface <= 0.0)
+                {
+                        continue;
+                }
+                // the lit image already carries exposure; the probes store
+                // unexposed radiance so the lighting pass's single exposure
+                // multiply does not square on the bounced light
+                vec3 Radiance = texelFetch(HdrImage, Pixel, 0).rgb / max(Frame.Params.y, 1e-6);
+                float Ratio = clamp(-ViewPosition.z / Dist, 0.0, 4.0); // bounded: near surfaces must not dominate
+                float Weight = CosSurface * Ratio * Ratio;
+                SumA += Radiance * Weight;
+                SumB += Radiance * Weight * InDir;
+                Count += 1.0;
+        }
+        if (Count < 1.0)
+        {
+                return; // nothing visible to this probe: the history stands
+        }
+
+        // the integral estimate over the linear model L(D) = l0 + l1 * D,
+        // irradiance E(n) = A + B * n (the clamped cosine kernel's Funk-Hecke
+        // moments: a0 = pi, a1 = 2 pi / 3, which gives A = integral(L) / 4 and
+        // B = integral(L * D) / 2), with k = the angular pixel size squared
+        // times the screen pixels over the sample count
+        float K = (2.0 * TanHalf / Frame.Params.w) * (2.0 * TanHalf / Frame.Params.w)
+                * Frame.Params.z * Frame.Params.w / float(Samples);
+        vec3 NewA = SumA * (K * 0.25);
+        vec3 NewB = SumB * (K * 0.5);
+
+        // the age-based blend: a fresh probe takes the new data whole, a
+        // settled probe averages - the floor keeps slow changes propagating
+        float Alpha = clamp(1.0 / (1.0 + Age * 0.5), 0.06, 1.0);
+        vec4 OutA;
+        OutA.rgb = mix(HistoryA.rgb, NewA, Alpha);
+        OutA.a = min(Age + 1.0, 63.0); // the convergence age rides the A term's alpha
+        vec3 OutB = mix(HistoryB, NewB, Alpha);
+        imageStore(ProbesAStorage, Texel, OutA);
+        imageStore(ProbesBStorage, Texel, vec4(OutB, 0.0));
+}

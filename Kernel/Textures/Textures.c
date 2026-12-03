@@ -8,6 +8,7 @@
 #include "../Containers/Containers.h"
 #include "../Utils/Utils.h"
 
+#include <math.h>
 #include <string.h>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -15,6 +16,12 @@
 
 // The largest name copied into a record (NUL included).
 #define TEXTURES_NAME_CHARS 64
+
+// The streaming budget default (device-local bytes) and the bounds of one
+// image's fair share (pixels).
+#define TEXTURES_STREAMING_BUDGET_DEFAULT ((U64)3 << 30)
+#define TEXTURES_SHARE_PIXELS_MIN (256u * 256u)
+#define TEXTURES_SHARE_PIXELS_MAX (2048u * 2048u)
 
 typedef struct TextureRecord
 {
@@ -29,6 +36,7 @@ typedef struct TextureRecord
 typedef struct TexturesState
 {
         Bool Initialized;
+        U64 StreamingBudgetBytes;
         MemoryGp* Gp;
         HandlePool* Records; // TextureRecord objects, generational TextureHandle
         ContainerMap* ByContent; // content key -> TextureHandle
@@ -54,6 +62,7 @@ Bool Textures_Initialize(const TexturesParams* Params)
                 return false;
         }
         memset(&GlobalTextures, 0, sizeof(GlobalTextures));
+        GlobalTextures.StreamingBudgetBytes = Params && Params->StreamingBudgetBytes ? Params->StreamingBudgetBytes : TEXTURES_STREAMING_BUDGET_DEFAULT;
         memset(&GpParams, 0, sizeof(GpParams));
         GpParams.Name = Params && Params->Name ? Params->Name : "textures";
         // the decode buffers are large and transient (a 2K image is 16 MiB of
@@ -112,9 +121,119 @@ Bool Textures_IsInitialized()
         return GlobalTextures.Initialized;
 }
 
+/* The effective streaming budget: the configured bytes, or the automatic
+ * share of the adapter's dedicated video memory (45%, clamped 1..4 GiB; the
+ * fixed default without dedicated memory). Resolved once, at the first
+ * share query - the renderer is up by then and the adapter does not change
+ * mid-run. */
+static U64 Textures_StreamingBudget()
+{
+        if (GlobalTextures.StreamingBudgetBytes == 0)
+        {
+                RendererAdapter Adapter;
+
+                Renderer_GetAdapter(&Adapter);
+                if (Adapter.DedicatedVideoBytes > 0)
+                {
+                        U64 Budget = Adapter.DedicatedVideoBytes * 45 / 100;
+
+                        if (Budget < ((U64)1 << 30))
+                        {
+                                Budget = (U64)1 << 30;
+                        }
+                        if (Budget > ((U64)4 << 30))
+                        {
+                                Budget = (U64)4 << 30;
+                        }
+                        GlobalTextures.StreamingBudgetBytes = Budget;
+                }
+                else
+                {
+                        GlobalTextures.StreamingBudgetBytes = TEXTURES_STREAMING_BUDGET_DEFAULT; // shared memory: the fixed default
+                }
+        }
+        return GlobalTextures.StreamingBudgetBytes;
+}
+
+// The streaming share of the budget (see Textures_GetStreamingSharePixels)
+
+U32 Textures_GetStreamingSharePixels(U32 ImageCount)
+{
+        U64 Share;
+
+        if (!GlobalTextures.Initialized || ImageCount == 0)
+        {
+                return TEXTURES_SHARE_PIXELS_MAX;
+        }
+        Share = Textures_StreamingBudget() * 3 / 16 / ImageCount; // RGBA8 plus the full mip chain: 4 * 4/3 bytes per pixel
+        if (Share < TEXTURES_SHARE_PIXELS_MIN)
+        {
+                return TEXTURES_SHARE_PIXELS_MIN;
+        }
+        if (Share > TEXTURES_SHARE_PIXELS_MAX)
+        {
+                return TEXTURES_SHARE_PIXELS_MAX;
+        }
+        return (U32)Share;
+}
+
+/* Area-average downscale of an RGBA8 image: every destination pixel averages
+ * its source rectangle exactly over integer pixels, no interpolation
+ * weights, so channels keep their meaning (normals stay normals). */
+static void TexturesDownscale(const U8* Source, U32 SourceWidth, U32 SourceHeight, U8* Destination, U32 DestinationWidth, U32 DestinationHeight)
+{
+        U32 Y;
+
+        for (Y = 0; Y < DestinationHeight; ++Y)
+        {
+                U32 SourceY0 = Y * SourceHeight / DestinationHeight;
+                U32 SourceY1 = (Y + 1) * SourceHeight / DestinationHeight;
+                U32 X;
+
+                if (SourceY1 <= SourceY0)
+                {
+                        SourceY1 = SourceY0 + 1; // a one-pixel-tall destination row never divides to zero
+                }
+                for (X = 0; X < DestinationWidth; ++X)
+                {
+                        U32 SourceX0 = X * SourceWidth / DestinationWidth;
+                        U32 SourceX1 = (X + 1) * SourceWidth / DestinationWidth;
+                        U32 Sums[4];
+                        U64 Samples = 0;
+                        U32 SourceY;
+                        U32 SourceX;
+                        U32 Channel;
+
+                        if (SourceX1 <= SourceX0)
+                        {
+                                SourceX1 = SourceX0 + 1;
+                        }
+                        Sums[0] = Sums[1] = Sums[2] = Sums[3] = 0;
+                        for (SourceY = SourceY0; SourceY < SourceY1; ++SourceY)
+                        {
+                                const U8* Row = Source + (((U64)SourceY * SourceWidth) + SourceX0) * 4;
+
+                                for (SourceX = SourceX0; SourceX < SourceX1; ++SourceX)
+                                {
+                                        Sums[0] += Row[0];
+                                        Sums[1] += Row[1];
+                                        Sums[2] += Row[2];
+                                        Sums[3] += Row[3];
+                                        Samples += 1;
+                                        Row += 4;
+                                }
+                        }
+                        for (Channel = 0; Channel < 4; ++Channel)
+                        {
+                                *Destination++ = (U8)(Sums[Channel] / Samples);
+                        }
+                }
+        }
+}
+
 // Decode (worker thread safe)
 
-Bool Textures_Decode(const void* SourceData, ISize SourceSize, TexturePixels* OutPixels)
+Bool Textures_Decode(const void* SourceData, ISize SourceSize, U32 MaxPixels, TexturePixels* OutPixels)
 {
         ISize Bytes;
         U8* Pixels;
@@ -138,6 +257,38 @@ Bool Textures_Decode(const void* SourceData, ISize SourceSize, TexturePixels* Ou
         if (Pixels == NULL || Width <= 0 || Height <= 0)
         {
                 return false;
+        }
+        if (MaxPixels > 0 && (U64)Width * (U64)Height > (U64)MaxPixels)
+        {
+                // the streaming share: the decode downscales to the share, so
+                // neither the decode buffer nor the device texture ever holds
+                // the oversize image
+                F64 Scale = sqrt((F64)(U64)MaxPixels / ((F64)Width * (F64)Height));
+                U32 ScaledWidth = (U32)((F64)Width * Scale);
+                U32 ScaledHeight;
+
+                if (ScaledWidth < 1)
+                {
+                        ScaledWidth = 1;
+                }
+                ScaledHeight = (U32)((U64)MaxPixels / ScaledWidth);
+                if (ScaledHeight < 1)
+                {
+                        ScaledHeight = 1;
+                }
+                Bytes = (ISize)ScaledWidth * ScaledHeight * 4;
+                OutPixels->Data = (U8*)MemoryGp_Alloc(GlobalTextures.Gp, Bytes, MemoryTagAssets);
+                if (OutPixels->Data == NULL)
+                {
+                        STBI_FREE(Pixels);
+                        return false;
+                }
+                TexturesDownscale(Pixels, (U32)Width, (U32)Height, OutPixels->Data, ScaledWidth, ScaledHeight);
+                STBI_FREE(Pixels);
+                OutPixels->Width = ScaledWidth;
+                OutPixels->Height = ScaledHeight;
+                OutPixels->ContentHash = Hash_Data64(OutPixels->Data, Bytes);
+                return true;
         }
         Bytes = (ISize)Width * Height * 4;
         OutPixels->Data = (U8*)MemoryGp_Alloc(GlobalTextures.Gp, Bytes, MemoryTagAssets);

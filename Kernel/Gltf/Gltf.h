@@ -188,6 +188,7 @@ typedef struct GltfSceneStats
         U32 FailedTextureCount; // referenced images that failed to read or decode (those material slots render with the factors)
         U32 MaterialCount; // deduped material records of the scene
         U32 SkippedPrimitiveCount; // primitives skipped (non-triangles, Draco, bad data)
+        U64 StreamedTextureBytes; // estimated device bytes of the created textures (RGBA8 plus mips, after the streaming downscale)
 } GltfSceneStats;
 
 typedef struct GltfParams

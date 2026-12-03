@@ -576,5 +576,6 @@ void Scenes_GetInfo(ScenesInfo* Out)
                 Out->InstanceCount = Stats.MeshInstanceCount;
                 Out->TextureCount = Stats.TextureCount;
                 Out->FailedTextureCount = Stats.FailedTextureCount;
+                Out->StreamedTextureBytes = Stats.StreamedTextureBytes;
         }
 }

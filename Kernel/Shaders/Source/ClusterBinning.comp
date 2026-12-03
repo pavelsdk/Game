@@ -54,6 +54,8 @@ struct Light
 {
         vec4 PositionRadius; // view-space xyz, radius
         vec4 ColorIntensity; // rgb, intensity
+        vec4 SpotDirection; // view-space xyz (normalized), w: cos(outer half angle)
+        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point
 };
 
 layout(std430, set = 1, binding = 3) readonly buffer LightsBuffer

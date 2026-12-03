@@ -250,6 +250,7 @@
     <None Include="Shaders\GenerateShaders.ps1" />
     <None Include="Shaders\Shaders.json" />
     <None Include="Shaders\Source\GBuffer.vert" />
+    <None Include="Shaders\Source\GiProbeUpdate.comp" />
     <None Include="Shaders\Source\GBuffer.frag" />
     <None Include="Shaders\Source\Forward.frag" />
     <None Include="Shaders\Source\Shadow.vert" />
@@ -303,6 +304,7 @@
     <ClCompile Include="Renderer\RendererCluster.c" />
     <ClCompile Include="Renderer\RendererFrame.c" />
     <ClCompile Include="Gi\Gi.c" />
+    <ClCompile Include="Gi\GiGpu.c" />
     <ClCompile Include="Shaders\Shaders.c" />
     <ClCompile Include="ThirdParty\Miniz\miniz.c" />
   </ItemGroup>
