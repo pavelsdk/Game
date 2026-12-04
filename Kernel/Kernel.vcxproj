@@ -251,10 +251,16 @@
     <None Include="Shaders\Shaders.json" />
     <None Include="Shaders\Source\GBuffer.vert" />
     <None Include="Shaders\Source\GiProbeUpdate.comp" />
+    <None Include="Shaders\Source\GiSdfClear.comp" />
+    <None Include="Shaders\Source\GiSdfRelax.comp" />
+    <None Include="Shaders\Source\GiFeed.comp" />
+    <None Include="Shaders\Source\GiRelight.comp" />
     <None Include="Shaders\Source\GBuffer.frag" />
     <None Include="Shaders\Source\Forward.frag" />
     <None Include="Shaders\Source\Shadow.vert" />
     <None Include="Shaders\Source\Shadow.frag" />
+    <None Include="Shaders\Source\LocalShadow.vert" />
+    <None Include="Shaders\Source\LocalShadow.frag" />
     <None Include="Shaders\Source\ClusterBinning.comp" />
     <None Include="Shaders\Source\Lighting.comp" />
     <None Include="Shaders\Source\Taa.comp" />

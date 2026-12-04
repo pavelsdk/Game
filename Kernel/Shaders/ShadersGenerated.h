@@ -20,12 +20,17 @@ enum
 	ShaderGBuffer = 0,
 	ShaderForward = 1,
 	ShaderShadow = 2,
-	ShaderGiProbeUpdate = 3,
-	ShaderClusterBinning = 4,
-	ShaderLighting = 5,
-	ShaderTaa = 6,
-	ShaderComposition = 7,
-	ShaderCount = 8
+	ShaderLocalShadow = 3,
+	ShaderGiProbeUpdate = 4,
+	ShaderGiSdfClear = 5,
+	ShaderGiSdfRelax = 6,
+	ShaderGiFeed = 7,
+	ShaderGiRelight = 8,
+	ShaderClusterBinning = 9,
+	ShaderLighting = 10,
+	ShaderTaa = 11,
+	ShaderComposition = 12,
+	ShaderCount = 13
 };
 
 // Largest variant count of a single shader.

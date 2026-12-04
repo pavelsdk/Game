@@ -44,8 +44,47 @@
             ]
         },
         {
+            "Name": "LocalShadow",
+            "Vertex": "LocalShadow.vert",
+            "Fragment": "LocalShadow.frag",
+            "Variants": [
+                "",
+                "DoubleSided",
+                "Textures AlphaTest",
+                "DoubleSided Textures AlphaTest"
+            ]
+        },
+        {
             "Name": "GiProbeUpdate",
             "Compute": "GiProbeUpdate.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
+            "Name": "GiSdfClear",
+            "Compute": "GiSdfClear.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
+            "Name": "GiSdfRelax",
+            "Compute": "GiSdfRelax.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
+            "Name": "GiFeed",
+            "Compute": "GiFeed.comp",
+            "Variants": [
+                ""
+            ]
+        },
+        {
+            "Name": "GiRelight",
+            "Compute": "GiRelight.comp",
             "Variants": [
                 ""
             ]

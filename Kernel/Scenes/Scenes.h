@@ -165,7 +165,7 @@ Bool Scenes_GetSun(F32 Direction[3], F32 Color[3]);
 * active scene or lights. The buffer stays valid until the scene switches. */
 const RendererLight* Scenes_GetLights(U32* OutCount);
 
-/* The module state for logging and the developer tools. */
+/* The module state snapshot for logging. */
 typedef struct ScenesInfo
 {
         C8 ActivePath[SCENES_INFO_CHARS]; // the active scene file relative to the root ("" when none)

@@ -38,6 +38,9 @@ typedef struct ClientSettings
         U32 FramesInFlight; // swapchain frame slots
         U32 AntiAliasing; // temporal antialiasing (subpixel jitter + history resolve)
         U32 Shadows; // the sun shadow cascades
+        U32 LocalShadows; // the PhosphorShadows local light pages
+        U32 GlobalIllumination; // the PhosphorGI probe update and gather
+        U32 GiQuality; // the quality value PhosphorGI and PhosphorShadows share (0..1)
 } ClientSettings;
 
 static ClientSettings ClientVideo;
@@ -61,6 +64,9 @@ static void ClientRegisterSettings()
         ClientVideo.FramesInFlight = Settings_RegisterInt("Renderer", "FramesInFlight", CLIENT_FRAMES_IN_FLIGHT_DEFAULT);
         ClientVideo.AntiAliasing = Settings_RegisterBool("Renderer", "AntiAliasing", true);
         ClientVideo.Shadows = Settings_RegisterBool("Renderer", "Shadows", true);
+        ClientVideo.LocalShadows = Settings_RegisterBool("Renderer", "LocalShadows", true);
+        ClientVideo.GlobalIllumination = Settings_RegisterBool("Renderer", "GlobalIllumination", true);
+        ClientVideo.GiQuality = Settings_RegisterFloat("Renderer", "GiQuality", 1.0f);
 }
 
 // Full path of a game root sub path; a missing executable directory keeps
@@ -305,6 +311,12 @@ int main()
                 ClientShutdown(NULL, NULL);
                 return 1;
         }
+        // the quality value the GI and the local light shadows share (the design
+        // documents' section 8): the probe sample count, the visibility tier and
+        // the page refresh budget scale with it, the active switch turns the
+        // probe update and the gather off (the flat ambient shades instead)
+        Gi_SetQuality(Settings_GetFloat(ClientVideo.GiQuality));
+        Gi_SetActive(Settings_GetBool(ClientVideo.GlobalIllumination));
         Crash_Mark("gi module initialized");
         memset(&ClientTexturesArguments, 0, sizeof(ClientTexturesArguments));
         if (!Textures_Initialize(&ClientTexturesArguments))
@@ -377,7 +389,8 @@ int main()
         OutputParams.FramesInFlight = (U32)Settings_GetInt(ClientVideo.FramesInFlight); // the renderer clamps it into [1, RENDERER_MAX_FRAMES]
         OutputParams.Vsync = Settings_GetBool(ClientVideo.WindowVsync);
         OutputParams.AntiAliasing = Settings_GetBool(ClientVideo.AntiAliasing); // the TAA resolve runs either way, this toggles jitter + history
-        OutputParams.Shadows = Settings_GetBool(ClientVideo.Shadows); // the sun shadow cascades (F1 dev tools toggles them at runtime)
+        OutputParams.Shadows = Settings_GetBool(ClientVideo.Shadows); // the sun shadow cascades of the Renderer settings section
+        OutputParams.LocalShadows = Settings_GetBool(ClientVideo.LocalShadows); // the PhosphorShadows local light pages of the same section
         Output = RendererOutput_Create(&OutputParams);
         if (Output == NULL)
         {

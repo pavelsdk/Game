@@ -20,13 +20,12 @@ The core idea: keep a coarse, camera-centred, lit model of the world in nested c
 - Multiple bounces and sky light, converging over a few frames.
 - Large worlds: cost depends on the camera’s surroundings, not on world size.
 - Scalable: quality presets that trade resolution and update rate, plus a cheap mode for when GPU time is short.
-- No dependency on hardware ray tracing (optional later).
+- No dependency on hardware ray tracing.
 - Modular: GI lives in its own module behind a small C API.
 
 **Non-goals for v1**
 
 - Glossy or mirror reflections from GI data. Reflections stay with SSR and probes; GI only corrects their brightness.
-- A hardware ray tracing path.
 - Caustics and accurate area-light GI.
 - Instant response to teleports. A short convergence window is accepted.
 
@@ -210,12 +209,12 @@ API sketch:
 ```c
 typedef struct GiSettings
 {
-	U8 SdfClips;
-	U16 SdfWidth;
-	F32 SdfVoxelSize;
-	U8 RadianceClips;
-	U32 SurfaceCacheEntries;
-	U8 ScreenProbeTileSize;
+        U8 SdfClips;
+        U16 SdfWidth;
+        F32 SdfVoxelSize;
+        U8 RadianceClips;
+        U32 SurfaceCacheEntries;
+        U8 ScreenProbeTileSize;
 } GiSettings;
 
 Bool Gi_Initialize(const GiSettings* Settings);
@@ -238,7 +237,6 @@ void Gi_SetQuality(F32 Quality);
 | M3 | Surface cache and multi-bounce | Test room ceiling lit by second and third bounces; cache stats exposed |
 | M4 | Screen probes | Detailed contact GI, stable in motion, inside the cost budget |
 | M5 | Dynamic content, presets, async compute | Destruction, teleport and dynamic objects behave; presets measured |
-| M6 (optional) | Hardware RT tracing, reflection brightness correction | Decided after M5 |
 
 ## 13. Risks and mitigations
 
@@ -267,7 +265,6 @@ void Gi_SetQuality(F32 Quality);
 3. Mostly flat open worlds or interiors? This sets the vertical SDF scale.
 4. Exposure handling: trace in pre-exposed units or in absolute radiance?
 5. Confirm HLSL through DXC as the shader language.
-6. Should hardware ray tracing be a planned later option?
 
 ## 16. Implementation status
 
@@ -294,13 +291,140 @@ The foundation landed in the Kernel as the Gi module (`Kernel/Gi`):
   relighting of section 7 will read the same map.
 - The radiance/irradiance grid of sections 5.1 and 6.4 landed as the
   module's GPU side (Kernel/Gi/GiGpu.c): the probe clipmap ladder (3
-  levels, 16^3 probes, 1 m base voxels, the origins snapped and walked by
-  Gi_BeginFrame), the level-stacked A/B probe textures, the stochastic
-  screen-sample update pass (one level rotating per frame, form factor
-  weighted, age-blended history) and the trilinear E(n) = A + B*n gather
-  that replaces the flat ambient in the deferred lighting and forward
-  passes. The sky fallback of the gather is the flat ambient; the bounces
-  accumulate over frames through the lit HDR. The screen probes of section
-  6.5, the SDF tracing of 6.2 and the hashed surface cache of 6.3 remain
-  future work - v1 gathers only what the camera sees, so the probe update
-  is screen fed.
+  levels, 32^3 probes, 1 m base voxels, the origins snapped and walked by
+  Gi_BeginFrame), the level-stacked A/B probe textures, the update pass
+  (one level rotating per frame, age-blended history) and the trilinear
+  E(n) = A + B*n gather that replaces the flat ambient in the deferred
+  lighting and forward passes. The sky fallback of the gather is the flat
+  ambient; the bounces accumulate over frames through the probe grid
+  itself (the relights read the previous frame's grid as their indirect
+  term). The screen probes of section 6.5 remain future work (with the
+  motion vectors of the M0 prerequisites they need); the world model
+  itself - the SDF of 6.2, the surface cache of 6.3 and the traced probe
+  update of 6.4 - landed below.
+- The world SDF of section 6.2 landed: a toroidal clipmap ladder of five
+  128^3 unorm clips (0.15 m base voxels doubling per level, ~10.5 MB) that
+  Gi_BeginFrame walks with the camera, exactly the clip math of GiClip.h.
+  The G-buffer feed (GiFeed.comp, the design's pass 4 as one pass) marks
+  the surface voxel of every covering clip from a stochastic subset of the
+  frame's pixels (distance zero), carves the empty space along the view ray
+  in front of the surface (a surface voxel is never erased by the guard -
+  removed geometry stops occluding), writes the albedo scene clipmap (the
+  two finest levels, the alpha as the written marker) and relights the
+  samples into the surface cache. The relaxation sweeps (GiSdfRelax.comp,
+  one rotating level per frame, 3..8 sweeps by the quality) run the
+  chamfer min-propagation outward from the marks: an under-propagated field
+  is a safe lower bound, the sphere trace simply steps smaller and
+  converges over frames. The box clear (GiSdfClear.comp) resets the
+  newly exposed slabs of a scrolled clip (the toroidal wrap would otherwise
+  keep the stale distances of the region that scrolled out) and the
+  invalidation boxes of section 6.7 - the refill and invalidation queues
+  of the module state drain through it, bounded to eight boxes a frame,
+  the rest waiting in the queue for their turn. The relaxation sweep is
+  deliberately in place (invocations read neighbours other invocations of
+  the same dispatch are writing): the min propagation is monotone, any
+  interleaving of the racy reads converges.
+- The hashed surface cache of section 6.3 landed: a fixed 256K entry
+  power-of-two table (~4 MB - the section 8 estimate's 384K entries in 16
+  B each, rounded to the power of two the probe chain masks into) of
+  32-bit cell fingerprints, fp16 radiance pairs and frame stamps. The
+  insert, the exponential average and the reads go through per-word
+  atomics (the plain load of a word another invocation of the same
+  dispatch writes would be a data race in the GLSL memory model, so the
+  shared reads ride the no-op atomic RMW); the eviction is by age (a full
+  four-deep probe chain gives its oldest entry way), the staleness of a
+  cell is the frames since its last update, and a 32-bit fingerprint of
+  the 0.25 m quantized cell position can alias a rare pair of distant
+  cells - the probe blend damps the error, the same trade the CPU
+  containers document for their hash maps. The cache starts zeroed (an
+  upload at creation): a zero key is the empty slot, a zero stamp never
+  reads fresh.
+- The request relighting of section 6.3 landed (GiRelight.comp): the
+  probe trace's misses queue a bounded request (8192 per frame slot, an
+  atomic counter the feed resets on its first invocation and the trace
+  appends into, one frame of latency - the relight of frame N reads the
+  slot of frame N-1), and the pass lights the requested cells with the
+  albedo scene's colour, the SDF gradient's normal, the sun with its
+  shadow term, every punctual light with its PhosphorShadows page (the S5
+  milestone of the shadows document: the pages reach the relighting) and
+  the previous frame's grid as the indirect term, then stores them through
+  the same atomic insert. The cells carry no emission of their own (the
+  albedo scene stores none): emissive surfaces reach the cache through the
+  screen-fed samples that see them.
+- The probe update of section 6.4 is now the design's traced update, not
+  the screen gather of the earlier v1: every probe of the rotating level
+  traces 16..64 jittered uniform sphere directions (the quality value
+  scales the count) through the world SDF, level by level with the
+  camera-centred coverage selection, a bounded step budget and the
+  quality-scaled trace distance; a hit reads the lit surface cache's cell,
+  a missing or stale cell queues a request and falls back onto the
+  previous frame's grid at the hit (an unseen surface starts from the
+  ambient-ish estimate and converges as its request lands), a miss reads
+  the sky term - the flat ambient the engine carries. The A and B terms
+  fit the traced radiance over the sphere's Funk-Hecke moments exactly
+  the way the screen path fit its samples (A = pi / J * sum(L),
+  B = 2 pi / J * sum(L * D)), so the all-miss case reproduces the flat
+  ambient's mean irradiance the gather falls back to. The screen no longer
+  feeds the probes directly - what the camera merely looked at a second
+  ago keeps feeding them through the cache, and the view-dependence the
+  status section used to document is gone; the camera's own view of the
+  world enters through the feed pass's relight (the same diffuse relight
+  of section 6.3 the screen path used, moved into GiFeed.comp verbatim,
+  clamp and all).
+- The pass schedule of the frame follows the record order of
+  RendererFrame.c: the world passes (the box clear, the feed, the
+  relaxation sweeps, the request relight) and the probe update run between
+  the forward pass and the TAA resolve, inside the gi span of the
+  timestamp queries - everything they read (the G-buffer, the shadow maps,
+  the cluster light lists) is handed off by the renderer's earlier
+  barriers, and the module's own barriers order the SDF, the cache, the
+  request queues and the probe textures between the passes.
+- The probe feed's robustness of section 13 (the "history validation and
+  clamping" mitigation of flicker and ghosting) landed with the screen-fed
+  v1 and carries over: the relights (the screen feed's and the request
+  pass's) clamp to the scene's plausible non-specular radiance - the
+  pixel's own emission plus its albedo times the shadowless sun, the
+  ambient and the punctual lights' per-frame peak (color * intensity *
+  4 / pi, the renderer hands it over through the frame struct, the module
+  itself does not know the lights) - over a tolerance that carries the
+  accumulated bounces. The sun's view-dependent specular highlights never
+  enter a probe (the relight never produces them). A clip that walks with
+  the camera still damps its probes' convergence age to a quarter instead
+  of resetting it: a single stochastic estimate never replaces a settled
+  probe wholesale, so the camera motion no longer leaves contaminated
+  history trails behind.
+- The quality value and the active switch are player settings now: the
+  client reads the Renderer section's `GlobalIllumination` (the active
+  switch, default on - the shading gathers fall back to the flat ambient)
+  and `GiQuality` (the single quality value of section 8, default 1) after
+  Gi_Initialize, so the trace's ray count, the feed's pixel budget, the
+  sweep count and the trace distance of the passes and - through
+  PhosphorShadows' own section 8 - the local pages' visibility tier and
+  refresh budget scale from the settings file the way the design's
+  settings table asks; the runtime switches (`Gi_SetActive` /
+  `Gi_SetQuality`) stay on the module's API for whatever interactive
+  front end replaces the removed developer tools later.
+- The frame entry's full-invalidation coverage boxes fill through the pure
+  clip types now (`GiClipCoverageBox` writes a `GiClipRefillBox`, the
+  Min / Max pair copies into the queued `GiBox` whose Level lands after -
+  the scrolled-clip refill path always worked this way), and the world SDF
+  view query (`Gi_GetSdfView`) hands its view out through a
+  `VkImageView*` out-parameter the way the rest of the module's getters
+  hand theirs.
+- The GPU side's first run under the validation layer surfaced three
+  violations, all fixed: the seven device-local buffers the creation
+  uploads into (the three surface cache tables plus the per-slot request
+  queues) now carry `VK_BUFFER_USAGE_TRANSFER_DST_BIT` beside the storage
+  bit (the uploads copy through `vkCmdCopyBuffer`); the probe update pass
+  no longer rewrites the per-slot set bindings - the world pass of the
+  same frame and command buffer wrote them and already bound three of the
+  four kinds, so the rewrite updated sets a recording command buffer held
+  bound and invalidated it (the bindings point at the same objects every
+  frame, so the rewrite was pure redundancy); and the probe textures now
+  reach GENERAL at creation through a new one-shot
+  `RendererMemory_TransitionImage` on the upload queue - the frame's
+  lighting and forward passes gather the probes before any GI pass runs,
+  so a record-time first-use transition would always sit after the
+  earliest read (the first update's clear still defines the content, the
+  gathers before it read the empty texture and fall back to the flat
+  ambient).

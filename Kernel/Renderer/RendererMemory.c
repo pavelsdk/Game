@@ -685,6 +685,58 @@ static void RendererMemory_TextureBarrier(VkImageMemoryBarrier2* Barrier, VkImag
         Barrier->subresourceRange.layerCount = 1;
 }
 
+/* Synchronously move an image's whole subresource into its working layout
+ * (one submit-and-wait on the upload queue; the content is discarded - the
+ * call only establishes the layout, for images a frame reads before any pass
+ * of that frame writes them). Returns false on a Vulkan failure. */
+Bool RendererMemory_TransitionImage(const RendererImage* Image, VkImageLayout NewLayout)
+{
+        VkCommandBufferBeginInfo BeginInfo;
+        VkSubmitInfo SubmitInfo;
+        VkImageMemoryBarrier2 Barrier;
+        VkDependencyInfo Dependency;
+
+        if (!GlobalRenderer.Initialized || Image == NULL || Image->Image == VK_NULL_HANDLE)
+        {
+                return false;
+        }
+        if (!RendererMemory_WaitUploadFence())
+        {
+                return false;
+        }
+        RendererMemory_TextureBarrier(&Barrier, Image->Image, 0, Image->MipLevels,
+                VK_IMAGE_LAYOUT_UNDEFINED, NewLayout, 0, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        memset(&Dependency, 0, sizeof(Dependency));
+        Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dependency.imageMemoryBarrierCount = 1;
+        Dependency.pImageMemoryBarriers = &Barrier;
+        memset(&BeginInfo, 0, sizeof(BeginInfo));
+        BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (Vk.BeginCommandBuffer(GlobalRenderer.UploadCommand, &BeginInfo) != VK_SUCCESS)
+        {
+                return false;
+        }
+        Vk.CmdPipelineBarrier2(GlobalRenderer.UploadCommand, &Dependency);
+        if (Vk.EndCommandBuffer(GlobalRenderer.UploadCommand) != VK_SUCCESS)
+        {
+                return false;
+        }
+        memset(&SubmitInfo, 0, sizeof(SubmitInfo));
+        SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        SubmitInfo.commandBufferCount = 1;
+        SubmitInfo.pCommandBuffers = &GlobalRenderer.UploadCommand;
+        Vk.ResetFences(GlobalRenderer.Device, 1, &GlobalRenderer.UploadFence);
+        if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &SubmitInfo, GlobalRenderer.UploadFence) != VK_SUCCESS)
+        {
+                RendererMemory_SignalUploadFence();
+                return false;
+        }
+        return RendererMemory_WaitUploadFence();
+}
+
 /* Copy the tightly packed RGBA8 pixels into mip level 0 (row-band chunks
  * through the shared staging buffer) and build the mip chain with linear
  * blits, leaving every level in the shader read only layout. Returns false
@@ -989,6 +1041,7 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         U32 GBufferVariant;
         U32 ForwardVariant;
         U32 ShadowVariant;
+        U32 LocalShadowVariant;
         Bool Textured;
 
         if (!GlobalRenderer.Initialized || Params == NULL
@@ -1055,6 +1108,14 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
                 {
                         return RENDERER_MESH_INVALID; // the masked flags match no compiled shadow variant
                 }
+                // the octahedral point pages resolve through the same cutout
+                // logic (the same variant set as the cascades): a textured
+                // opaque mesh casts solid, not skipped - the raw flags would
+                // match no compiled variant of the shader. A miss only skips
+                // the point page draws (the record path's guard), the mesh
+                // still casts through the spot pages and the sun cascades.
+                LocalShadowVariant = (ShadowFlags & ShaderFlagAlphaBlend) != 0 ? (U32)-1
+                        : Shaders_ResolveVariantIndex(ShaderLocalShadow, ShadowFlags);
         }
         Mesh = (RendererMesh*)HandlePool_Acquire(GlobalRenderer.MeshPool, &Handle);
         if (Mesh == NULL)
@@ -1199,6 +1260,7 @@ RendererMeshHandle RendererMesh_Create(const RendererMeshParams* Params)
         Mesh->GBufferVariant = GBufferVariant;
         Mesh->ForwardVariant = ForwardVariant;
         Mesh->ShadowVariant = ShadowVariant;
+        Mesh->LocalShadowVariant = LocalShadowVariant;
         return Handle;
 }
 

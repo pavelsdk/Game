@@ -161,12 +161,480 @@ static Bool RendererFrame_BoxVisible(const F32 Planes[6][4], const F32 Min[3], c
         return true;
 }
 
+/* The light's sphere against an axis-aligned box (the point pages' culling:
+ * the page covers the full sphere of directions, so every caster inside the
+ * light's range matters): the closest point of the box to the center stays
+ * inside the radius. An inverted box carries no bounds: always visible. */
+static Bool RendererFrame_SphereVisible(const F32 Center[3], F32 Radius, const F32 Min[3], const F32 Max[3])
+{
+        F32 Squared = 0.0f;
+        U32 K;
+
+        if (Min[0] > Max[0] || Min[1] > Max[1] || Min[2] > Max[2])
+        {
+                return true;
+        }
+        for (K = 0; K < 3; ++K)
+        {
+                F32 Delta = Center[K] < Min[K] ? Min[K] - Center[K] : (Center[K] > Max[K] ? Center[K] - Max[K] : 0.0f);
+
+                Squared += Delta * Delta;
+        }
+        return Squared <= Radius * Radius;
+}
+
+/* The PhosphorShadows page assignment of the frame (the design document's
+ * sections 6.1 and 6.2): every light earns one score - the screen tile
+ * rectangle its sphere covers times its peak shade contribution at the
+ * camera, with a bonus for a spot aimed at the viewer - and the fixed page
+ * count goes to the winners. A page survives while its light stays above
+ * the (pages + 4)-th best score (the hysteresis that stops two nearby
+ * lights from swapping a page every frame), a moved light refreshes every
+ * frame while ranked, and the refresh itself staggers by rank - the top
+ * light's page every frame, the second every second frame, and so on under
+ * the bounded per-frame budget. The page table lands in the frame's mapped
+ * buffer (set 0 binding 1 of the frame set) and the light records carry
+ * their page index in SpotParams.z. */
+static void RendererFrame_WriteLocalShadows(RendererOutput* Output, const RendererCamera* Camera, const RendererLight* Lights, U32 LightCount)
+{
+        RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
+        RendererGpuLocalShadows* Uniform = (RendererGpuLocalShadows*)Frame->LocalShadowBuffer.Mapped;
+        RendererGpuLight* GpuLights = (RendererGpuLight*)Frame->LightBuffer.Mapped;
+        const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
+        F32 Scores[RENDERER_MAX_LIGHTS];
+        F32 RankScore[RENDERER_LOCAL_SHADOW_PAGES + 8];
+        U32 RankIndex[RENDERER_LOCAL_SHADOW_PAGES + 8];
+        Bool Moved[RENDERER_LOCAL_SHADOW_PAGES];
+        F32 Quality;
+        Bool Tier;
+        U32 Budget;
+        F32 TanHalf;
+        F32 Aspect;
+        F32 Threshold;
+        U32 RankCount = 0;
+        U32 BoundPages = 0;
+        U32 Refreshes = 0;
+        U32 RankCapacity = RENDERER_LOCAL_SHADOW_PAGES + 8;
+        U32 I;
+        U32 P;
+        U32 K;
+
+        // the quality presets of the design's section 8, joined to PhosphorGI's
+        // single quality value: below full quality the cluster visibility tier
+        // shades the pages (one mask fetch per light instead of the per-pixel
+        // PCF) and the refresh budget halves, the way the GI's own presets
+        // scale its feed and filters
+        Quality = Gi_GetQuality();
+        Tier = Quality < 0.999f;
+        Budget = Tier ? RENDERER_LOCAL_SHADOW_REFRESH / 2 : RENDERER_LOCAL_SHADOW_REFRESH;
+
+        memset(Uniform, 0, sizeof(RendererGpuLocalShadows));
+        // every light starts unshadowed until a page binds (the bit pattern the
+        // shaders test with floatBitsToUint)
+        {
+                U32 Free = 0xFFFFFFFFu;
+                F32 Bits = 0.0f;
+
+                memcpy(&Bits, &Free, sizeof(F32));
+                for (I = 0; I < LightCount; ++I)
+                {
+                        GpuLights[I].SpotParams[2] = Bits;
+                }
+        }
+        // the bound pages age (the refresh schedule and the fade-in read the ages)
+        for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+        {
+                Moved[P] = false;
+                if (Output->LocalPages[P].LightIndex != 0xFFFFFFFF
+                        && Output->LocalPages[P].RefreshAge != 0xFFFFFFFF)
+                {
+                        Output->LocalPages[P].RefreshAge += 1;
+                }
+                if (Output->LocalPages[P].LightIndex != 0xFFFFFFFF)
+                {
+                        Output->LocalPages[P].AssignAge += 1;
+                }
+        }
+        Output->LocalRefreshCount = 0;
+        Output->Stats.LocalShadowPages = 0;
+        Output->Stats.LocalShadowRefreshes = 0;
+        if (!Output->LocalShadows || LightCount == 0)
+        {
+                for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+                {
+                        Output->LocalPages[P].LightIndex = 0xFFFFFFFF; // off (or nothing to shade): the pages free, a switch-on assigns fresh
+                }
+                return;
+        }
+
+        // the scores: the light's screen tile rectangle times its peak shade
+        // at the camera, only from the camera and the light list (no readback,
+        // no sync - the same bounded, camera-centred reasoning as the probe
+        // clipmap origins)
+        TanHalf = tanf(Camera->FovYRadians * 0.5f);
+        Aspect = (F32)Output->Width / (F32)Output->Height;
+        for (I = 0; I < LightCount; ++I)
+        {
+                const RendererLight* Light = &Lights[I];
+                F32 Delta[3];
+                F32 Distance;
+                F32 Radius;
+                F32 ClipX;
+                F32 ClipY;
+                F32 ClipW;
+                F32 NdcX;
+                F32 NdcY;
+                F32 NdcRadiusY;
+                F32 NdcRadiusX;
+                F32 MinX;
+                F32 MaxX;
+                F32 MinY;
+                F32 MaxY;
+                F32 Peak;
+                F32 Brightest;
+
+                Scores[I] = 0.0f;
+                if (Light->Intensity <= 0.0f)
+                {
+                        continue; // nothing to shade, nothing to shadow
+                }
+                Delta[0] = Light->Position[0] - Camera->Position[0];
+                Delta[1] = Light->Position[1] - Camera->Position[1];
+                Delta[2] = Light->Position[2] - Camera->Position[2];
+                Distance = sqrtf(Delta[0] * Delta[0] + Delta[1] * Delta[1] + Delta[2] * Delta[2]);
+                if (Distance < 1e-4f)
+                {
+                        Distance = 1e-4f; // the camera sits inside the emitter: the whole screen is its rect
+                }
+                Radius = Light->Radius > 0.0f ? Light->Radius : 0.1f;
+                ClipW = FrameUniform->ViewProj[3] * Light->Position[0] + FrameUniform->ViewProj[7] * Light->Position[1]
+                        + FrameUniform->ViewProj[11] * Light->Position[2] + FrameUniform->ViewProj[15];
+                if (ClipW <= 0.0f)
+                {
+                        continue; // behind the camera: the tile rectangle is empty
+                }
+                ClipX = FrameUniform->ViewProj[0] * Light->Position[0] + FrameUniform->ViewProj[4] * Light->Position[1]
+                        + FrameUniform->ViewProj[8] * Light->Position[2] + FrameUniform->ViewProj[12];
+                ClipY = FrameUniform->ViewProj[1] * Light->Position[0] + FrameUniform->ViewProj[5] * Light->Position[1]
+                        + FrameUniform->ViewProj[9] * Light->Position[2] + FrameUniform->ViewProj[13];
+                NdcX = ClipX / ClipW;
+                NdcY = ClipY / ClipW;
+                // the sphere's angular half extent through the projection (the
+                // small-angle form: the rect inflates with the radius, never the
+                // perspective exactly - a score only)
+                NdcRadiusY = (Radius / Distance) / TanHalf;
+                NdcRadiusX = NdcRadiusY / Aspect;
+                MinX = (NdcX - NdcRadiusX) * 0.5f + 0.5f;
+                MaxX = (NdcX + NdcRadiusX) * 0.5f + 0.5f;
+                MinY = (NdcY - NdcRadiusY) * 0.5f + 0.5f;
+                MaxY = (NdcY + NdcRadiusY) * 0.5f + 0.5f;
+                if (MaxX < 0.0f || MinX > 1.0f || MaxY < 0.0f || MinY > 1.0f)
+                {
+                        continue; // the rect misses the screen entirely
+                }
+                MinX = MinX < 0.0f ? 0.0f : MinX;
+                MaxX = MaxX > 1.0f ? 1.0f : MaxX;
+                MinY = MinY < 0.0f ? 0.0f : MinY;
+                MaxY = MaxY > 1.0f ? 1.0f : MaxY;
+                Brightest = Light->Color[0] > Light->Color[1] ? Light->Color[0] : Light->Color[1];
+                Brightest = Brightest > Light->Color[2] ? Brightest : Light->Color[2];
+                Peak = Light->Intensity * Brightest / (Distance > Radius ? Distance : Radius) / (Distance > Radius ? Distance : Radius);
+                Scores[I] = (MaxX - MinX) * (MaxY - MinY) * Peak;
+                // a spot aimed at the viewer shades the whole view: the bonus
+                if (Light->OuterCone > 0.0f)
+                {
+                        F32 Aim[3];
+                        F32 AimLength = sqrtf(Light->Direction[0] * Light->Direction[0]
+                                + Light->Direction[1] * Light->Direction[1] + Light->Direction[2] * Light->Direction[2]);
+
+                        if (AimLength > 1e-6f)
+                        {
+                                for (K = 0; K < 3; ++K)
+                                {
+                                        Aim[K] = Light->Direction[K] / AimLength;
+                                }
+                                if (-(Aim[0] * Delta[0] + Aim[1] * Delta[1] + Aim[2] * Delta[2]) / Distance > 0.8f)
+                                {
+                                        Scores[I] *= 4.0f;
+                                }
+                        }
+                }
+        }
+
+        // the top ranks (a bounded insertion sort over the winners' capacity)
+        for (I = 0; I < LightCount; ++I)
+        {
+                U32 J;
+
+                if (Scores[I] <= 0.0f)
+                {
+                        continue;
+                }
+                if (RankCount < RankCapacity)
+                {
+                        RankScore[RankCount] = Scores[I];
+                        RankIndex[RankCount] = I;
+                        RankCount += 1;
+                }
+                else if (Scores[I] <= RankScore[RankCapacity - 1])
+                {
+                        continue;
+                }
+                else
+                {
+                        RankScore[RankCapacity - 1] = Scores[I];
+                        RankIndex[RankCapacity - 1] = I;
+                }
+                J = RankCount - 1;
+                while (J > 0 && RankScore[J - 1] < RankScore[J])
+                {
+                        F32 SwapScore = RankScore[J - 1];
+                        U32 SwapIndex = RankIndex[J - 1];
+
+                        RankScore[J - 1] = RankScore[J];
+                        RankIndex[J - 1] = RankIndex[J];
+                        RankScore[J] = SwapScore;
+                        RankIndex[J] = SwapIndex;
+                        J -= 1;
+                }
+        }
+        // the eviction threshold: the (pages + 4)-th best score
+        Threshold = RankCount > RENDERER_LOCAL_SHADOW_PAGES + 4 ? RankScore[RENDERER_LOCAL_SHADOW_PAGES + 4] : 0.0f;
+
+        // the hysteresis: a bound page survives while its light's score stays
+        // above the threshold (a dead light - a scene switch - frees the page)
+        for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+        {
+                U32 LightIndex = Output->LocalPages[P].LightIndex;
+
+                if (LightIndex == 0xFFFFFFFF)
+                {
+                        continue;
+                }
+                if (LightIndex >= LightCount || Scores[LightIndex] < Threshold)
+                {
+                        Output->LocalPages[P].LightIndex = 0xFFFFFFFF;
+                }
+        }
+
+        // the winners' pages: a light without a page takes a free one
+        for (I = 0; I < RankCount; ++I)
+        {
+                U32 LightIndex = RankIndex[I];
+                Bool Held = false;
+
+                for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+                {
+                        if (Output->LocalPages[P].LightIndex == LightIndex)
+                        {
+                                Held = true;
+                                break;
+                        }
+                }
+                if (Held)
+                {
+                        continue;
+                }
+                for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+                {
+                        if (Output->LocalPages[P].LightIndex == 0xFFFFFFFF)
+                        {
+                                Output->LocalPages[P].LightIndex = LightIndex;
+                                Output->LocalPages[P].RefreshAge = 0xFFFFFFFF; // never rendered: the first refresh lands immediately
+                                Output->LocalPages[P].AssignAge = 0; // the fade-in starts at zero
+                                break;
+                        }
+                }
+        }
+
+        // the page records of every bound page (the light may have moved: the
+        // matrix tracks it and the moved pages refresh every frame while
+        // ranked, so a stale depth never meets a fresh matrix)
+        for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+        {
+                RendererLocalPage* Page = &Output->LocalPages[P];
+                const RendererLight* Light;
+                F32 Aim[3];
+                F32 Range;
+                F32 Emitter;
+                F32 TexelAngular;
+                F32 Kernel;
+
+                Aim[0] = 0.0f;
+                Aim[1] = 0.0f;
+                Aim[2] = 0.0f; // a point light carries no aim for the detector
+                if (Page->LightIndex == 0xFFFFFFFF || Page->LightIndex >= LightCount)
+                {
+                        continue;
+                }
+                Light = &Lights[Page->LightIndex];
+                Range = (Light->Radius > 0.0f ? Light->Radius : 0.1f);
+                if (Range > RENDERER_SHADOW_DISTANCE)
+                {
+                        Range = RENDERER_SHADOW_DISTANCE; // the page's depth normalizer stays precise; beyond it the falloff has ended the light anyway
+                }
+                if (Light->OuterCone > 0.0f && Light->OuterCone < 3.14159265f)
+                {
+                        F32 Up[3];
+                        F32 AimLength;
+                        F32 Target[3];
+                        F32 LightView[16];
+                        F32 Persp[16];
+                        F32 Outer;
+                        F32 Near;
+
+                        // the spot page: the light's view and a perspective that
+                        // covers the cone exactly (fov = twice the outer half
+                        // angle, aspect one, far at the range - the falloff's
+                        // quartic window ends the light's contribution there)
+                        AimLength = sqrtf(Light->Direction[0] * Light->Direction[0]
+                                + Light->Direction[1] * Light->Direction[1] + Light->Direction[2] * Light->Direction[2]);
+                        if (AimLength > 1e-6f)
+                        {
+                                for (K = 0; K < 3; ++K)
+                                {
+                                        Aim[K] = Light->Direction[K] / AimLength;
+                                }
+                        }
+                        else
+                        {
+                                Aim[0] = 0.0f;
+                                Aim[1] = -1.0f; // no aim in the data: straight down
+                                Aim[2] = 0.0f;
+                        }
+                        if (fabsf(Aim[1]) > 0.99f)
+                        {
+                                Up[0] = 0.0f;
+                                Up[1] = 0.0f;
+                                Up[2] = 1.0f;
+                        }
+                        else
+                        {
+                                Up[0] = 0.0f;
+                                Up[1] = 1.0f;
+                                Up[2] = 0.0f;
+                        }
+                        Target[0] = Light->Position[0] + Aim[0];
+                        Target[1] = Light->Position[1] + Aim[1];
+                        Target[2] = Light->Position[2] + Aim[2];
+                        MathLookAt(LightView, Light->Position, Target, Up);
+                        Outer = Light->OuterCone < 1.5359f ? Light->OuterCone : 1.5359f; // a degenerate 180 degree cone fits no perspective
+                        Near = Range > 0.5f ? 0.05f : Range * 0.1f;
+                        MathPerspective(Persp, Outer * 2.0f, 1.0f, Near, Range);
+                        MathMultiply(Uniform->PageWorldToPage[P], Persp, LightView);
+                        TexelAngular = 2.0f * tanf(Outer) / (F32)RENDERER_LOCAL_SHADOW_SIZE;
+                        Emitter = Light->EmitterRadius > 0.0f ? Light->EmitterRadius : 0.05f; // the design document's per-type default
+                        Kernel = Emitter / TexelAngular;
+                        Kernel = Kernel < 0.75f ? 0.75f : (Kernel > 8.0f ? 8.0f : Kernel);
+                        Uniform->PageParams[P][0] = (F32)P;
+                        Uniform->PageParams[P][1] = Range;
+                        Uniform->PageParams[P][2] = Kernel;
+                        Uniform->PageParams[P][3] = (Page->AssignAge < 8 ? (F32)Page->AssignAge : 8.0f) / 8.0f; // the fade-in over the first frames
+                        Uniform->PageParams2[P][0] = TexelAngular;
+                        Uniform->PageParams2[P][1] = 1.0f;
+                        Uniform->PageParams2[P][2] = 0.0f;
+                        Uniform->PageParams2[P][3] = 0.0f;
+                        // the moved-light detector: the page refreshes every frame while its light moves (the matrix would otherwise race a stale depth)
+                        Moved[P] = fabsf(Page->LightPosition[0] - Light->Position[0]) > 1e-4f
+                                || fabsf(Page->LightPosition[1] - Light->Position[1]) > 1e-4f
+                                || fabsf(Page->LightPosition[2] - Light->Position[2]) > 1e-4f
+                                || fabsf(Page->LightRange - Range) > 1e-4f
+                                || fabsf(Page->LightDirection[0] - Aim[0]) > 1e-4f
+                                || fabsf(Page->LightDirection[1] - Aim[1]) > 1e-4f
+                                || fabsf(Page->LightDirection[2] - Aim[2]) > 1e-4f;
+                }
+                else
+                {
+                        // the point page: the octahedral warp lives in the vertex
+                        // stage, the record stays the identity (the shader's
+                        // point path never reads the matrix)
+                        memset(Uniform->PageWorldToPage[P], 0, sizeof(Uniform->PageWorldToPage[P]));
+                        Uniform->PageWorldToPage[P][0] = 1.0f;
+                        Uniform->PageWorldToPage[P][5] = 1.0f;
+                        Uniform->PageWorldToPage[P][10] = 1.0f;
+                        Uniform->PageWorldToPage[P][15] = 1.0f;
+                        TexelAngular = 1.5707963f * 2.0f / (F32)RENDERER_LOCAL_SHADOW_SIZE; // the sphere over the square: one texel's angular footprint
+                        Emitter = Light->EmitterRadius > 0.0f ? Light->EmitterRadius : 0.1f;
+                        Kernel = Emitter / TexelAngular;
+                        Kernel = Kernel < 0.75f ? 0.75f : (Kernel > 8.0f ? 8.0f : Kernel);
+                        Uniform->PageParams[P][0] = (F32)P;
+                        Uniform->PageParams[P][1] = Range;
+                        Uniform->PageParams[P][2] = Kernel;
+                        Uniform->PageParams[P][3] = (Page->AssignAge < 8 ? (F32)Page->AssignAge : 8.0f) / 8.0f;
+                        Uniform->PageParams2[P][0] = TexelAngular;
+                        Uniform->PageParams2[P][1] = 0.0f;
+                        Uniform->PageParams2[P][2] = 0.0f;
+                        Uniform->PageParams2[P][3] = 0.0f;
+                        Moved[P] = fabsf(Page->LightPosition[0] - Light->Position[0]) > 1e-4f
+                                || fabsf(Page->LightPosition[1] - Light->Position[1]) > 1e-4f
+                                || fabsf(Page->LightPosition[2] - Light->Position[2]) > 1e-4f
+                                || fabsf(Page->LightRange - Range) > 1e-4f;
+                }
+                // the snapshot the next frame's moved-light detector reads
+                for (K = 0; K < 3; ++K)
+                {
+                        Page->LightPosition[K] = Light->Position[K];
+                        Page->LightDirection[K] = Aim[K];
+                }
+                Page->LightRange = Range;
+                {
+                        U32 PageIndex = P;
+                        F32 Bits = 0.0f;
+
+                        memcpy(&Bits, &PageIndex, sizeof(F32));
+                        GpuLights[Page->LightIndex].SpotParams[2] = Bits;
+                }
+                BoundPages += 1;
+        }
+
+        // the refresh schedule: rank r's page refreshes when its age reached
+        // r + 1 (the top light every frame, the second every second frame, ...)
+        // under the bounded budget; a moved or never-rendered page refreshes
+        // immediately
+        for (I = 0; I < RankCount; ++I)
+        {
+                U32 LightIndex = RankIndex[I];
+
+                for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+                {
+                        if (Output->LocalPages[P].LightIndex == LightIndex)
+                        {
+                                U32 Interval = I + 1;
+
+                                if (Moved[P] || Output->LocalPages[P].RefreshAge == 0xFFFFFFFF
+                                        || Output->LocalPages[P].RefreshAge >= Interval)
+                                {
+                                        if (Refreshes < Budget)
+                                        {
+                                                Output->LocalRefreshList[Refreshes] = P;
+                                                Refreshes += 1;
+                                                Output->LocalPages[P].RefreshAge = 0;
+                                        }
+                                }
+                                break;
+                        }
+                }
+        }
+        Output->LocalRefreshCount = Refreshes;
+        Uniform->Params[0] = 1.0f; // the pages shade
+        Uniform->Params[1] = (F32)BoundPages;
+        Uniform->Params[2] = Tier ? 1.0f : 0.0f; // the cluster visibility tier: the lighting and forward passes read the masks instead of the per-pixel PCF
+        Output->Stats.LocalShadowPages = BoundPages;
+        Output->Stats.LocalShadowRefreshes = Refreshes;
+}
+
 /* The sun shadow cascades (the shadow term of the GI design document: one
  * orthographic box per frustum slice, fitted in light space and snapped onto
  * its own texel grid). The light basis depends only on the sun direction and
  * the world up, the anchor the boxes snap around is itself snapped onto the
  * same grid, so a still sun keeps the world-space texel boundaries still -
- * the map only shimmers when the texel size itself changes (a resize). */
+ * the map only shimmers when the texel size itself changes (a resize). The
+ * near plane of every box reaches past the slice toward the sun up to the
+ * scene's own extent (the previous frame's draws), bounded by the shadow
+ * distance: a caster between the sun and the receivers must stay inside the
+ * ortho volume or the map clips its shadow away - the sun's parallel rays
+ * keep a caster's light-space footprint exactly where its shadow lands, so
+ * the lateral extents stay fitted to the slice. */
 static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCamera* Camera, const RendererEnvironment* Environment, RendererGpuFrame* Uniform, const F32 InverseView[16])
 {
         F32 SunDirection[3];
@@ -177,11 +645,13 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
         F32 Forward[3];
         F32 Split[RENDERER_SHADOW_CASCADES];
         F32 Texel[RENDERER_SHADOW_CASCADES];
+        F32 SceneSunD; // the scene bounds' minimal sun-axis projection (the sun-most caster)
         F32 ShadowFar;
         F32 TanHalf;
         F32 Aspect;
         F32 AngularDiameter;
         F32 Length;
+        Bool SceneBounded;
         U32 C;
         U32 K;
 
@@ -240,6 +710,43 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
         // over its last tenth (the shaders read it from ShadowParams.z)
         ShadowFar = Camera->FarZ > RENDERER_SHADOW_DISTANCE ? RENDERER_SHADOW_DISTANCE : Camera->FarZ;
         Uniform->ShadowParams[2] = ShadowFar;
+        // the scene's extent along the sun axis, from the previous frame's
+        // draws (this frame's are not submitted yet - the list clears after
+        // the uniforms are written): the near plane of every cascade must
+        // reach the scene's sun-most geometry or the map clips its shadows
+        SceneSunD = 1e30f;
+        SceneBounded = false;
+        {
+                const RendererDraw* PrevDraws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                U32 PrevCount = ContainerArray_GetCount(Output->Draws);
+                U32 I;
+
+                for (I = 0; I < PrevCount; ++I)
+                {
+                        const RendererDraw* Draw = &PrevDraws[I];
+                        U32 Corner;
+
+                        if (Draw->BoundsMin[0] > Draw->BoundsMax[0] || Draw->BoundsMin[1] > Draw->BoundsMax[1]
+                                || Draw->BoundsMin[2] > Draw->BoundsMax[2])
+                        {
+                                SceneSunD = 1e30f; // an unbounded draw can sit anywhere: no reliable extent
+                                SceneBounded = false;
+                                break;
+                        }
+                        SceneBounded = true;
+                        for (Corner = 0; Corner < 8; ++Corner)
+                        {
+                                F32 D = ((Corner & 1) != 0 ? Draw->BoundsMax[0] : Draw->BoundsMin[0]) * Forward[0]
+                                        + ((Corner & 2) != 0 ? Draw->BoundsMax[1] : Draw->BoundsMin[1]) * Forward[1]
+                                        + ((Corner & 4) != 0 ? Draw->BoundsMax[2] : Draw->BoundsMin[2]) * Forward[2];
+
+                                if (D < SceneSunD)
+                                {
+                                        SceneSunD = D;
+                                }
+                        }
+                }
+        }
         for (C = 0; C < RENDERER_SHADOW_CASCADES; ++C)
         {
                 F32 Blend = (F32)(C + 1) / (F32)RENDERER_SHADOW_CASCADES;
@@ -257,6 +764,7 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
         {
                 F32 Near = C == 0 ? Camera->NearZ : Split[C - 1];
                 F32 Far = Split[C];
+                F32 NearBound;
                 F32 CenterView[3];
                 F32 Center[3];
                 F32 Anchor[3];
@@ -345,7 +853,25 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
                 MinU = floorf(MinU / Texel[C]) * Texel[C];
                 MaxU = ceilf(MaxU / Texel[C]) * Texel[C];
                 Margin = (MaxD - MinD) * 0.05f + 0.5f; // the box breathes past the geometry both ways
-                MathOrtho(Ortho, MinR, MaxR, MinU, MaxU, MaxD + Margin, MinD - Margin);
+                // the near plane reaches toward the sun: past the slice's own
+                // sun-most corner, up to the scene's extent, never past the
+                // shadow distance (the depth range must stay bounded for the
+                // 32-bit float depth's precision)
+                NearBound = MaxD + Margin + RENDERER_SHADOW_DISTANCE;
+                if (SceneBounded)
+                {
+                        F32 SceneNear = Eye[0] * Forward[0] + Eye[1] * Forward[1] + Eye[2] * Forward[2] - SceneSunD + Margin;
+
+                        if (SceneNear < NearBound)
+                        {
+                                NearBound = SceneNear;
+                        }
+                }
+                if (NearBound < MaxD + Margin)
+                {
+                        NearBound = MaxD + Margin; // the scene sits sun-ward inside the slice: the slice's extent stands
+                }
+                MathOrtho(Ortho, MinR, MaxR, MinU, MaxU, NearBound, MinD - Margin);
                 MathMultiply(LightClip, Ortho, LightView); // world space -> light clip
                 MathMultiply(Uniform->ShadowViewProj[C], LightClip, InverseView); // view space -> light clip (the shaders work in view space)
                 Uniform->ShadowSplit[C] = Far;
@@ -473,6 +999,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         Uniform->Params[2] = (F32)Output->Width; // the binning shader clips the last tile to the screen
         Uniform->Params[3] = (F32)Output->Height;
         RendererFrame_WriteShadows(Output, Camera, Environment, Uniform, InverseView); // no sun or shadows off leaves ShadowParams.x at 0
+        RendererFrame_WriteLocalShadows(Output, Camera, Lights, LightCount); // the PhosphorShadows page assignment of the frame
 
         for (I = 0; I < LightCount; ++I)
         {
@@ -918,6 +1445,16 @@ Bool RendererOutput_SetShadows(RendererOutput* Output, Bool Enabled)
         return true;
 }
 
+Bool RendererOutput_SetLocalShadows(RendererOutput* Output, Bool Enabled)
+{
+        if (!GlobalRenderer.Initialized || Output == NULL || Output->Swapchain == VK_NULL_HANDLE)
+        {
+                return false;
+        }
+        Output->LocalShadows = Enabled; // off stops the page refresh and frees the pages at the next BeginFrame, the lights shade unshadowed until then
+        return true;
+}
+
 Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out)
 {
         if (Output == NULL || Out == NULL)
@@ -936,7 +1473,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         VkCommandBuffer Command = Frame->Command;
         VkCommandBufferBeginInfo BeginInfo;
         VkImageMemoryBarrier2 ImageBarriers[7];
-        VkBufferMemoryBarrier2 BufferBarriers[1];
+        VkBufferMemoryBarrier2 BufferBarriers[2];
         VkDependencyInfo Dependency;
         VkClearValue ClearValues[4];
         VkRenderingAttachmentInfo ColorAttachments[3];
@@ -1033,9 +1570,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
 
         // (2) the sun shadow cascades: every cascade renders through its own
         // layer view with its own ortho matrix (the matrix rides the push
-        // constants per draw), the whole map discards every frame. Nothing
-        // casts (shadows off, no sun): the timestamp still lands so the
-        // pass's span reads as zero.
+        // constants per draw), the whole map discards every frame. The local
+        // light pages of PhosphorShadows follow at (2b); nothing casts at all
+        // (shadows off, no sun, no pages due): the timestamp still lands so
+        // the pass's span reads as zero.
         if (((const RendererGpuFrame*)Frame->FrameUniform.Mapped)->ShadowParams[0] > 0.5f)
         {
                 const RendererDraw* ShadowDraws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
@@ -1147,38 +1685,226 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         }
                         Vk.CmdEndRendering(Command);
                 }
-                if (Output->TimestampPool != VK_NULL_HANDLE)
-                {
-                        Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, Output->TimestampPool,
-                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
-                }
-                // hand the map to the light passes: the lighting compute and
-                // the forward fragment stage sample it
-                memset(&ShadowBarrier, 0, sizeof(ShadowBarrier));
-                ShadowBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                ShadowBarrier.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-                ShadowBarrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                ShadowBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-                ShadowBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-                ShadowBarrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-                ShadowBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                ShadowBarrier.image = Output->Shadow.Image;
-                ShadowBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-                ShadowBarrier.subresourceRange.levelCount = 1;
-                ShadowBarrier.subresourceRange.layerCount = RENDERER_SHADOW_CASCADES;
+        }
+
+        // (2b) the PhosphorShadows local light pages: the frame's refresh list
+        // (the bounded budget of the ranking's stagger) redraws whole pages -
+        // a spot's cone through the sun cascade pipelines with the page's own
+        // perspective matrix, a point light's full sphere through the
+        // octahedral page pipelines in one drawing loop. The atlas's barrier
+        // preserves the layers (only a refreshed page's clear rewrites one,
+        // the staggered pages keep their depth), the casters cull tighter than
+        // a cascade (the cone's six clip planes, the light's radius sphere).
+        // A frame with no page to refresh still enters once: until the first
+        // refresh the atlas sits UNDEFINED while the light passes already
+        // bind its sampler (the page table keeps every light unshadowed, so
+        // nothing samples a page - the descriptors must still be valid).
+        if ((Output->LocalShadows && Output->LocalRefreshCount > 0) || !Output->LocalShadowLayoutRead)
+        {
+                const RendererDraw* LocalDraws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                const RendererGpuLocalShadows* LocalUniform = (const RendererGpuLocalShadows*)Frame->LocalShadowBuffer.Mapped;
+                U32 LocalDrawCount = ContainerArray_GetCount(Output->Draws);
+                VkImageMemoryBarrier2 LocalBarrier;
+                VkRenderingAttachmentInfo LocalAttachment;
+                VkRenderingInfo LocalInfo;
+                VkViewport LocalViewport;
+                VkRect2D LocalScissor;
+                U32 R;
+                U32 D;
+                U32 BoundShadowVariant = (U32)-1; // the spot pages share the sun's pipelines
+                U32 BoundLocalVariant = (U32)-1; // the point pages run the octahedral pipelines
+
+                // the whole atlas flips to the attachment layout; the first use
+                // discards (nothing samples a page before its first refresh)
+                memset(&LocalBarrier, 0, sizeof(LocalBarrier));
+                LocalBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                LocalBarrier.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; // the previous frame's light passes sampled it
+                LocalBarrier.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                LocalBarrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                LocalBarrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                LocalBarrier.oldLayout = Output->LocalShadowLayoutRead ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                LocalBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                LocalBarrier.image = Output->LocalShadow.Image;
+                LocalBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                LocalBarrier.subresourceRange.levelCount = 1;
+                LocalBarrier.subresourceRange.layerCount = RENDERER_LOCAL_SHADOW_PAGES;
                 memset(&Dependency, 0, sizeof(Dependency));
                 Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
                 Dependency.imageMemoryBarrierCount = 1;
-                Dependency.pImageMemoryBarriers = &ShadowBarrier;
+                Dependency.pImageMemoryBarriers = &LocalBarrier;
+                Vk.CmdPipelineBarrier2(Command, &Dependency);
+
+                LocalViewport.x = 0.0f;
+                LocalViewport.y = 0.0f;
+                LocalViewport.width = (F32)RENDERER_LOCAL_SHADOW_SIZE;
+                LocalViewport.height = (F32)RENDERER_LOCAL_SHADOW_SIZE;
+                LocalViewport.minDepth = 0.0f;
+                LocalViewport.maxDepth = 1.0f;
+                LocalScissor.offset.x = 0;
+                LocalScissor.offset.y = 0;
+                LocalScissor.extent.width = RENDERER_LOCAL_SHADOW_SIZE;
+                LocalScissor.extent.height = RENDERER_LOCAL_SHADOW_SIZE;
+                memset(&LocalAttachment, 0, sizeof(LocalAttachment));
+                LocalAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                LocalAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                LocalAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                LocalAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                LocalAttachment.clearValue.depthStencil.depth = 1.0f;
+                LocalAttachment.clearValue.depthStencil.stencil = 0;
+                memset(&LocalInfo, 0, sizeof(LocalInfo));
+                LocalInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                LocalInfo.renderArea.extent.width = RENDERER_LOCAL_SHADOW_SIZE;
+                LocalInfo.renderArea.extent.height = RENDERER_LOCAL_SHADOW_SIZE;
+                LocalInfo.layerCount = 1;
+                LocalInfo.pDepthAttachment = &LocalAttachment;
+                for (R = 0; R < Output->LocalRefreshCount; ++R)
+                {
+                        U32 Page = Output->LocalRefreshList[R];
+                        const RendererLocalPage* State = &Output->LocalPages[Page];
+                        Bool Spot = LocalUniform->PageParams2[Page][1] > 0.5f;
+                        // the page's culling shape and push data, hoisted out of the
+                        // draw loop: the cone's six clip planes were extracted per
+                        // draw before (pages x draws plane normalizations per frame)
+                        F32 SpotPlanes[6][4];
+                        const F32* PageMatrix = LocalUniform->PageWorldToPage[Page];
+                        F32 PageRange = LocalUniform->PageParams[Page][1];
+
+                        if (Spot)
+                        {
+                                RendererFrame_ClipPlanes(SpotPlanes, PageMatrix);
+                        }
+                        LocalAttachment.imageView = Output->LocalShadowLayerViews[Page];
+                        Vk.CmdBeginRendering(Command, &LocalInfo);
+                        Vk.CmdSetViewport(Command, 0, 1, &LocalViewport);
+                        Vk.CmdSetScissor(Command, 0, 1, &LocalScissor);
+                        for (D = 0; D < LocalDrawCount; ++D)
+                        {
+                                const RendererDraw* Draw = &LocalDraws[D];
+                                const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
+                                VkDeviceSize Offset = 0;
+
+                                if (Mesh == NULL || Mesh->ShadowVariant == (U32)-1)
+                                {
+                                        continue; // a stale handle, or a mesh that never casts (the blended glass)
+                                }
+                                if (Spot)
+                                {
+                                        F32 PagePush[28]; // page light view-projection, alpha cutoff, the base color Mapping node transform
+
+                                        if (!RendererFrame_BoxVisible(SpotPlanes, Draw->BoundsMin, Draw->BoundsMax))
+                                        {
+                                                continue; // outside the page's cone frustum: it cannot shadow the cone
+                                        }
+                                        if (Mesh->ShadowVariant != BoundShadowVariant)
+                                        {
+                                                Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ShadowPipelines[Mesh->ShadowVariant]);
+                                                BoundShadowVariant = Mesh->ShadowVariant;
+                                        }
+                                        MathMultiply(PagePush, PageMatrix, Draw->Model);
+                                        PagePush[16] = Mesh->AlphaCutoff;
+                                        PagePush[17] = 0.0f;
+                                        PagePush[18] = 0.0f;
+                                        PagePush[19] = 0.0f;
+                                        memcpy(&PagePush[20], Mesh->UvTransforms[0], sizeof(F32) * 8); // the base color slot (the cutout alpha)
+                                        Vk.CmdPushConstants(Command, Output->ShadowPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 28, PagePush);
+                                }
+                                else
+                                {
+                                        F32 PagePush[32]; // model matrix, the light's world position and range, alpha cutoff, the base color Mapping node transform
+                                        U32 Variant = Mesh->LocalShadowVariant; // resolved at mesh creation: a textured opaque mesh casts solid, its raw flags match no compiled octahedral variant
+
+                                        if (Variant == (U32)-1)
+                                        {
+                                                continue; // no octahedral page variant for the mesh's cutout shape
+                                        }
+                                        if (!RendererFrame_SphereVisible(State->LightPosition, PageRange, Draw->BoundsMin, Draw->BoundsMax))
+                                        {
+                                                continue; // outside the light's range: the page's sphere never sees it
+                                        }
+                                        if (Variant != BoundLocalVariant)
+                                        {
+                                                Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->LocalShadowPipelines[Variant]);
+                                                BoundLocalVariant = Variant;
+                                        }
+                                        memcpy(PagePush, Draw->Model, sizeof(F32) * 16);
+                                        PagePush[16] = State->LightPosition[0];
+                                        PagePush[17] = State->LightPosition[1];
+                                        PagePush[18] = State->LightPosition[2];
+                                        PagePush[19] = PageRange; // the page's range (the depth normalizer)
+                                        PagePush[20] = Mesh->AlphaCutoff;
+                                        PagePush[21] = 0.0f;
+                                        PagePush[22] = 0.0f;
+                                        PagePush[23] = 0.0f;
+                                        memcpy(&PagePush[24], Mesh->UvTransforms[0], sizeof(F32) * 8);
+                                        Vk.CmdPushConstants(Command, Output->LocalShadowPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 32, PagePush);
+                                }
+                                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Spot ? Output->ShadowPipelineLayout : Output->LocalShadowPipelineLayout, 0, 1, &Mesh->MaterialSet, 0, NULL);
+                                Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
+                                Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
+                                Vk.CmdDrawIndexed(Command, Mesh->IndexCount, 1, 0, 0, 0);
+                        }
+                        Vk.CmdEndRendering(Command);
+                }
+                // hand the atlas to the light passes and the GI relight: the
+                // lighting compute, the forward fragment stage and the probe
+                // update sample it
+                memset(&LocalBarrier, 0, sizeof(LocalBarrier));
+                LocalBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                LocalBarrier.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                LocalBarrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                LocalBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                LocalBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                LocalBarrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                LocalBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                LocalBarrier.image = Output->LocalShadow.Image;
+                LocalBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                LocalBarrier.subresourceRange.levelCount = 1;
+                LocalBarrier.subresourceRange.layerCount = RENDERER_LOCAL_SHADOW_PAGES;
+                memset(&Dependency, 0, sizeof(Dependency));
+                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dependency.imageMemoryBarrierCount = 1;
+                Dependency.pImageMemoryBarriers = &LocalBarrier;
+                Vk.CmdPipelineBarrier2(Command, &Dependency);
+                Output->LocalShadowLayoutRead = true;
+        }
+
+        // hand the map to the light passes: the lighting compute and
+        // the forward fragment stage sample it
+        if (((const RendererGpuFrame*)Frame->FrameUniform.Mapped)->ShadowParams[0] > 0.5f)
+        {
+                VkImageMemoryBarrier2 SunHandoff;
+
+                memset(&SunHandoff, 0, sizeof(SunHandoff));
+                SunHandoff.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                SunHandoff.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                SunHandoff.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                SunHandoff.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                SunHandoff.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                SunHandoff.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                SunHandoff.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                SunHandoff.image = Output->Shadow.Image;
+                SunHandoff.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                SunHandoff.subresourceRange.levelCount = 1;
+                SunHandoff.subresourceRange.layerCount = RENDERER_SHADOW_CASCADES;
+                memset(&Dependency, 0, sizeof(Dependency));
+                Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dependency.imageMemoryBarrierCount = 1;
+                Dependency.pImageMemoryBarriers = &SunHandoff;
                 Vk.CmdPipelineBarrier2(Command, &Dependency);
         }
-        else if (Output->TimestampPool != VK_NULL_HANDLE)
+        // the shadow span's timestamp: the sun cascades and the local light
+        // pages share it (the pages render between the cascades and this
+        // point of the command stream), so whichever ran leaves it at the
+        // last depth write - a sunless frame with pages due still reports
+        // their span, and a frame with neither shadow pass reads as zero (an
+        // unwritten query would corrupt the following deltas)
+        if (Output->TimestampPool != VK_NULL_HANDLE)
         {
-                // no shadows this frame: the timestamp still lands so the
-                // pass's span reads as zero (an unwritten query would
-                // corrupt the following deltas)
-                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
+                Bool ShadowWork = ((const RendererGpuFrame*)Frame->FrameUniform.Mapped)->ShadowParams[0] > 0.5f
+                        || (Output->LocalShadows && Output->LocalRefreshCount > 0) || !Output->LocalShadowLayoutRead;
+
+                Vk.CmdWriteTimestamp2(Command, ShadowWork ? VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                        Output->TimestampPool, Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 1);
         }
 
         // (3) G-buffer pass
@@ -1377,6 +2103,10 @@ Bool RendererFrame_Record(RendererOutput* Output)
         // slices: it loads each light once per workgroup, keeps the ones
         // whose depth range reaches a slice, and runs the sphere-vs-AABB
         // test (the boxes are derived from the projection) only for those.
+        // Every light that lands in a cluster's list also feeds the
+        // PhosphorShadows cluster visibility mask of its page: one
+        // comparison sample of the page at the cluster's box center, the
+        // cheap tier the light loop reads below full quality.
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->BinningPipeline);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 1, 1, &Output->ComputeSets[Output->FrameIndex], 0, NULL);
@@ -1387,7 +2117,9 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 3);
         }
 
-        // (6) binning results are read by the lighting pass
+        // (6) binning results are read by the lighting pass: the cluster light
+        // lists and the PhosphorShadows visibility masks the same pass baked
+        // (the lighting and forward passes read the masks below full quality)
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
         BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1396,9 +2128,16 @@ Bool RendererFrame_Record(RendererOutput* Output)
         BufferBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
         BufferBarriers[0].buffer = Output->Cluster.Lights.Buffer;
         BufferBarriers[0].size = VK_WHOLE_SIZE;
+        BufferBarriers[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        BufferBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        BufferBarriers[1].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        BufferBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        BufferBarriers[1].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        BufferBarriers[1].buffer = Output->Cluster.Visibility.Buffer;
+        BufferBarriers[1].size = VK_WHOLE_SIZE;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.bufferMemoryBarrierCount = 1;
+        Dependency.bufferMemoryBarrierCount = 2;
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
@@ -1536,7 +2275,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 if (Output->TimestampPool != VK_NULL_HANDLE)
                 {
                         Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
                 }
 
                 // back to the layouts the resolve pass expects (the same state
@@ -1577,13 +2316,14 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 // the pass's span reads as zero (an unwritten query would
                 // corrupt the following deltas)
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
         }
 
         // (9) HDR to the compute readers (the jittered samples, read back with
         // the matching jittered InvProj so the reconstructed view position is
-        // exact): the GI probe update reads the lit frame here, the TAA
-        // resolve follows it
+        // exact): the TAA resolve reads the lit frame here. The probe update's
+        // relight reads the cluster light lists the binning pass wrote, so the
+        // same dependency carries the lists to it.
         memset(ImageBarriers, 0, sizeof(ImageBarriers));
         ImageBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         ImageBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1596,37 +2336,89 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         ImageBarriers[0].subresourceRange.levelCount = 1;
         ImageBarriers[0].subresourceRange.layerCount = 1;
+        memset(BufferBarriers, 0, sizeof(BufferBarriers));
+        BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        BufferBarriers[0].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT; // the binning pass wrote the lists, the lighting pass read them
+        BufferBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        BufferBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        BufferBarriers[0].buffer = Output->Cluster.Lights.Buffer;
+        BufferBarriers[0].size = VK_WHOLE_SIZE;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         Dependency.imageMemoryBarrierCount = 1;
         Dependency.pImageMemoryBarriers = ImageBarriers;
+        Dependency.bufferMemoryBarrierCount = 1;
+        Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (10) the PhosphorGI probe update: every probe of the rotating level
-        // gathers a stochastic subset of the lit pixels (the finished HDR
-        // carries the direct light, the emissive surfaces and the previous
-        // frames' indirect light) and blends its directional irradiance
-        // toward them. The frame's own gathers already ran (the lighting and
-        // forward passes read the previous updates); the written probes hand
-        // off to the next frame's shading passes.
+        // (10) the PhosphorGI world passes and the probe update. The world
+        // passes (Gi_RecordWorld) feed the GI's world model: the box clear
+        // resets the scrolled slabs and the invalidated boxes, the G-buffer
+        // feed marks and carves the world SDF from a stochastic subset of
+        // the frame's pixels, writes the albedo scene, relights the samples
+        // into the lit surface cache and resets the frame slot's request
+        // counter; the relaxation sweeps grow the lower-bound distance field
+        // outward from the marks; the request relight fills the cells the
+        // previous frame's trace asked for (the albedo scene's colour, the
+        // SDF gradient's normal, the sun with its shadow and every punctual
+        // light with its PhosphorShadows page). The probe update then traces
+        // every probe of the rotating level's jittered rays through the SDF -
+        // hits read the lit surface cache, misses read the flat ambient of
+        // the sky - and blends the directional irradiance toward them (the
+        // bounces accumulate through the grid). The frame's own gathers
+        // already ran (the lighting and forward passes read the previous
+        // updates); the written probes hand off to the next frame's shading
+        // passes.
         {
                 GiGpuFrame GiFrame;
+                const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
+                const RendererGpuLight* GpuLights = (const RendererGpuLight*)Frame->LightBuffer.Mapped;
+                U32 LightCount = (U32)FrameUniform->Params[0];
+                U32 LightIndex;
+                U32 K;
 
                 memset(&GiFrame, 0, sizeof(GiFrame));
-                GiFrame.HdrView = Output->Hdr.View;
+                GiFrame.SunShadowView = Output->Shadow.View;
+                GiFrame.ShadowSampler = Output->ShadowSampler;
+                GiFrame.LocalShadowView = Output->LocalShadow.View;
+                GiFrame.LightBuffer = Frame->LightBuffer.Buffer;
+                GiFrame.ClusterLights = Output->Cluster.Lights.Buffer;
                 GiFrame.AlbedoView = Output->Albedo.View;
                 GiFrame.NormalView = Output->Normal.View;
                 GiFrame.DepthView = Output->Depth.View;
+                GiFrame.EmissiveView = Output->Emissive.View;
                 GiFrame.Width = Output->Width;
                 GiFrame.Height = Output->Height;
                 GiFrame.FrameSlot = Output->FrameIndex;
                 GiFrame.FrameSet = Frame->FrameSet;
+                // the feed clamp's punctual bound: the peak diffuse radiance a
+                // punctual light can put on a surface half a meter away
+                // (color * intensity * 4 / pi), the per-channel maximum of
+                // this frame's lights
+                if (LightCount > RENDERER_MAX_LIGHTS)
+                {
+                        LightCount = RENDERER_MAX_LIGHTS;
+                }
+                for (LightIndex = 0; LightIndex < LightCount; ++LightIndex)
+                {
+                        for (K = 0; K < 3; ++K)
+                        {
+                                F32 Peak = GpuLights[LightIndex].ColorIntensity[K] * GpuLights[LightIndex].ColorIntensity[3] * 1.2732395f;
+
+                                if (Peak > GiFrame.PunctualPeak[K])
+                                {
+                                        GiFrame.PunctualPeak[K] = Peak;
+                                }
+                        }
+                }
+                Gi_RecordWorld(Command, &GiFrame);
                 Gi_RecordUpdate(Command, &GiFrame);
         }
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 5);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
         }
 
         // (11) temporal antialiasing resolve: blends the reprojected history

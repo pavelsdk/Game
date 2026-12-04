@@ -28,6 +28,15 @@ typedef struct GiClip
         Bool Snapped; // false until the first BeginFrame placed it
 } GiClip;
 
+// One queued slab of refill or invalidation work (a box plus the clip level
+// it belongs to; Level = (F32)(U32)-1 marks every level: a user invalidation).
+typedef struct GiBox
+{
+        F32 Min[3];
+        F32 Max[3];
+        U32 Level;
+} GiBox;
+
 typedef struct GiState
 {
         Bool Initialized;
@@ -37,9 +46,13 @@ typedef struct GiState
         U32 ClipCount;
         GiClip ProbeClips[GI_PROBE_CLIPS_MAX]; // the irradiance probe clipmap ladder: no refill queue, the update pass rotates whole levels, so every level refreshes within LevelCount frames
         U32 ProbeClipCount;
-        Bool ProbesMoved; // a probe clip walked this frame: the update takes the fresh data whole (the ages reset)
-        ContainerArray* Refills; // GiClipRefillBox elements (the slab refill work)
-        ContainerArray* Invalidations; // GiClipRefillBox elements (the marked boxes)
+        Bool ProbesMoved; // a probe clip walked this frame: the update damps the moved probes' age (the history keeps a quarter of its trust)
+        ContainerArray* Refills; // GiBox elements (the slab refill work)
+        ContainerArray* Invalidations; // GiBox elements (the marked boxes)
+        U32 RefillHead; // the drained prefix of the refill queue
+        U32 InvalidationHead; // the drained prefix of the invalidation queue
+        GiBox ClearBoxes[GI_SDF_CLEAR_BOXES]; // this frame's drained boxes (the world uniform copies them)
+        U32 ClearCount;
         Bool FullyInvalidated; // InvalidateAll: every clip refills
         Bool Active; // the GPU side's on/off switch
         U64 FrameCount;
@@ -49,6 +62,12 @@ static GiState GlobalGi;
 
 // the GPU side's release (GiGpu.c: the probe textures and the update pass)
 void GiGpu_Shutdown();
+
+// The pending entries of the drained queues (the helpers live below the
+// frame entry that reads them).
+static U32 GiPendingRefills();
+static U32 GiPendingInvalidations();
+static void GiDrainBoxes();
 
 // Lifetime
 
@@ -73,6 +92,10 @@ static void GiFillDefaults(GiParams* Params)
         if (Params->SdfClips > GI_SDF_CLIPS_MAX)
         {
                 Params->SdfClips = GI_SDF_CLIPS_MAX;
+        }
+        if (Params->SdfClips > GI_SDF_CLIPS_GPU_MAX)
+        {
+                Params->SdfClips = GI_SDF_CLIPS_GPU_MAX; // the GPU uniform's SDF origin ladder is sized for five
         }
         if (Params->SdfWidth < GI_SDF_WIDTH_MIN)
         {
@@ -130,8 +153,8 @@ Bool Gi_Initialize(const GiParams* Params)
         memset(&GpParams, 0, sizeof(GpParams));
         GpParams.Name = GlobalGi.Params.Name;
         GlobalGi.Gp = MemoryGp_Create(&GpParams);
-        GlobalGi.Refills = ContainerArray_Create(GlobalGi.Gp, (ISize)sizeof(GiClipRefillBox), MemoryTagRenderer);
-        GlobalGi.Invalidations = ContainerArray_Create(GlobalGi.Gp, (ISize)sizeof(GiClipRefillBox), MemoryTagRenderer);
+        GlobalGi.Refills = ContainerArray_Create(GlobalGi.Gp, (ISize)sizeof(GiBox), MemoryTagRenderer);
+        GlobalGi.Invalidations = ContainerArray_Create(GlobalGi.Gp, (ISize)sizeof(GiBox), MemoryTagRenderer);
         if (GlobalGi.Gp == NULL || GlobalGi.Refills == NULL || GlobalGi.Invalidations == NULL)
         {
                 Gi_Shutdown();
@@ -197,16 +220,20 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
                 for (I = 0; I < GlobalGi.ClipCount; ++I)
                 {
                         GiClip* Clip = &GlobalGi.Clips[I];
-                        GiClipRefillBox Box;
+                        GiClipRefillBox Coverage;
+                        GiBox Box;
 
                         GiClipSnapOrigin(Clip->Origin, Frame->ViewPosition, Clip->VoxelSize);
                         Clip->Snapped = true;
-                        GiClipCoverageBox(Clip->Origin, Clip->VoxelSize, GlobalGi.Params.SdfWidth, &Box);
-                        if (ContainerArray_GetCount(GlobalGi.Refills) < GI_REFILL_QUEUE_MAX
+                        GiClipCoverageBox(Clip->Origin, Clip->VoxelSize, GlobalGi.Params.SdfWidth, &Coverage);
+                        memset(&Box, 0, sizeof(Box));
+                        memcpy(&Box, &Coverage, sizeof(Coverage)); // the Min / Max pair; the Level lands next
+                        Box.Level = I;
+                        if (GiPendingRefills() < GI_REFILL_QUEUE_MAX
                                 && ContainerArray_Push(GlobalGi.Refills, &Box) == NULL)
                         {
-                                // the queue keeps what it has: the slab passes
-                                // refill what landed, the next frame re-queues
+                                // the queue keeps what it has: the clear pass
+                                // resets what landed, the next frame re-queues
                                 break;
                         }
                 }
@@ -240,11 +267,15 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
                         Clip->Snapped = true;
                         for (B = 0; B < BoxCount; ++B)
                         {
-                                if (ContainerArray_GetCount(GlobalGi.Refills) >= GI_REFILL_QUEUE_MAX)
+                                GiBox Box;
+
+                                if (GiPendingRefills() >= GI_REFILL_QUEUE_MAX)
                                 {
-                                        break; // bounded: the covered slabs refill when the passes catch up
+                                        break; // bounded: the covered slabs clear when the passes catch up
                                 }
-                                if (ContainerArray_Push(GlobalGi.Refills, &Boxes[B]) == NULL)
+                                memcpy(&Box, &Boxes[B], sizeof(*Boxes)); // the Min / Max pair; the Level lands next
+                                Box.Level = I;
+                                if (ContainerArray_Push(GlobalGi.Refills, &Box) == NULL)
                                 {
                                         break;
                                 }
@@ -264,21 +295,78 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
                 if (memcmp(NewOrigin, Clip->Origin, sizeof(NewOrigin)) != 0)
                 {
                         // the clip walked with the camera: every probe position
-                        // is new, the update below must not let the aged
-                        // history damp the refresh
+                        // is one voxel from its history's, the update below
+                        // dampens the aged history instead of discarding it
                         GlobalGi.ProbesMoved = true;
                 }
                 memcpy(Clip->Origin, NewOrigin, sizeof(NewOrigin));
                 Clip->Snapped = true;
         }
+        // the drained boxes of the frame: the invalidations first (explicit
+        // user events), then the refill slabs, at most the uniform's capacity -
+        // the box clear pass resets them this frame, the rest wait in the
+        // queues for their turn
+        GiDrainBoxes();
         ++GlobalGi.FrameCount;
 }
 
-/* Fill the GPU uniform of the probe pass: the level ladder's snapped
- * origins with the voxel sizes, the rotating update level, the quality-scaled
- * sample count and the frame seed of the jitter. A NULL Out is ignored; an
- * uninitialized module zeroes it (the shading passes fall back to the flat
- * ambient through Params.x = 0). */
+// The pending entries of a queue (the drained prefix excluded).
+static U32 GiPending(ContainerArray* Array, U32 Head)
+{
+        U32 Count = ContainerArray_GetCount(Array);
+
+        return Head < Count ? Count - Head : 0;
+}
+
+static U32 GiPendingRefills()
+{
+        return GiPending(GlobalGi.Refills, GlobalGi.RefillHead);
+}
+
+static U32 GiPendingInvalidations()
+{
+        return GiPending(GlobalGi.Invalidations, GlobalGi.InvalidationHead);
+}
+
+/* Drain up to GI_SDF_CLEAR_BOXES queued boxes into the frame's clear list
+ * (the invalidations first, then the refills) and compact the queues when
+ * they fully drain. */
+static void GiDrainBoxes()
+{
+        GlobalGi.ClearCount = 0;
+        while (GiPendingInvalidations() > 0 && GlobalGi.ClearCount < GI_SDF_CLEAR_BOXES)
+        {
+                const GiBox* Box = (const GiBox*)ContainerArray_Get(GlobalGi.Invalidations, GlobalGi.InvalidationHead);
+
+                GlobalGi.ClearBoxes[GlobalGi.ClearCount] = *Box;
+                ++GlobalGi.ClearCount;
+                ++GlobalGi.InvalidationHead;
+        }
+        while (GiPendingRefills() > 0 && GlobalGi.ClearCount < GI_SDF_CLEAR_BOXES)
+        {
+                const GiBox* Box = (const GiBox*)ContainerArray_Get(GlobalGi.Refills, GlobalGi.RefillHead);
+
+                GlobalGi.ClearBoxes[GlobalGi.ClearCount] = *Box;
+                ++GlobalGi.ClearCount;
+                ++GlobalGi.RefillHead;
+        }
+        if (GiPendingInvalidations() == 0)
+        {
+                ContainerArray_Clear(GlobalGi.Invalidations);
+                GlobalGi.InvalidationHead = 0;
+        }
+        if (GiPendingRefills() == 0)
+        {
+                ContainerArray_Clear(GlobalGi.Refills);
+                GlobalGi.RefillHead = 0;
+        }
+}
+
+/* Fill the GPU uniform of the world and probe passes: the two ladders'
+ * snapped origins with the voxel sizes, the rotating update level, the
+ * quality-scaled ray count, the frame seed and stamp, the budgets and the
+ * drained boxes. A NULL Out is ignored; an uninitialized module zeroes it
+ * (the shading passes fall back to the flat ambient through Params.x = 0). */
 void Gi_WriteProbeUniform(GiGpuUniform* Out)
 {
         U32 I;
@@ -308,17 +396,58 @@ void Gi_WriteProbeUniform(GiGpuUniform* Out)
                 }
                 Out->Origin[I][3] = Clip->VoxelSize;
         }
+        for (I = 0; I < GlobalGi.ClipCount && I < GI_SDF_CLIPS_GPU_MAX; ++I)
+        {
+                const GiClip* Clip = &GlobalGi.Clips[I];
+                U32 K;
+
+                for (K = 0; K < 3; ++K)
+                {
+                        Out->SdfOrigin[I][K] = Clip->Origin[K]
+                                - (F32)(GlobalGi.Params.SdfWidth / 2) * Clip->VoxelSize;
+                }
+                Out->SdfOrigin[I][3] = Clip->VoxelSize;
+        }
         {
                 GiSettings Settings;
+                U32 Stamp = (U32)GlobalGi.FrameCount;
 
                 Gi_GetSettings(&Settings);
                 Out->Params[0] = 1.0f; // active
                 Out->Params[1] = (F32)(GlobalGi.FrameCount % GlobalGi.ProbeClipCount); // the update level rotates
-                Out->Params[2] = (F32)Settings.ProbeSamples;
+                Out->Params[2] = (F32)Settings.ProbeRays;
+                Out->Params[3] = (F32)(Stamp & 0xffff); // the jitter seed
+                memcpy(&Out->World[0], &Stamp, sizeof(F32)); // the frame stamp as its bit pattern
+                Out->World[1] = Settings.TraceDistance;
+                Out->World[2] = (F32)GI_CACHE_ENTRIES_GPU;
+                Out->World[3] = 0.0f;
         }
-        Out->Params[3] = (F32)(U32)(GlobalGi.FrameCount & 0xffff); // the jitter seed
+        for (I = 0; I < GI_SDF_CLEAR_BOXES; ++I)
+        {
+                if (I < GlobalGi.ClearCount)
+                {
+                        const GiBox* Box = &GlobalGi.ClearBoxes[I];
+                        U32 All = 0xFFFFFFFFu;
+                        F32 Every = -1.0f;
+
+                        memcpy(Out->Clear[I], Box->Min, sizeof(F32) * 3);
+                        memcpy(Out->ClearMax[I], Box->Max, sizeof(F32) * 3);
+                        if (Box->Level == All)
+                        {
+                                Out->Clear[I][3] = Every; // an invalidation: every level
+                        }
+                        else
+                        {
+                                Out->Clear[I][3] = (F32)Box->Level;
+                        }
+                }
+                else
+                {
+                        Out->Clear[I][3] = -2.0f; // the empty sentinel: an unused slot clears nothing
+                }
+        }
         Out->Gather[0] = 1.0f; // the gather intensity, 1 neutral
-        Out->Gather[1] = GlobalGi.ProbesMoved ? 1.0f : 0.0f; // the clips walked: the update takes the fresh data whole
+        Out->Gather[1] = GlobalGi.ProbesMoved ? 1.0f : 0.0f; // the clips walked: the update damps the moved probes' age
 }
 
 // The active switch
@@ -363,7 +492,7 @@ F32 Gi_GetQuality()
 
 void Gi_InvalidateBox(const F32 Min[3], const F32 Max[3])
 {
-        GiClipRefillBox Box;
+        GiBox Box;
         U32 K;
 
         if (!GlobalGi.Initialized || Min == NULL || Max == NULL)
@@ -377,16 +506,18 @@ void Gi_InvalidateBox(const F32 Min[3], const F32 Max[3])
                         return; // an empty or inverted box invalidates nothing
                 }
         }
-        if (ContainerArray_GetCount(GlobalGi.Invalidations) >= GI_INVALIDATION_QUEUE_MAX)
+        if (GiPendingInvalidations() >= GI_INVALIDATION_QUEUE_MAX)
         {
                 Gi_InvalidateAll(); // the queue is full: degrade to the full invalidation
                 return;
         }
+        memset(&Box, 0, sizeof(Box));
         for (K = 0; K < 3; ++K)
         {
                 Box.Min[K] = Min[K];
                 Box.Max[K] = Max[K];
         }
+        Box.Level = 0xFFFFFFFFu; // every clip level: the clear pass applies the box to the whole ladder
         if (ContainerArray_Push(GlobalGi.Invalidations, &Box) == NULL)
         {
                 Gi_InvalidateAll(); // the push cannot fail quietly: every clip refills
@@ -401,6 +532,8 @@ void Gi_InvalidateAll()
         }
         ContainerArray_Clear(GlobalGi.Refills); // a full refill subsumes the queued slabs
         ContainerArray_Clear(GlobalGi.Invalidations);
+        GlobalGi.RefillHead = 0;
+        GlobalGi.InvalidationHead = 0;
         GlobalGi.FullyInvalidated = true;
 }
 
@@ -430,13 +563,15 @@ void Gi_GetSettings(GiSettings* Out)
         Out->ProbeVoxelSize = Params->ProbeVoxelSize;
         Out->ProbeWidth = Params->ProbeWidth;
         // the quality-scaled budgets (the design document section 8: the
-        // value scales the feed pixels, the trace distance and the filter
-        // passes; at 0 the same algorithm runs as cheaply as possible)
-        Out->FeedPixels = (U32)((F32)GI_FEED_PIXELS_DEFAULT * Params->Quality);
-        Out->ProbeSamples = 16 + (U32)(Params->Quality * 48.0f + 0.5f); // 16 at 0, 64 at 1
+        // value scales the feed pixels, the rays, the trace distance, the relax
+        // sweeps and the filter passes; at 0 the same algorithm runs as cheaply
+        // as possible - the feed keeps a floor or the cache would starve)
+        Out->FeedPixels = GI_FEED_PIXELS_MIN + (U32)((F32)(GI_FEED_PIXELS_DEFAULT - GI_FEED_PIXELS_MIN) * Params->Quality);
+        Out->ProbeRays = 16 + (U32)(Params->Quality * 48.0f + 0.5f); // 16 at 0, 64 at 1
         Out->TraceDistance = GiClipHalfExtent(Params->SdfWidth,
                 GiClipVoxelSize(Params->SdfVoxelSize, GiClipClampLevel(Params->SdfClips - 1, Params->SdfClips))) * Params->Quality;
         Out->FilterPasses = 1 + (U32)(Params->Quality * 2.0f + 0.5f); // 1 at 0, 3 at 1
+        Out->RelaxPasses = 3 + (U32)(Params->Quality * 5.0f + 0.5f); // 3 at 0, 8 at 1
 }
 
 void Gi_GetStats(GiStats* Out)
@@ -453,7 +588,7 @@ void Gi_GetStats(GiStats* Out)
         Out->FrameCount = GlobalGi.FrameCount;
         Out->ClipCount = GlobalGi.ClipCount;
         memcpy(Out->FinestOrigin, GlobalGi.Clips[0].Origin, sizeof(Out->FinestOrigin));
-        Out->PendingRefills = ContainerArray_GetCount(GlobalGi.Refills);
-        Out->PendingInvalidations = ContainerArray_GetCount(GlobalGi.Invalidations);
+        Out->PendingRefills = GiPendingRefills();
+        Out->PendingInvalidations = GiPendingInvalidations();
         Out->FullyInvalidated = GlobalGi.FullyInvalidated;
 }

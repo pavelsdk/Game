@@ -1095,11 +1095,19 @@ static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
                                 // Blender's exporter writes candela (W x 683 / 4pi); the engine
                                 // shades radiometric W/sr like Blender's viewport, so the 683 goes
                                 Out->Intensity = (F32)Light->intensity / 683.0f;
-                                // no range in the file: a reach so wide the window falloff stays
-                                // within a rounding of 1/d^2 everywhere it can matter (Blender's
-                                // default point and spot lights have no cutoff; the window is
-                                // exactly zero at the radius, so 100 m would cliff them dead)
-                                Out->Radius = Light->range > 0.0 ? (F32)Light->range : 10000.0f;
+                                // an authored range rides as the light's half-reach, not its
+                                // cliff: the loader doubles it, so the falloff still keeps
+                                // about 88% of 1/d^2 at the authored meters and the window
+                                // eases to zero at twice them (Source's 50% / 0% falloff
+                                // convention) - an interior light then reaches the walls
+                                // around it instead of dying between them; no range in the
+                                // file: a reach so wide the window falloff stays within a
+                                // rounding of 1/d^2 everywhere it can matter
+                                Out->Radius = Light->range > 0.0 ? (F32)Light->range * 2.0f : 10000.0f;
+                                // glTF carries no emitter size: zero leaves the renderer's
+                                // per-type default of the page penumbra (Blender's Radius
+                                // would ride an extension)
+                                Out->EmitterRadius = 0.0f;
                                 if (Light->type == cgltf_light_type_spot)
                                 {
                                         // the spot's aim and cone: glTF shines along the
@@ -1132,6 +1140,17 @@ static void GltfScanNode(GltfRequest* Request, const cgltf_node* Node)
                                                 Out->Direction[1] = 0.0f;
                                                 Out->Direction[2] = -1.0f; // an unrotated node aims down -Z anyway
                                         }
+                                }
+                                else
+                                {
+                                        // a point light carries the neutral cone (a zero
+                                        // outer cone marks it for the renderer) and no aim;
+                                        // the record fields must never stay uninitialized
+                                        Out->Direction[0] = 0.0f;
+                                        Out->Direction[1] = 0.0f;
+                                        Out->Direction[2] = -1.0f;
+                                        Out->InnerCone = 0.0f;
+                                        Out->OuterCone = 0.0f;
                                 }
                                 ++Request->LightCount;
                         }

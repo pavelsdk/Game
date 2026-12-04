@@ -1,0 +1,552 @@
+#version 450
+
+// GiFeed.comp - the G-buffer feed of PhosphorGI's world model (the design
+// document's pass 4: "SDF mark and carve, albedo update, cache feed"). One
+// invocation per stochastic screen sample (the feed pixel budget of section
+// 8, quality scaled):
+//
+// - the mark writes distance zero into the surface's voxel of every SDF clip
+//   that covers it (the occupancy source of section 6.2 - visible G-buffer
+//   surfaces mark their voxels),
+// - the carve clears the voxels along the view ray in front of the surface
+//   so removed or destroyed geometry stops occluding (a surface voxel itself
+//   is never erased by the guard),
+// - the albedo scene clipmap (the two finest levels) stores the surface's
+//   colour for the request relighting,
+// - the diffuse relight of the sampled pixel (the section 6.3 feed: its own
+//   emission plus its albedo times the sun with its shadow term, the local
+//   light pages, the punctual lights of its cluster and the previous frame's
+//   probe grid, so the bounces accumulate) lands in the surface cache's cell
+//   through the atomic insert / exponential average below,
+// - and the first invocation resets this frame slot's request counter that
+//   the probe update's trace appends into later in the frame.
+//
+// The cache is the design's hashed surface cache: a fingerprint key, an
+// fp16 radiance pair and a frame stamp per entry, open addressing with a
+// four deep probe chain, eviction by age when the chain fills, all through
+// per-word atomics (a plain load of a word another invocation of the same
+// dispatch writes would be a data race in the GLSL memory model, so the
+// shared reads ride the no-op atomic RMW). The 32-bit fingerprint of the
+// quantized cell position can alias a rare pair of distant cells - the
+// probe blend damps the error, the same trade the CPU containers document
+// for their hash maps.
+
+layout(local_size_x = 64) in;
+
+// set 1: the feed pass bindings
+
+// Keep the block in sync with Gi.h's GiGpuUniform.
+layout(std140, set = 1, binding = 0) uniform GiData
+{
+        vec4 Origin[3]; // the irradiance probe clip ladder
+        vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
+        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Feed; // xyz: the punctual feed bound
+        vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
+        vec4 ClearMax[8]; // xyz: the box max
+} Gi;
+layout(set = 1, binding = 1, r8) uniform image3D Sdf;
+layout(set = 1, binding = 2, rgba8) uniform image3D AlbedoScene;
+layout(set = 1, binding = 3) uniform sampler3D ProbesA; // the previous frame's grid (the relight's indirect term)
+layout(set = 1, binding = 4) uniform sampler3D ProbesB;
+layout(set = 1, binding = 5) uniform sampler2DArrayShadow SunShadowMap; // the relight's sun term
+layout(set = 1, binding = 6) uniform sampler2DArrayShadow LocalShadowMap; // the relight's punctual term
+struct Light
+{
+        vec4 PositionRadius; // view-space xyz, radius
+        vec4 ColorIntensity; // rgb, intensity
+        vec4 SpotDirection; // view-space xyz (normalized), w: cos(outer half angle)
+        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point, z: the local shadow page index (0xFFFFFFFF: unshadowed)
+};
+
+layout(std430, set = 1, binding = 7) readonly buffer LightsBuffer
+{
+        Light LightsData[];
+};
+layout(std430, set = 1, binding = 8) readonly buffer ClusterLightsBuffer
+{
+        uint ClusterLightData[];
+};
+layout(set = 1, binding = 9) uniform sampler2D GAlbedo;
+layout(set = 1, binding = 10) uniform sampler2D GNormal;
+layout(set = 1, binding = 11) uniform sampler2D GDepth;
+layout(set = 1, binding = 12) uniform sampler2D GEmissive; // emission color * strength (HDR)
+layout(std430, set = 1, binding = 13) buffer CacheKeysBuffer
+{
+        uint CacheKeys[]; // 0: the empty slot sentinel, else the cell's fingerprint
+};
+layout(std430, set = 1, binding = 14) buffer CacheValuesBuffer
+{
+        uint CacheValues[]; // two fp16 halves per entry: rg and b0
+};
+layout(std430, set = 1, binding = 15) buffer CacheAgesBuffer
+{
+        uint CacheAges[]; // the frame stamp of the entry's last update
+};
+layout(std430, set = 1, binding = 16) buffer RequestsBuffer
+{
+        uint RequestCount; // this frame slot's append counter (the first invocation resets it)
+        uint RequestPad;
+        vec4 RequestCells[]; // xyz: the requested cell's world position
+};
+
+// set 0: the renderer's frame uniform (the same block the lighting pass
+// reads) plus the local light page block of the frame set
+
+layout(std140, set = 0, binding = 0) uniform FrameData
+{
+        mat4 View;
+        mat4 Proj;
+        mat4 ViewProj;
+        mat4 InvProj;
+        vec4 ClusterGrid; // x,y,z: grid dims, w: cluster count
+        vec4 ClusterParams; // x: near, y: far, z: slice scale, w: unused
+        vec4 ViewPosition; // xyz in world space
+        vec4 Ambient; // rgb ambient color, w unused
+        vec4 SunDirection; // xyz view space, w unused
+        vec4 SunColor; // rgb, w unused
+        vec4 Params; // x: light count, y: exposure, z: output width, w: output height
+        mat4 Reproject;
+        vec4 Jitter;
+        vec4 TaaParams;
+        mat4 ShadowViewProj[4];
+        vec4 ShadowSplit;
+        vec4 ShadowTexel;
+        vec4 ShadowKernel;
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z: the fitted range's end, w unused
+} Frame;
+
+// Keep the 16 in sync with RENDERER_LOCAL_SHADOW_PAGES.
+layout(std140, set = 0, binding = 1) uniform LocalShadowData
+{
+        vec4 LocalParams; // x: the local pages shade, y: the page count, z: the cluster visibility tier, w unused
+        mat4 PageWorldToPage[16]; // world space -> the page's clip space
+        vec4 PageParams[16]; // x: the page layer, y: the page range, z: the PCF kernel radius (texels), w: the fade-in
+        vec4 PageParams2[16]; // x: the texel angular scale (the normal offset), y: 1 spot / 0 point, z,w unused
+} Local;
+
+// Keep in sync with RENDERER_MAX_CLUSTER_LIGHTS / RENDERER_CLUSTER_TILE.
+const uint MaxLightsPerCluster = 32;
+const uint TileSize = 16;
+
+// The surface cache's base cell size (the design document's section 8).
+const float CacheCell = 0.25;
+// The request queue's capacity (the trace's appends stop past it).
+const uint RequestsMax = 8192u;
+// The number of probe chain slots an insert walks (the bounded probing).
+const uint CacheProbeDepth = 4u;
+
+uint Hash(uint V)
+{
+        V ^= V >> 16;
+        V *= 0x7feb352du;
+        V ^= V >> 15;
+        V *= 0x846ca68bu;
+        V ^= V >> 16;
+        return V;
+}
+
+// The sun shadow term, the same cascade lookup the deferred lighting
+// resolves. Keep the 2048 in sync with RENDERER_SHADOW_SIZE.
+
+float ShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL)
+{
+        if (Frame.ShadowParams.x < 0.5)
+        {
+                return 1.0;
+        }
+        float Depth = -ViewPosition.z;
+        int Cascade = 3;
+        for (int I = 0; I < 4; ++I)
+        {
+                if (Depth <= Frame.ShadowSplit[I])
+                {
+                        Cascade = I;
+                        break;
+                }
+        }
+        mat4 LightViewProj = Frame.ShadowViewProj[Cascade];
+        vec3 OffsetPosition = ViewPosition + Normal * Frame.ShadowTexel[Cascade]
+                * Frame.ShadowParams.y * (1.0 + 2.0 * (1.0 - clamp(NdotL, 0.0, 1.0)));
+        vec4 Clip = LightViewProj * vec4(OffsetPosition, 1.0);
+        vec3 Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z);
+        if (Uvd.x < 0.0 || Uvd.x > 1.0 || Uvd.y < 0.0 || Uvd.y > 1.0 || Uvd.z > 1.0)
+        {
+                return 1.0; // outside the fitted box: lit
+        }
+        float Radius = max(Frame.ShadowKernel[Cascade], 0.75);
+        float Shadow = 0.0;
+        for (int Y = -1; Y <= 1; ++Y)
+        {
+                for (int X = -1; X <= 1; ++X)
+                {
+                        Shadow += texture(SunShadowMap, vec4(Uvd.xy + vec2(X, Y) * Radius / 2048.0, float(Cascade), Uvd.z));
+                }
+        }
+        float Fade = clamp((Frame.ShadowParams.z - Depth) / max(Frame.ShadowParams.z * 0.1, 1e-3), 0.0, 1.0);
+        return mix(1.0, Shadow / 9.0, Fade);
+}
+
+// The world direction mapped onto the octahedral page square. Keep in sync
+// with LocalShadow.vert.
+
+vec2 OctaDirToUv(vec3 N)
+{
+        N /= abs(N.x) + abs(N.y) + abs(N.z);
+        vec2 P = N.yz;
+        if (N.x < 0.0)
+        {
+                P = (1.0 - abs(P.yx)) * vec2(P.x >= 0.0 ? 1.0 : -1.0, P.y >= 0.0 ? 1.0 : -1.0);
+        }
+        return P * 0.5 + 0.5;
+}
+
+// The local light shadow term, the same page lookup the deferred lighting
+// resolves. Keep the 256 in sync with RENDERER_LOCAL_SHADOW_SIZE.
+
+float LocalShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL, vec3 ToLight, float Distance, uint PageIndex)
+{
+        if (Local.LocalParams.x < 0.5 || PageIndex == 0xFFFFFFFFu)
+        {
+                return 1.0;
+        }
+        mat4 WorldToPage = Local.PageWorldToPage[PageIndex];
+        vec4 Params = Local.PageParams[PageIndex];
+        vec4 Params2 = Local.PageParams2[PageIndex];
+        mat3 InvRotation = transpose(mat3(Frame.View));
+        vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
+        vec3 WorldNormal = normalize(InvRotation * Normal);
+        vec3 OffsetWorld = WorldPosition + WorldNormal * Distance * Params2.x
+                * (1.0 + 2.0 * (1.0 - clamp(NdotL, 0.0, 1.0)));
+        vec3 Uvd;
+        if (Params2.y > 0.5)
+        {
+                vec4 Clip = WorldToPage * vec4(OffsetWorld, 1.0);
+                Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z / Clip.w); // the perspective page divides
+        }
+        else
+        {
+                vec3 LightWorld = Frame.ViewPosition.xyz + InvRotation * (ViewPosition + ToLight);
+                Uvd = vec3(OctaDirToUv(normalize(OffsetWorld - LightWorld)), Distance / Params.y);
+        }
+        if (Uvd.x < 0.0 || Uvd.x > 1.0 || Uvd.y < 0.0 || Uvd.y > 1.0 || Uvd.z > 1.0)
+        {
+                return 1.0; // outside the page: unshadowed (the cone or the falloff ends there)
+        }
+        float Radius = max(Params.z, 0.75);
+        float Shadow = 0.0;
+        for (int Y = -1; Y <= 1; ++Y)
+        {
+                for (int X = -1; X <= 1; ++X)
+                {
+                        Shadow += texture(LocalShadowMap, vec4(Uvd.xy + vec2(X, Y) * Radius / 256.0, Params.x, Uvd.z));
+                }
+        }
+        return mix(1.0, Shadow / 9.0, Params.w); // a fresh page fades in, so a hand-over never pops
+}
+
+// The indirect diffuse irradiance of the previous frame's probe grid (the
+// trilinear gather of the shading passes): the relight adds it as the
+// bounce term, so the bounces accumulate through the grid.
+
+vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
+{
+        int Width = textureSize(ProbesA, 0).x; // the probe count per axis
+        int Levels = max(textureSize(ProbesA, 0).z / Width, 1);
+        float Dist = distance(WorldPosition, Frame.ViewPosition.xyz);
+        float Reach = float(Width) * Gi.Origin[0].w * 0.5; // level 0's half extent
+        int Level = 0;
+        while (Level + 1 < Levels && Dist > Reach)
+        {
+                ++Level;
+                Reach *= 2.0;
+        }
+        if (Dist > Reach)
+        {
+                return Frame.Ambient.rgb * 3.14159265; // beyond the outermost clip: the flat ambient's mean irradiance
+        }
+        float Voxel = Gi.Origin[Level].w;
+        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        ivec3 Base = ivec3(floor(T));
+        vec3 Frac = T - vec3(Base);
+        vec3 E = vec3(0.0);
+        float Weight = 0.0;
+        for (int Corner = 0; Corner < 8; ++Corner)
+        {
+                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
+                        (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
+                        (Corner >> 2 & 1) != 0 ? Frac.z : 1.0 - Frac.z);
+                ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
+                vec4 A = texelFetch(ProbesA, Texel, 0);
+                vec3 B = texelFetch(ProbesB, Texel, 0).rgb;
+                float Wt = W.x * W.y * W.z * clamp(A.a / 8.0, 0.0, 1.0); // the convergence fade-in
+                E += max(A.rgb + vec3(dot(B, WorldNormal)), vec3(0.0)) * Wt;
+                Weight += Wt;
+        }
+        if (Weight < 0.001)
+        {
+                return Frame.Ambient.rgb * 3.14159265;
+        }
+        return E / Weight * Gi.Gather.x;
+}
+
+// The diffuse relight of one sampled pixel (the section 6.3 feed), verbatim
+// the probe pass's relight: its own emission plus its albedo times the sun
+// with its shadow, the local light pages, the punctual lights of its cluster
+// and the previous frame's grid, clamped to the scene's plausible
+// non-specular radiance.
+
+vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec3 Emission)
+{
+        mat3 InvRotation = transpose(mat3(Frame.View));
+        vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
+        vec3 WorldNormal = normalize(InvRotation * Normal);
+        vec3 SunDirection = normalize(-Frame.SunDirection.xyz); // toward the sun, view space
+        float NdotL = max(dot(Normal, SunDirection), 0.0);
+        float SunShadow = ShadowFactor(ViewPosition, Normal, NdotL);
+        vec3 Punctual = vec3(0.0);
+
+        uint GridX = uint(Frame.ClusterGrid.x);
+        uint GridY = uint(Frame.ClusterGrid.y);
+        uint SliceCount = uint(Frame.ClusterGrid.z);
+        uint ClusterCount = uint(Frame.ClusterGrid.w);
+        uint ClusterX = min(uint(Pixel.x) / TileSize, GridX - 1u);
+        uint ClusterY = min(uint(Pixel.y) / TileSize, GridY - 1u);
+        float Near = Frame.ClusterParams.x;
+        float SliceScale = Frame.ClusterParams.z;
+        uint Slice = uint(clamp(floor(SliceScale * log(-ViewPosition.z / Near)), 0.0, float(SliceCount) - 1.0));
+        uint ClusterIndex = (ClusterX + ClusterY * GridX) * SliceCount + Slice; // tile major, like the binning pass
+        uint Count = min(ClusterLightData[ClusterIndex], MaxLightsPerCluster);
+        for (uint Light = 0u; Light < Count; ++Light)
+        {
+                uint LightIndex = ClusterLightData[ClusterCount + ClusterIndex * MaxLightsPerCluster + Light];
+                vec4 PositionRadius = LightsData[LightIndex].PositionRadius;
+                vec4 ColorIntensity = LightsData[LightIndex].ColorIntensity;
+                vec3 ToLight = PositionRadius.xyz - ViewPosition;
+                float Distance = length(ToLight);
+                if (Distance < PositionRadius.w && Distance > 1e-4)
+                {
+                        vec3 Direction = ToLight / Distance;
+                        // glTF attenuation: (1 - (d/range)^4)^2 / d^2
+                        float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
+                        float Attenuation = Window * Window / (Distance * Distance);
+                        vec4 SpotDirection = LightsData[LightIndex].SpotDirection;
+                        vec4 SpotParams = LightsData[LightIndex].SpotParams;
+                        float ConeDot = -dot(Direction, SpotDirection.xyz); // Direction points at the light, the axis away from it
+                        float ConeFactor = mix(1.0, smoothstep(SpotDirection.w, SpotParams.x, ConeDot), SpotParams.y);
+                        float LightNdotL = max(dot(Normal, Direction), 0.0);
+                        uint PageIndex = floatBitsToUint(SpotParams.z);
+                        float Shadow = LocalShadowFactor(ViewPosition, Normal, LightNdotL, ToLight, Distance, PageIndex);
+                        Punctual += ColorIntensity.rgb * ColorIntensity.w * Attenuation * ConeFactor * LightNdotL * Shadow;
+                }
+        }
+
+        vec3 Indirect = GridIrradiance(WorldPosition, WorldNormal);
+        vec3 Radiance = Emission + Albedo * ((NdotL * Frame.SunColor.rgb * SunShadow + Punctual + Indirect)
+                * (1.0 / 3.14159265) + Frame.Ambient.rgb);
+        vec3 Plausible = Emission + Albedo * (Frame.SunColor.rgb * 0.31830989 + Frame.Ambient.rgb + Gi.Feed.rgb);
+        return min(Radiance, Plausible * 4.0 + vec3(1e-4));
+}
+
+// The cache fingerprint of a quantized cell position (0 is the empty slot
+// sentinel, a nonzero avalanche over the three axes).
+
+uint CacheKey(ivec3 Cell)
+{
+        uint H = Hash(uint(Cell.x) * 747796405u + 2892100617u);
+        H = Hash(H ^ (uint(Cell.y) * 747796405u + 2892100617u));
+        H = Hash(H ^ (uint(Cell.z) * 747796405u + 2892100617u));
+        return H == 0u ? 1u : H;
+}
+
+// The exponential average of an entry: a CAS loop per fp16 half (the
+// radiance is bounded into the fp16 range first), the age's blend weight
+// grows with the entry's staleness so slow lighting changes propagate.
+
+void CacheBlend(uint Slot, vec3 Radiance, uint Stamp)
+{
+        uint Stale = Stamp - atomicAdd(CacheAges[Slot], 0u); // wraps with the stamps, the difference stays small
+        float Alpha = clamp(0.125 + float(Stale) / 256.0, 0.125, 1.0);
+        vec3 Bounded = clamp(Radiance, vec3(0.0), vec3(65000.0));
+        for (int Retry = 0; Retry < 4; ++Retry)
+        {
+                uint RG = atomicAdd(CacheValues[Slot * 2u], 0u);
+                vec2 NewRG = mix(unpackHalf2x16(RG), Bounded.xy, Alpha);
+                if (atomicCompSwap(CacheValues[Slot * 2u], RG, packHalf2x16(NewRG)) == RG)
+                {
+                        break;
+                }
+        }
+        for (int Retry = 0; Retry < 4; ++Retry)
+        {
+                uint BA = atomicAdd(CacheValues[Slot * 2u + 1u], 0u);
+                vec2 NewBA = mix(unpackHalf2x16(BA), vec2(Bounded.z, 0.0), Alpha);
+                if (atomicCompSwap(CacheValues[Slot * 2u + 1u], BA, packHalf2x16(NewBA)) == BA)
+                {
+                        break;
+                }
+        }
+        atomicExchange(CacheAges[Slot], Stamp);
+}
+
+// The insert of a relit sample into its cell: a key match blends, an empty
+// slot is claimed through the exchange (a lost race keeps probing), a full
+// chain evicts its oldest entry.
+
+void CacheStore(vec3 WorldPosition, vec3 Radiance, uint Stamp)
+{
+        ivec3 Cell = ivec3(floor(WorldPosition / CacheCell));
+        uint Key = CacheKey(Cell);
+        uint Mask = uint(Gi.World.z) - 1u; // the entry count is a power of two
+        uint Base = Key & Mask;
+        uint Oldest = 0u;
+        uint OldestStale = 0u;
+        for (uint Step = 0u; Step < CacheProbeDepth; ++Step)
+        {
+                uint Slot = (Base + Step) & Mask;
+                uint K = atomicAdd(CacheKeys[Slot], 0u); // the defined read under this dispatch's own atomic writes
+                if (K == Key)
+                {
+                        CacheBlend(Slot, Radiance, Stamp);
+                        return;
+                }
+                if (K == 0u)
+                {
+                        uint Old = atomicExchange(CacheKeys[Slot], Key);
+                        if (Old == 0u || Old == Key)
+                        {
+                                vec3 Bounded = clamp(Radiance, vec3(0.0), vec3(65000.0));
+                                atomicExchange(CacheValues[Slot * 2u], packHalf2x16(Bounded.xy));
+                                atomicExchange(CacheValues[Slot * 2u + 1u], packHalf2x16(vec2(Bounded.z, 0.0)));
+                                atomicExchange(CacheAges[Slot], Stamp);
+                                return;
+                        }
+                        continue; // another key won the slot: keep probing the chain
+                }
+                uint Stale = Stamp - atomicAdd(CacheAges[Slot], 0u);
+                if (Step == 0u || Stale > OldestStale)
+                {
+                        OldestStale = Stale;
+                        Oldest = Slot;
+                }
+        }
+        // the eviction by age: the chain's oldest entry gives way
+        atomicExchange(CacheKeys[Oldest], Key);
+        vec3 Bounded = clamp(Radiance, vec3(0.0), vec3(65000.0));
+        atomicExchange(CacheValues[Oldest * 2u], packHalf2x16(Bounded.xy));
+        atomicExchange(CacheValues[Oldest * 2u + 1u], packHalf2x16(vec2(Bounded.z, 0.0)));
+        atomicExchange(CacheAges[Oldest], Stamp);
+}
+
+// The SDF mark of a world position at one clip level (inside guarded: a
+// position outside the clip's coverage never wraps into a wrong texel).
+
+bool SdfMark(vec3 Position, int Level)
+{
+        int Width = imageSize(Sdf).x; // the texels per axis of one clip
+        vec4 Clip = Gi.SdfOrigin[Level];
+        vec3 T = (Position - Clip.xyz) / Clip.w;
+        if (any(lessThan(T, vec3(0.0))) || any(greaterThanEqual(T, vec3(float(Width)))))
+        {
+                return false; // outside this clip's coverage
+        }
+        ivec3 Texel = ivec3(T); // the floor of non-negative coordinates
+        imageStore(Sdf, ivec3(Texel.x, Texel.y, Texel.z + Level * Width), vec4(0.0)); // occupied: distance zero
+        return true;
+}
+
+// The depth carving along the view ray in front of the surface: a surface
+// voxel (distance zero) is never erased, near-surface distance values are
+// preserved by the threshold.
+
+void SdfCarve(vec3 From, vec3 To, int Levels)
+{
+        int Width = imageSize(Sdf).x; // the texels per axis of one clip
+        for (int Step = 1; Step < 16; ++Step)
+        {
+                vec3 Position = mix(From, To, float(Step) / 16.0);
+                for (int Level = 0; Level < Levels && Level < 5; ++Level)
+                {
+                        vec4 Clip = Gi.SdfOrigin[Level];
+                        vec3 T = (Position - Clip.xyz) / Clip.w;
+                        if (any(lessThan(T, vec3(0.0))) || any(greaterThanEqual(T, vec3(float(Width)))))
+                        {
+                                continue;
+                        }
+                        ivec3 Texel = ivec3(T);
+                        ivec3 Coord = ivec3(Texel.x, Texel.y, Texel.z + Level * Width);
+                        if (imageLoad(Sdf, Coord).r > 0.02)
+                        {
+                                imageStore(Sdf, Coord, vec4(1.0)); // the far sentinel
+                        }
+                }
+        }
+}
+
+// The albedo scene clipmap write (the two finest levels of the SDF ladder).
+
+void AlbedoSceneWrite(vec3 Position, vec3 Albedo, int Levels)
+{
+        int Width = imageSize(AlbedoScene).x; // the texels per axis of one clip
+        for (int Level = 0; Level < Levels; ++Level)
+        {
+                vec4 Clip = Gi.SdfOrigin[Level];
+                vec3 T = (Position - Clip.xyz) / Clip.w;
+                if (any(lessThan(T, vec3(0.0))) || any(greaterThanEqual(T, vec3(float(Width)))))
+                {
+                        continue;
+                }
+                ivec3 Texel = ivec3(T);
+                imageStore(AlbedoScene, ivec3(Texel.x, Texel.y, Texel.z + Level * Width), vec4(Albedo, 1.0));
+        }
+}
+
+void main()
+{
+        // this frame slot's request counter resets before the trace
+        // appends (the pass barrier carries the write to it)
+        if (gl_GlobalInvocationID.x == 0u)
+        {
+                RequestCount = 0u;
+        }
+        int SdfLevels = max(imageSize(Sdf).z / imageSize(Sdf).x, 1);
+        uint Stamp = floatBitsToUint(Gi.World.x);
+
+        uint Seed = Hash(floatBitsToUint(Gi.Params.w) * 2654435761u + gl_GlobalInvocationID.x * 1597334677u);
+        Seed = Hash(Seed);
+        uint Px = (Seed >> 8) % uint(Frame.Params.z); // width
+        Seed = Hash(Seed);
+        uint Py = (Seed >> 8) % uint(Frame.Params.w); // height
+        ivec2 Pixel = ivec2(Px, Py);
+
+        float Depth = texelFetch(GDepth, Pixel, 0).r;
+        if (Depth >= 1.0)
+        {
+                return; // sky: no surface to mark or feed
+        }
+        vec2 Uv = (vec2(Pixel) + 0.5) / vec2(Frame.Params.z, Frame.Params.w);
+        vec4 Clip = vec4(Uv * 2.0 - 1.0, Depth, 1.0);
+        vec4 ViewH = Frame.InvProj * Clip;
+        vec3 ViewPosition = ViewH.xyz / ViewH.w;
+        mat3 InvRotation = transpose(mat3(Frame.View));
+        vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
+        vec3 Albedo = texelFetch(GAlbedo, Pixel, 0).rgb;
+        vec3 Normal = normalize(texelFetch(GNormal, Pixel, 0).xyz);
+
+        // the mark: the surface's voxel at every covering level (the coarser
+        // clips cover wider, so each level guards its own coverage)
+        for (int Level = 0; Level < SdfLevels && Level < 5; ++Level)
+        {
+                SdfMark(WorldPosition, Level);
+        }
+        // the carve: the empty space in front of the surface
+        SdfCarve(Frame.ViewPosition.xyz, WorldPosition, SdfLevels);
+        // the albedo scene: the two finest clips
+        AlbedoSceneWrite(WorldPosition, Albedo, 2);
+        // the cache feed: the relit pixel into its cell
+        vec3 Radiance = RelightSample(ViewPosition, Normal, Pixel, Albedo, texelFetch(GEmissive, Pixel, 0).rgb);
+        CacheStore(WorldPosition, Radiance, Stamp);
+}

@@ -24,6 +24,16 @@
 // The produced lists are identical to a plain per-cluster scan over all
 // lights (same tests, same ascending order), so the lighting pass sees
 // exactly the same data.
+//
+// The pass also bakes the PhosphorShadows cluster visibility masks (the
+// design document's section 6.6, the cheap tier): every light that lands in
+// a cluster's list and holds a local light page contributes one bit - one
+// comparison sample of the page at the cluster's box center, the spot's cone
+// page through its own perspective matrix, the point light's octahedral
+// page through the direction from the light. Below full quality the lighting
+// and forward passes read the bit instead of the per-pixel PCF (one fetch,
+// no branching per pixel); the mask is deliberately coarse, it exists to
+// darken the rooms a page cannot see, not to draw shadow edges.
 
 layout(local_size_x = 32) in; // TilesPerWorkgroup * RENDERER_CLUSTER_SLICES
 
@@ -50,12 +60,23 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
 } Frame;
 
+// The PhosphorShadows page table of the frame set (set 0 binding 1, the
+// same block the lighting and forward passes declare). Keep the 16 in sync
+// with RENDERER_LOCAL_SHADOW_PAGES.
+layout(std140, set = 0, binding = 1) uniform LocalShadowData
+{
+        vec4 LocalParams; // x: the local pages shade, y: the page count, z: the cluster visibility tier, w unused
+        mat4 PageWorldToPage[16]; // world space -> the page's clip space
+        vec4 PageParams[16]; // x: the page layer, y: the page range, z: the PCF kernel radius (texels), w: the fade-in
+        vec4 PageParams2[16]; // x: the texel angular scale (the normal offset), y: 1 spot / 0 point, z,w unused
+} Local;
+
 struct Light
 {
         vec4 PositionRadius; // view-space xyz, radius
         vec4 ColorIntensity; // rgb, intensity
         vec4 SpotDirection; // view-space xyz (normalized), w: cos(outer half angle)
-        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point
+        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point, z: the local shadow page index (0xFFFFFFFF: unshadowed)
 };
 
 layout(std430, set = 1, binding = 3) readonly buffer LightsBuffer
@@ -69,6 +90,18 @@ layout(std430, set = 1, binding = 4) buffer ClusterLightsBuffer
 {
         uint ClusterLightData[];
 };
+
+// The cluster visibility masks of the PhosphorShadows cheap tier: one U32
+// word per cluster (the page count stays at most 32, one bit per page),
+// rewritten whole every invocation - no clear, no atomics.
+layout(std430, set = 1, binding = 12) buffer ClusterShadowMasksBuffer
+{
+        uint ClusterShadowMasks[];
+};
+
+// The local light page atlas (the cheap tier's single comparison sample per
+// page per cluster; the comparison sampler IS the PCF).
+layout(set = 1, binding = 11) uniform sampler2DArrayShadow LocalShadowMap;
 
 // Keep in sync with RENDERER_MAX_CLUSTER_LIGHTS.
 const uint MaxLightsPerCluster = 32;
@@ -86,6 +119,7 @@ shared vec4 SharedLight[BatchSize]; // view-space xyz, radius
 shared uint SharedSliceMin[BatchSize];
 shared uint SharedSliceMax[BatchSize];
 shared uint SharedTileMask[BatchSize]; // bit per tile of the workgroup: survives that tile's union box
+shared uint SharedPage[BatchSize]; // the light's local shadow page index (Inactive: page-less or off)
 shared uint SharedList[BatchSize * TilesPerWorkgroup]; // batch-local indices per tile, ascending
 shared uint SharedCount[TilesPerWorkgroup];
 
@@ -113,6 +147,54 @@ void TileBox(uint Tile, float D0, float D1, out vec3 BoxMin, out vec3 BoxMax)
         BoxMax = vec3(max(max(Ex.x, Ex.y), max(Ex.z, Ex.w)), max(max(Ey.x, Ey.y), max(Ey.z, Ey.w)), -D0);
 }
 
+// The world direction mapped onto the octahedral page square, the same
+// mapping the point pages rasterize and sample (LocalShadow.vert,
+// Lighting.comp, Forward.frag, GiProbeUpdate.comp).
+
+vec2 OctaDirToUv(vec3 N)
+{
+        N /= abs(N.x) + abs(N.y) + abs(N.z);
+        vec2 P = N.yz; // the wrap hemisphere is x < 0, the fold rides the world up axis
+        if (N.x < 0.0)
+        {
+                P = (1.0 - abs(P.yx)) * vec2(P.x >= 0.0 ? 1.0 : -1.0, P.y >= 0.0 ? 1.0 : -1.0);
+        }
+        return P * 0.5 + 0.5;
+}
+
+// One comparison sample of a bound local light page at a cluster's
+// representative point (the cheap tier's mask bit): the spot's cone page
+// through its own perspective matrix, the point light's octahedral page
+// through the direction from the light; outside the page the term stays lit.
+// The reference shrinks slightly toward the light: the cluster's box center
+// is a volume sample, not a surface receiver, so the coarse tier errs lit
+// (a false shadow over a whole cluster would read far worse than a false
+// lit). Keep the 16 in sync with RENDERER_LOCAL_SHADOW_PAGES.
+
+bool PageShadowed(vec3 ClusterWorld, mat3 InvRotation, vec4 PositionRadius, uint PageIndex)
+{
+        vec4 Params = Local.PageParams[PageIndex];
+        vec4 Params2 = Local.PageParams2[PageIndex];
+        vec3 Uvd;
+        if (Params2.y > 0.5)
+        {
+                vec4 Clip = Local.PageWorldToPage[PageIndex] * vec4(ClusterWorld, 1.0);
+                Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z / Clip.w * 0.98);
+        }
+        else
+        {
+                vec3 LightWorld = Frame.ViewPosition.xyz + InvRotation * PositionRadius.xyz;
+                vec3 Delta = ClusterWorld - LightWorld;
+                float Dist = length(Delta);
+                Uvd = vec3(OctaDirToUv(Delta / max(Dist, 1e-4)), Dist / max(Params.y, 1e-4) * 0.98);
+        }
+        if (Uvd.x < 0.0 || Uvd.x > 1.0 || Uvd.y < 0.0 || Uvd.y > 1.0 || Uvd.z > 1.0 || Uvd.z < 0.0)
+        {
+                return false; // outside the page: unshadowed
+        }
+        return texture(LocalShadowMap, vec4(Uvd.xy, Params.x, Uvd.z)) < 0.5;
+}
+
 void main()
 {
         uint GridX = uint(Frame.ClusterGrid.x);
@@ -133,10 +215,17 @@ void main()
         vec3 AabbMin;
         vec3 AabbMax;
         uint Count = 0u;
+        uint ClusterMask = 0u; // the PhosphorShadows cluster visibility mask: bit per page
+        mat3 InvRotation = transpose(mat3(Frame.View)); // view -> world for the rigid view
+        vec3 ClusterWorld = vec3(0.0);
 
         if (Valid)
         {
                 TileBox(Tile, D0, D1, AabbMin, AabbMax);
+                // the cluster's representative point (the design document's
+                // "the cluster bounding sphere's center"): the box center in
+                // world space, where the mask's single page sample lands
+                ClusterWorld = Frame.ViewPosition.xyz + InvRotation * ((AabbMin + AabbMax) * 0.5);
         }
 
         for (uint Base = 0u; Base < LightCount; Base += BatchSize)
@@ -154,6 +243,7 @@ void main()
                         float DHi = min(Depth + PositionRadius.w, Far);
 
                         SharedLight[J] = PositionRadius;
+                        SharedPage[J] = Local.LocalParams.x > 0.5 ? floatBitsToUint(LightsData[Light].SpotParams.z) : Inactive;
                         if (DHi <= Near || DLo >= Far)
                         {
                                 SharedSliceMin[J] = Inactive; // behind the near or beyond the far plane
@@ -228,6 +318,13 @@ void main()
                                 {
                                         ClusterLightData[ClusterCount + ClusterIndex * MaxLightsPerCluster + Count] = Base + J;
                                         Count += 1u;
+                                        // the cluster visibility mask of the light's page: one
+                                        // comparison sample at the cluster's box center, the bit
+                                        // the cheap tier's light loop reads
+                                        if (SharedPage[J] != Inactive && PageShadowed(ClusterWorld, InvRotation, PositionRadius, SharedPage[J]))
+                                        {
+                                                ClusterMask |= 1u << SharedPage[J];
+                                        }
                                 }
                         }
                 }
@@ -236,5 +333,6 @@ void main()
         if (Valid)
         {
                 ClusterLightData[ClusterIndex] = Count;
+                ClusterShadowMasks[ClusterIndex] = ClusterMask;
         }
 }

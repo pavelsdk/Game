@@ -773,6 +773,21 @@
     <None Include="Shaders\Source\GBuffer.frag">
       <Filter>Shaders\Source</Filter>
     </None>
+    <None Include="Shaders\Source\GiProbeUpdate.comp">
+      <Filter>Shaders\Source</Filter>
+    </None>
+    <None Include="Shaders\Source\GiSdfClear.comp">
+      <Filter>Shaders\Source</Filter>
+    </None>
+    <None Include="Shaders\Source\GiSdfRelax.comp">
+      <Filter>Shaders\Source</Filter>
+    </None>
+    <None Include="Shaders\Source\GiFeed.comp">
+      <Filter>Shaders\Source</Filter>
+    </None>
+    <None Include="Shaders\Source\GiRelight.comp">
+      <Filter>Shaders\Source</Filter>
+    </None>
     <None Include="Shaders\Source\ClusterBinning.comp">
       <Filter>Shaders\Source</Filter>
     </None>

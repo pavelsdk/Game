@@ -1,0 +1,68 @@
+#version 450
+
+// GiSdfRelax.comp - one relaxation sweep of the world SDF (the PhosphorGI
+// design document, section 6.2): every texel of the rotating clip level
+// (the frame stamp modulo the level count, the same discipline the probe
+// update rotates its clipmap levels) takes the minimum of its own distance
+// and each neighbour's distance plus one voxel step, the chamfer propagation
+// that grows the lower-bound distance field outward from the surfaces the
+// G-buffer feed marked. A handful of sweeps per level per round is all the
+// design asks for: an under-propagated field is a safe (conservative) lower
+// bound, sphere tracing simply steps smaller and converges over frames.
+// The sweep is deliberately in place: invocations read neighbours another
+// invocation of the same dispatch is writing - the min propagation is
+// monotone, so any interleaving of the racy reads converges (the coherent
+// qualifier keeps the loads honest about it).
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// Keep the block in sync with Gi.h's GiGpuUniform.
+layout(std140, set = 1, binding = 0) uniform GiData
+{
+        vec4 Origin[3]; // the irradiance probe clip ladder
+        vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
+        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Feed; // xyz: the punctual feed bound
+        vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
+        vec4 ClearMax[8]; // xyz: the box max
+} Gi;
+layout(set = 1, binding = 1, r8) coherent uniform image3D Sdf;
+
+void main()
+{
+        int Width = imageSize(Sdf).x; // the texels per axis of one clip
+        int Levels = max(imageSize(Sdf).z / Width, 1);
+        ivec3 Cell = ivec3(gl_GlobalInvocationID.xyz);
+        if (Cell.x >= Width || Cell.y >= Width || Cell.z >= Width)
+        {
+                return;
+        }
+        uint Stamp = floatBitsToUint(Gi.World.x);
+        int Level = int(Stamp % uint(Levels)); // the rotating relax level
+        int LocalZ = Cell.z;
+        ivec3 Texel = ivec3(Cell.x, Cell.y, LocalZ + Level * Width);
+
+        // the wrapped neighbour coordinates of the level's toroidal slab (the
+        // wrap is the toroidal addressing: the neighbour of the last texel is
+        // the first, the slab has no border)
+        ivec3 Neighbor[6];
+        Neighbor[0] = ivec3((Cell.x + 1) % Width, Cell.y, LocalZ + Level * Width);
+        Neighbor[1] = ivec3((Cell.x + Width - 1) % Width, Cell.y, LocalZ + Level * Width);
+        Neighbor[2] = ivec3(Cell.x, (Cell.y + 1) % Width, LocalZ + Level * Width);
+        Neighbor[3] = ivec3(Cell.x, (Cell.y + Width - 1) % Width, LocalZ + Level * Width);
+        Neighbor[4] = ivec3(Cell.x, Cell.y, (LocalZ + 1) % Width + Level * Width);
+        Neighbor[5] = ivec3(Cell.x, Cell.y, (LocalZ + Width - 1) % Width + Level * Width);
+
+        float Best = imageLoad(Sdf, Texel).r; // the self distance in voxel units / 255
+        for (int N = 0; N < 6; ++N)
+        {
+                float NeighborDistance = imageLoad(Sdf, Neighbor[N]).r + 1.0 / 255.0; // one voxel of travel
+                if (NeighborDistance < Best)
+                {
+                        Best = NeighborDistance;
+                }
+        }
+        imageStore(Sdf, Texel, vec4(Best));
+}

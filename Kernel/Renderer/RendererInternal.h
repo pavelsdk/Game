@@ -40,6 +40,17 @@
  * shadow term fades out over the last tenth instead. */
 #define RENDERER_SHADOW_DISTANCE 256.0f
 
+/* The local light shadow pages of PhosphorShadows: one fixed atlas of
+ * RENDERER_LOCAL_SHADOW_PAGES square depth layers (a spot's cone page or a
+ * point light's octahedral page per layer), refreshed under a bounded
+ * per-frame budget the way PhosphorGI rotates its clipmap levels. The page
+ * size is square so one viewport serves both page kinds. The pages must not
+ * exceed 32: the cluster visibility tier packs one bit per page into the
+ * single U32 word each cluster carries. */
+#define RENDERER_LOCAL_SHADOW_SIZE 256
+#define RENDERER_LOCAL_SHADOW_PAGES 16
+#define RENDERER_LOCAL_SHADOW_REFRESH 8
+
 /* Every Vulkan command the module uses, resolved at initialization
  * (instance level via vkGetInstanceProcAddr, device level via
  * vkGetDeviceProcAddr). Call through the Vk global, e.g. Vk.QueueSubmit. */
@@ -230,8 +241,33 @@ typedef struct RendererGpuLight
         F32 PositionRadius[4]; // view-space xyz, radius
         F32 ColorIntensity[4]; // rgb, intensity
         F32 SpotDirection[4]; // view-space xyz (normalized), w: cos(outer half angle)
-        F32 SpotParams[4]; // x: cos(inner half angle), y: 1 spot / 0 point
+        F32 SpotParams[4]; // x: cos(inner half angle), y: 1 spot / 0 point, z: the local shadow page index (0xFFFFFFFF: unshadowed, the bit pattern of the shaders)
 } RendererGpuLight;
+
+/* The local shadow page table of the frame (PhosphorShadows): the std140
+ * block the lighting, forward and GI relight passes read through set 0
+ * binding 1 of the frame set. Structure of arrays so the GLSL declaration
+ * (separate arrays) matches the C layout exactly. */
+typedef struct RendererGpuLocalShadows
+{
+        F32 Params[4]; // x: the pages shade, y: the page count in use, z: the cluster visibility tier (the cheap mode of the quality presets), w unused
+        F32 PageWorldToPage[RENDERER_LOCAL_SHADOW_PAGES][16]; // world space -> the page's clip space
+        F32 PageParams[RENDERER_LOCAL_SHADOW_PAGES][4]; // x: the page layer, y: the page range, z: the PCF kernel radius (texels), w: the fade-in
+        F32 PageParams2[RENDERER_LOCAL_SHADOW_PAGES][4]; // x: the texel angular scale (the normal offset), y: 1 spot / 0 point, z,w unused
+} RendererGpuLocalShadows;
+
+/* The CPU-side page assignment state beside the page table (the design
+ * document's hysteresis, age and fade-in tracking; the atlas and the table
+ * are the GPU side). */
+typedef struct RendererLocalPage
+{
+        U32 LightIndex; // the bound light, 0xFFFFFFFF: the page is free
+        U32 RefreshAge; // frames since the page's last refresh (0xFFFFFFFF: never rendered, refreshes immediately)
+        U32 AssignAge; // frames since the assignment (the fade-in's clock)
+        F32 LightPosition[3]; // the bound light's world position (the point page's push, the moved-light detector)
+        F32 LightRange; // the light's range as the page saw it last
+        F32 LightDirection[3]; // the spot's world aim as the page saw it last
+} RendererLocalPage;
 
 // Per-allocation Vulkan resource wrappers (one dedicated VkDeviceMemory each)
 
@@ -270,9 +306,10 @@ typedef struct RendererFrame
         VkCommandBuffer CompositionCommand; // swapchain transition and composition: waits on the acquire
         VkFence Fence;
         VkSemaphore AcquireSemaphore;
-        VkDescriptorSet FrameSet; // set 0 of the frame uniform
+        VkDescriptorSet FrameSet; // set 0 of the frame uniform and the local shadow page table
         RendererBuffer FrameUniform; // mapped
         RendererBuffer LightBuffer; // mapped
+        RendererBuffer LocalShadowBuffer; // mapped: the page table of the frame (RendererGpuLocalShadows)
         U32 ToneMap; // RendererToneMap* of this frame, pushed to the composition
         Bool TimestampsWritten; // false until the slot's command buffer (which resets and writes its queries) has been submitted at least once
 } RendererFrame;
@@ -288,6 +325,7 @@ typedef struct RendererClusterGrid
         U32 ClusterCount;
         VkDeviceSize LightsSize; // bytes of the cluster light list
         RendererBuffer Lights; // device local, counts and indices rebuilt every frame
+        RendererBuffer Visibility; // device local, the PhosphorShadows cluster visibility masks: one U32 per cluster, bit P = page P's term is shadowed at the cluster's box center, rewritten by the binning pass every frame
 } RendererClusterGrid;
 
 typedef struct RendererDraw
@@ -332,6 +370,7 @@ typedef struct RendererMesh
         U32 GBufferVariant; // resolved G-buffer variant, always valid (checked at creation)
         U32 ForwardVariant; // resolved forward variant of a blended mesh, (U32)-1 when the mesh renders deferred only
         U32 ShadowVariant; // resolved shadow cascade variant, (U32)-1 when the mesh never casts a shadow
+        U32 LocalShadowVariant; // resolved octahedral point page variant of the same flags, (U32)-1 when the mesh never casts a shadow
 } RendererMesh;
 
 struct RendererOutput
@@ -383,11 +422,20 @@ struct RendererOutput
         VkPipelineLayout CompositionPipelineLayout;
         VkPipeline GBufferPipelines[SHADER_MAX_VARIANTS]; // one per compiled G-buffer variant
         VkPipeline ForwardPipelines[SHADER_MAX_VARIANTS]; // one per compiled forward variant (the alpha blended materials)
-        VkPipeline ShadowPipelines[SHADER_MAX_VARIANTS]; // one per compiled shadow variant (the sun cascades)
+        VkPipeline ShadowPipelines[SHADER_MAX_VARIANTS]; // one per compiled shadow variant (the sun cascades and the spot pages)
         VkPipelineLayout ShadowPipelineLayout; // the material set (set 0) plus the cascade push constants
         RendererImage Shadow; // the cascade array image; View is the whole-array 2D_ARRAY view (sampled by the light passes)
         VkImageView ShadowLayerViews[RENDERER_SHADOW_CASCADES]; // one 2D view per layer (the cascade rendering attachments)
         VkSampler ShadowSampler; // the comparison sampler of the PCF lookup
+        VkPipeline LocalShadowPipelines[SHADER_MAX_VARIANTS]; // one per compiled local shadow variant (the octahedral point pages; the spot pages render through the sun's shadow pipelines)
+        VkPipelineLayout LocalShadowPipelineLayout; // the material set (set 0) plus the point page's push constants
+        RendererImage LocalShadow; // the page atlas array image; View is the whole-array 2D_ARRAY view (sampled by the light passes and the GI relight)
+        VkImageView LocalShadowLayerViews[RENDERER_LOCAL_SHADOW_PAGES]; // one 2D view per layer (the page rendering attachments)
+        Bool LocalShadowLayoutRead; // the atlas reached SHADER_READ_ONLY once (pages persist across the stagger, the first rendering discards)
+        RendererLocalPage LocalPages[RENDERER_LOCAL_SHADOW_PAGES]; // the page assignment state (hysteresis, ages, the bound light's snapshot)
+        U32 LocalRefreshList[RENDERER_LOCAL_SHADOW_PAGES]; // the pages the frame's refresh budget covers
+        U32 LocalRefreshCount;
+        Bool LocalShadows; // the local light pages render and shade (RendererOutputParams.LocalShadows picks the initial state)
         RendererImage GiDummyA; // the neutral GI bindings while the Gi module is off (a 1x1x1 probe grid)
         RendererImage GiDummyB;
         RendererBuffer GiDummyUniform; // zeroed: Params.x = 0 keeps the gathers off
@@ -498,6 +546,14 @@ typedef struct RendererUploadRegion
  * the staging buffer). Returns false on a bad input or a failed upload. */
 Bool RendererMemory_UploadRegions(const RendererUploadRegion* Regions, U32 Count);
 
+/* Synchronously move an image's whole subresource from the undefined layout
+ * into its working layout (one submit-and-wait on the upload queue; the
+ * content is discarded - the call only establishes the layout, for images a
+ * frame reads before any pass of that frame writes them, like the GI probe
+ * textures the lighting pass gathers ahead of the update pass). Returns
+ * false on a bad input or a Vulkan failure. */
+Bool RendererMemory_TransitionImage(const RendererImage* Image, VkImageLayout NewLayout);
+
 /* Defer the destruction of a mesh's buffers (and its material descriptor
  * set) until every submission that was in flight at the call can no longer
  * reference it; retires at the frame flush points instead of stalling the
@@ -535,6 +591,13 @@ Bool RendererSwapchain_ChooseSurfaceFormat(RendererOutput* Output);
 Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldSwapchain);
 Bool RendererSwapchain_CreateShadowMap(RendererOutput* Output);
 void RendererSwapchain_DestroyShadowMap(RendererOutput* Output);
+/* The local light page atlas of PhosphorShadows: RENDERER_LOCAL_SHADOW_PAGES
+ * square depth layers in one array image, one 2D view per layer for the page
+ * rendering, the whole-array view for the shading's comparison samples.
+ * Size independent, so it lives once per output beside the sun shadow map
+ * (the pages rewrite through the refresh pass, nothing is recreated). */
+Bool RendererSwapchain_CreateLocalShadowMap(RendererOutput* Output);
+void RendererSwapchain_DestroyLocalShadowMap(RendererOutput* Output);
 
 /* Destroy swapchain and targets (keeps surface, pipelines, layouts and
  * pools alive; the caller guarantees the device is idle). */

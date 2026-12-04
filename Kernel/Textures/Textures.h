@@ -81,7 +81,7 @@ typedef struct TexturesParams
 {
         STR Name; // optional, copied into memory reports ("textures" when NULL)
         ISize LargeArenaSize; // optional, the gp buddy arena of the decode buffers, 0 -> 1 GiB, (ISize)-1 disables the large path
-        U64 StreamingBudgetBytes; // optional, the device-local bytes a scene's texture set streams into, 0 -> automatic (45% of the adapter's dedicated video memory, 1..4 GiB; the fixed default without dedicated memory)
+        U64 StreamingBudgetBytes; // optional, the device-local bytes a scene's texture set streams into, 0 -> automatic (90% of the adapter's dedicated video memory, never leaving less than a 512 MiB reserve for the renderer and the desktop, floored at 1 GiB; the fixed default without dedicated memory)
 } TexturesParams;
 
 /* Create the module's internal gp allocator and containers. Returns false

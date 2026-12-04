@@ -3,23 +3,25 @@
 // GiProbeUpdate.comp - the PhosphorGI irradiance probe update (the design
 // document's radiance/irradiance grid, sections 5.1 and 6.4): one thread per
 // probe of the rotating update level (one level per frame, so every level
-// refreshes within LevelCount frames). Each probe gathers a stochastic
-// subset of the frame's lit pixels and blends its directional irradiance
-// E(n) = A + B*n toward them: A is the mean irradiance, B the linear
-// direction term (a first order fit of the hemisphere integral, exact for
-// constant and linear radiance over the sphere).
+// refreshes within LevelCount frames). Each probe traces a stochastic set
+// of jittered rays through the world SDF and blends its directional
+// irradiance E(n) = A + B*n toward what they find: A is the mean irradiance,
+// B the linear direction term (a first order fit of the hemisphere
+// integral, exact for constant and linear radiance over the sphere).
 //
-// The estimate integrates the visible lit surface as seen by the probe: a
-// sample's form factor weight is cos(surface normal, toward the probe) times
-// the pixel's solid angle at the probe ((pixel world footprint / distance)^2
-// = (view distance / probe distance)^2 through the camera's angular pixel
-// size), bounded so near surfaces cannot dominate. The finished HDR image
-// carries the direct light, the emissive surfaces and the previous frames'
-// indirect light, so the bounces accumulate over time.
+// The tracing is the design's radiance grid update proper: a ray hit reads
+// the lit surface cache (fed by the G-buffer feed pass and filled by the
+// request relight pass for the surfaces the camera never saw); a missing or
+// stale cell queues a request and falls back onto the previous frame's
+// grid at the hit, so an unseen surface starts from the ambient-ish estimate
+// and converges as its request lands; a miss (the ray escapes the clip
+// ladder or the step budget ends it) reads the sky term - the flat ambient
+// the engine carries. The probes no longer gather the screen directly: the
+// view-dependence of the screen-fed v1 is gone, what the camera merely
+// looked at a second ago keeps feeding the probes through the cache.
 //
 // The push constant picks the level: -1 clears the whole stacked texture
-// (the first use defines the content; the clear invocation covers the full
-// depth of every level at once).
+// (the first use defines the content).
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -30,24 +32,45 @@ layout(push_constant) uniform PushData
 
 // set 1: the update pass bindings
 
+// Keep the block in sync with Gi.h's GiGpuUniform.
 layout(std140, set = 1, binding = 0) uniform GiData
 {
-        vec4 Origin[3]; // per level: xyz = the min corner (world, snapped), w = the voxel size
-        vec4 Params; // x: active, y: the update level, z: the sample count, w: the frame seed
-        vec4 Gather; // x: the gather intensity (1 neutral)
+        vec4 Origin[3]; // the probe clip ladder: xyz = the min corner, w = the voxel size
+        vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
+        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Feed; // xyz: the punctual feed bound
+        vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
+        vec4 ClearMax[8]; // xyz: the box max
 } Gi;
 layout(set = 1, binding = 1, rgba16f) uniform image3D ProbesAStorage; // rgb = the A term, a = the convergence age
 layout(set = 1, binding = 2, rgba16f) uniform image3D ProbesBStorage; // rgb = the B term
 layout(set = 1, binding = 3) uniform sampler3D ProbesA; // the history read
 layout(set = 1, binding = 4) uniform sampler3D ProbesB;
-layout(set = 1, binding = 5) uniform sampler2D HdrImage; // the lit frame (GENERAL)
-layout(set = 1, binding = 6) uniform sampler2D GAlbedo;
-layout(set = 1, binding = 7) uniform sampler2D GNormal;
-layout(set = 1, binding = 8) uniform sampler2D GDepth;
+layout(set = 1, binding = 5, r8) uniform image3D Sdf; // the world SDF the rays trace
+layout(std430, set = 1, binding = 6) readonly buffer CacheKeysBuffer
+{
+        uint CacheKeys[]; // the surface cache's cell fingerprints
+};
+layout(std430, set = 1, binding = 7) readonly buffer CacheValuesBuffer
+{
+        uint CacheValues[]; // two fp16 halves per entry: rg and b0
+};
+layout(std430, set = 1, binding = 9) readonly buffer CacheAgesBuffer
+{
+        uint CacheAges[]; // the frame stamp of each entry's last update
+};
+layout(std430, set = 1, binding = 8) buffer RequestsBuffer
+{
+        uint RequestCount; // this frame slot's append counter
+        uint RequestPad;
+        vec4 RequestCells[]; // xyz: the requested cell's world position
+};
 
 // set 0: the renderer's frame uniform (the whole block, kept in sync with
-// GBuffer.vert / Lighting.comp - the pass only reads View, InvProj,
-// ViewPosition and Params)
+// GBuffer.vert / Lighting.comp - the pass reads View, InvProj, ViewPosition
+// and the ambient of the sky fallback)
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -55,22 +78,36 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         mat4 Proj;
         mat4 ViewProj;
         mat4 InvProj;
-        vec4 ClusterGrid; // x,y,z: grid dims, w: cluster count
-        vec4 ClusterParams; // x: near, y: far, z: slice scale, w: unused
+        vec4 ClusterGrid;
+        vec4 ClusterParams;
         vec4 ViewPosition; // xyz in world space
         vec4 Ambient; // rgb ambient color, w unused
-        vec4 SunDirection; // xyz view space, w unused
-        vec4 SunColor; // rgb, w unused
+        vec4 SunDirection;
+        vec4 SunColor;
         vec4 Params; // x: light count, y: exposure, z: output width, w: output height
-        mat4 Reproject; // view space to the previous frame's unjittered clip space (the TAA reprojection)
-        vec4 Jitter; // x,y: current subpixel jitter, z,w: previous (texels; 0 without antialiasing)
-        vec4 TaaParams; // x: feedback (0 disables), y: history valid, z,w unused
-        mat4 ShadowViewProj[4]; // view space -> cascade light clip (the sun shadow cascades)
-        vec4 ShadowSplit; // view-space far distance of each cascade
-        vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
-        vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
-        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
+        mat4 Reproject;
+        vec4 Jitter;
+        vec4 TaaParams;
+        mat4 ShadowViewProj[4];
+        vec4 ShadowSplit;
+        vec4 ShadowTexel;
+        vec4 ShadowKernel;
+        vec4 ShadowParams;
 } Frame;
+
+// The surface cache's base cell size.
+const float CacheCell = 0.25;
+// The request queue's capacity (the appends stop past it).
+const uint RequestsMax = 8192u;
+// A cell older than this many frames reads as stale: the trace queues a
+// request and leans on the fallback until the relight refreshes it.
+const uint CacheStaleFrames = 512u;
+// The probe chain depth of the cache lookup.
+const uint CacheProbeDepth = 4u;
+// The sphere trace's step budget and its minimum step (in voxels of the
+// sampled level, so an under-propagated field cannot stall the walk).
+const int TraceSteps = 48;
+const float TraceMinStepVoxels = 0.5;
 
 uint Hash(uint V)
 {
@@ -80,6 +117,183 @@ uint Hash(uint V)
         V *= 0x846ca68bu;
         V ^= V >> 16;
         return V;
+}
+
+// The cache fingerprint of a quantized cell position (the same function the
+// feed and relight passes hash with).
+
+uint CacheKey(ivec3 Cell)
+{
+        uint H = Hash(uint(Cell.x) * 747796405u + 2892100617u);
+        H = Hash(H ^ (uint(Cell.y) * 747796405u + 2892100617u));
+        H = Hash(H ^ (uint(Cell.z) * 747796405u + 2892100617u));
+        return H == 0u ? 1u : H;
+}
+
+// The SDF clip level whose coverage holds a world distance from the camera,
+// -1 outside the outermost clip (the level selection's margin of one voxel
+// absorbs the origin snapping).
+
+int SdfLevelFor(float Radius)
+{
+        int Width = imageSize(Sdf).x;
+        int Levels = max(imageSize(Sdf).z / Width, 1);
+        float Voxel = Gi.SdfOrigin[0].w;
+        float Half = float(Width) * Voxel * 0.5;
+        int Level = 0;
+        while (Level + 1 < Levels && Radius > Half - Voxel)
+        {
+                ++Level;
+                Voxel *= 2.0;
+                Half *= 2.0;
+        }
+        if (Radius > Half - Voxel)
+        {
+                return -1;
+        }
+        return Level;
+}
+
+// The world SDF's distance at a position of one clip level: the stored
+// unorm value is voxels / 255, the world distance the stored voxels times
+// the voxel size. A safe lower bound on the true distance (the field
+// propagates outward over the relaxation sweeps).
+
+float SdfDistance(vec3 Position, int Level)
+{
+        int Width = imageSize(Sdf).x; // the texels per axis of one clip
+        vec4 Clip = Gi.SdfOrigin[Level];
+        vec3 T = clamp((Position - Clip.xyz) / Clip.w, vec3(0.0), vec3(float(Width) - 0.001));
+        ivec3 Texel = ivec3(T);
+        return imageLoad(Sdf, ivec3(Texel.x, Texel.y, Texel.z + Level * Width)).r * 255.0 * Clip.w;
+}
+
+// The indirect diffuse irradiance of the previous frame's probe grid at a
+// traced hit (the fallback of an unfilled cache cell), the same trilinear
+// gather the shading passes resolve.
+
+vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
+{
+        int Width = textureSize(ProbesA, 0).x;
+        int Levels = max(textureSize(ProbesA, 0).z / Width, 1);
+        float Dist = distance(WorldPosition, Frame.ViewPosition.xyz);
+        float Reach = float(Width) * Gi.Origin[0].w * 0.5;
+        int Level = 0;
+        while (Level + 1 < Levels && Dist > Reach)
+        {
+                ++Level;
+                Reach *= 2.0;
+        }
+        if (Dist > Reach)
+        {
+                return Frame.Ambient.rgb * 3.14159265; // beyond the outermost clip: the flat ambient's mean irradiance
+        }
+        float Voxel = Gi.Origin[Level].w;
+        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        ivec3 Base = ivec3(floor(T));
+        vec3 Frac = T - vec3(Base);
+        vec3 E = vec3(0.0);
+        float Weight = 0.0;
+        for (int Corner = 0; Corner < 8; ++Corner)
+        {
+                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
+                        (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
+                        (Corner >> 2 & 1) != 0 ? Frac.z : 1.0 - Frac.z);
+                ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
+                vec4 A = texelFetch(ProbesA, Texel, 0);
+                vec3 B = texelFetch(ProbesB, Texel, 0).rgb;
+                float Wt = W.x * W.y * W.z * clamp(A.a / 8.0, 0.0, 1.0);
+                E += max(A.rgb + vec3(dot(B, WorldNormal)), vec3(0.0)) * Wt;
+                Weight += Wt;
+        }
+        if (Weight < 0.001)
+        {
+                return Frame.Ambient.rgb * 3.14159265;
+        }
+        return E / Weight * Gi.Gather.x;
+}
+
+// The radiance a traced hit brings: the lit surface cache's cell if it holds
+// a fresh entry, else a queued request (the relight pass fills the cell for
+// the next trace) and the previous frame's grid as the interim estimate.
+
+vec3 HitRadiance(vec3 Position, vec3 Direction)
+{
+        uint Stamp = floatBitsToUint(Gi.World.x);
+        ivec3 Cell = ivec3(floor(Position / CacheCell));
+        uint Key = CacheKey(Cell);
+        uint Mask = uint(Gi.World.z) - 1u;
+        uint Base = Key & Mask;
+        for (uint Step = 0u; Step < CacheProbeDepth; ++Step)
+        {
+                uint Slot = (Base + Step) & Mask;
+                if (CacheKeys[Slot] == Key)
+                {
+                        if (Stamp - CacheAges[Slot] < CacheStaleFrames)
+                        {
+                                vec2 RG = unpackHalf2x16(CacheValues[Slot * 2u]);
+                                vec2 BA = unpackHalf2x16(CacheValues[Slot * 2u + 1u]);
+                                return vec3(RG.x, RG.y, BA.x);
+                        }
+                        break; // stale: the request below refreshes it
+                }
+                if (CacheKeys[Slot] == 0u)
+                {
+                        break; // the chain's end: the cell was never filled
+                }
+        }
+        uint N = atomicAdd(RequestCount, 1u);
+        if (N < RequestsMax)
+        {
+                RequestCells[N] = vec4(Position, 0.0);
+        }
+        // the interim estimate: the hit's back-facing normal is the reversed
+        // ray direction (the surface the ray landed on faces the probe)
+        return GridIrradiance(Position, -Direction);
+}
+
+// The sphere trace of one ray: step through the SDF level by level (the
+// clips are camera-centred and nest), the step the stored distance bounded
+// from below so the walk never stalls, the step budget ending the trace as
+// a miss (the design's slow convergence of unseen regions). A hit lands on
+// the surface voxel the feed marked.
+
+vec3 TraceRay(vec3 Origin, vec3 Direction)
+{
+        float Distance = 0.0;
+        // step out of the surface at the origin: a probe sitting in a wall
+        // must not self-hit (the design's tracing note)
+        int Level = SdfLevelFor(distance(Origin, Frame.ViewPosition.xyz));
+        if (Level < 0)
+        {
+                return Frame.Ambient.rgb; // the probe sits outside the clip ladder: the sky term
+        }
+        if (SdfDistance(Origin, Level) <= 0.0)
+        {
+                Distance = Gi.SdfOrigin[Level].w * 2.0;
+        }
+        for (int Step = 0; Step < TraceSteps; ++Step)
+        {
+                vec3 Position = Origin + Direction * Distance;
+                int Level = SdfLevelFor(distance(Position, Frame.ViewPosition.xyz));
+                if (Level < 0)
+                {
+                        return Frame.Ambient.rgb; // the ray escaped the clip ladder: the sky term
+                }
+                float Voxel = Gi.SdfOrigin[Level].w;
+                float D = SdfDistance(Position, Level);
+                if (D <= 0.0)
+                {
+                        return HitRadiance(Position, Direction);
+                }
+                Distance += max(D, Voxel * TraceMinStepVoxels);
+                if (Distance > Gi.World.y)
+                {
+                        return Frame.Ambient.rgb; // the trace distance of the quality preset ended the walk
+                }
+        }
+        return Frame.Ambient.rgb; // the step budget: a miss (an under-propagated field converges over frames)
 }
 
 void main()
@@ -108,77 +322,46 @@ void main()
         float Age = HistoryA.a;
 
         // the clips walked with the camera this frame: every probe position
-        // is new, the aged history must not damp the refresh
+        // is one voxel from its history's, so the history keeps most of its
+        // trust (a quarter of the age) - a single stochastic estimate must
+        // never replace a settled probe wholesale, its variance would smear
         if (Gi.Gather.y > 0.5)
         {
-                Age = 0.0;
+                Age *= 0.25;
         }
 
-        // the seed walks per probe and per frame, so every probe samples its
-        // own stochastic subset of the screen and the subsets rotate
+        // the seed walks per probe and per frame, so every probe traces its
+        // own stochastic set of directions and the sets rotate
         uint Seed = Hash((uint(Gi.Params.w) ^ 0x9e3779b9u) * 2654435761u
                 + uint(Cell.x) * 1597334677u + uint(Cell.y) * 3812015801u + uint(Cell.z) * 2798796415u);
-        mat3 InvRotation = transpose(mat3(Frame.View)); // view -> world for directions (the view is rigid)
-        float TanHalf = -Frame.InvProj[1].y; // the vertical half angle tangent
-        int Samples = int(Gi.Params.z);
+        int Rays = int(Gi.Params.z);
         vec3 SumA = vec3(0.0);
         vec3 SumB = vec3(0.0);
-        float Count = 0.0;
-        for (int S = 0; S < Samples; ++S)
+        for (int Ray = 0; Ray < Rays; ++Ray)
         {
                 Seed = Hash(Seed);
-                uint Px = (Seed >> 8) % uint(Frame.Params.z); // width
+                float U = float(Seed & 0xffffu) * (1.0 / 65536.0);
                 Seed = Hash(Seed);
-                uint Py = (Seed >> 8) % uint(Frame.Params.w); // height
-                ivec2 Pixel = ivec2(Px, Py);
-
-                float Depth = texelFetch(GDepth, Pixel, 0).r;
-                if (Depth >= 1.0)
-                {
-                        continue; // sky: the gather's miss term is the flat ambient fallback
-                }
-                vec2 Uv = (vec2(Pixel) + 0.5) / vec2(Frame.Params.z, Frame.Params.w);
-                vec4 Clip = vec4(Uv * 2.0 - 1.0, Depth, 1.0);
-                vec4 ViewH = Frame.InvProj * Clip;
-                vec3 ViewPosition = ViewH.xyz / ViewH.w;
-                vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
-                vec3 WorldNormal = normalize(InvRotation * normalize(texelFetch(GNormal, Pixel, 0).xyz));
-                vec3 Delta = ProbePos - WorldPosition;
-                float Dist = length(Delta);
-                if (Dist < Gi.Origin[Level].w * 0.1)
-                {
-                        continue; // the probe sits on the surface itself
-                }
-                vec3 InDir = -Delta / Dist; // the direction the light arrives from at the probe
-                float CosSurface = dot(WorldNormal, Delta / Dist); // the surface must face the probe
-                if (CosSurface <= 0.0)
-                {
-                        continue;
-                }
-                // the lit image already carries exposure; the probes store
-                // unexposed radiance so the lighting pass's single exposure
-                // multiply does not square on the bounced light
-                vec3 Radiance = texelFetch(HdrImage, Pixel, 0).rgb / max(Frame.Params.y, 1e-6);
-                float Ratio = clamp(-ViewPosition.z / Dist, 0.0, 4.0); // bounded: near surfaces must not dominate
-                float Weight = CosSurface * Ratio * Ratio;
-                SumA += Radiance * Weight;
-                SumB += Radiance * Weight * InDir;
-                Count += 1.0;
-        }
-        if (Count < 1.0)
-        {
-                return; // nothing visible to this probe: the history stands
+                float V = float(Seed & 0xffffu) * (1.0 / 65536.0);
+                // the uniform sphere direction of the jittered pair
+                float Z = 1.0 - 2.0 * U;
+                float R = sqrt(max(0.0, 1.0 - Z * Z));
+                float Phi = 6.28318530 * V;
+                vec3 Direction = vec3(R * cos(Phi), R * sin(Phi), Z);
+                vec3 Radiance = TraceRay(ProbePos, Direction);
+                SumA += Radiance;
+                SumB += Radiance * Direction;
         }
 
         // the integral estimate over the linear model L(D) = l0 + l1 * D,
-        // irradiance E(n) = A + B * n (the clamped cosine kernel's Funk-Hecke
-        // moments: a0 = pi, a1 = 2 pi / 3, which gives A = integral(L) / 4 and
-        // B = integral(L * D) / 2), with k = the angular pixel size squared
-        // times the screen pixels over the sample count
-        float K = (2.0 * TanHalf / Frame.Params.w) * (2.0 * TanHalf / Frame.Params.w)
-                * Frame.Params.z * Frame.Params.w / float(Samples);
-        vec3 NewA = SumA * (K * 0.25);
-        vec3 NewB = SumB * (K * 0.5);
+        // irradiance E(n) = A + B * n (the clamped cosine kernel's
+        // Funk-Hecke moments: A = integral(L) / 4 and B = integral(L * D) /
+        // 2, the integrals over the sphere): the uniform J-direction
+        // sampling gives A = pi / J * sum(L) and B = 2 pi / J * sum(L * D)
+        float ScaleA = 3.14159265 / float(Rays);
+        float ScaleB = 6.28318530 / float(Rays);
+        vec3 NewA = SumA * ScaleA;
+        vec3 NewB = SumB * ScaleB;
 
         // the age-based blend: a fresh probe takes the new data whole, a
         // settled probe averages - the floor keeps slow changes propagating

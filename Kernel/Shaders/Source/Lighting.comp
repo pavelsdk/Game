@@ -41,7 +41,7 @@ struct Light
         vec4 PositionRadius; // view-space xyz, radius
         vec4 ColorIntensity; // rgb, intensity
         vec4 SpotDirection; // view-space xyz (normalized), w: cos(outer half angle)
-        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point
+        vec4 SpotParams; // x: cos(inner half angle), y: 1 spot / 0 point, z: the local shadow page index (0xFFFFFFFF: unshadowed)
 };
 
 layout(set = 1, binding = 0) uniform sampler2D GAlbedo;
@@ -56,7 +56,20 @@ layout(std140, set = 1, binding = 10) uniform GiData // keep in sync with Gi.h's
         vec4 Origin[3]; // per level: xyz = the min corner (world, snapped), w = the voxel size
         vec4 Params; // x: active, y: the update level, z: the sample count, w: the frame seed
         vec4 Gather; // x: the gather intensity (1 neutral)
+        vec4 Feed; // xyz: the punctual feed bound (the update pass's outlier clamp reads it), w unused
 } Gi;
+layout(set = 1, binding = 11) uniform sampler2DArrayShadow LocalShadowMap; // the local light pages of PhosphorShadows (comparison sampled: hardware PCF)
+layout(std430, set = 1, binding = 12) readonly buffer ClusterShadowMasksBuffer // the PhosphorShadows cluster visibility masks (the cheap tier below full quality)
+{
+        uint ClusterShadowMasks[];
+};
+layout(std140, set = 0, binding = 1) uniform LocalShadowData // the page table of the frame set
+{
+        vec4 LocalParams; // x: the local pages shade, y: the page count, z: the cluster visibility tier (the cheap mode of the quality presets), w unused
+        mat4 PageWorldToPage[16]; // world space -> the page's clip space
+        vec4 PageParams[16]; // x: the page layer, y: the page range, z: the PCF kernel radius (texels), w: the fade-in
+        vec4 PageParams2[16]; // x: the texel angular scale (the normal offset), y: 1 spot / 0 point, z,w unused
+} Local;
 layout(std430, set = 1, binding = 3) readonly buffer LightsBuffer
 {
         Light LightsData[];
@@ -143,6 +156,67 @@ float ShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL)
         // pops shadows off and the sun never dies with the map's coverage
         float Fade = clamp((Frame.ShadowParams.z - Depth) / max(Frame.ShadowParams.z * 0.1, 1e-3), 0.0, 1.0);
         return mix(1.0, Shadow / 9.0, Fade);
+}
+
+// The local light shadow term (PhosphorShadows): the page of the light's
+// binding - a spot's cone exactly covered by a perspective page, a point
+// light's full sphere by one octahedral page. The receiver offsets along
+// its normal in page texels like the sun's cascades, a 3x3 PCF kernel whose
+// radius is the light's emitter radius penumbra (clamped like the sun's
+// kernel), and a fresh page fades in over its first frames so a page
+// hand-over never pops. Keep the 16 in sync with
+// RENDERER_LOCAL_SHADOW_PAGES and the 256 with RENDERER_LOCAL_SHADOW_SIZE.
+
+vec2 OctaDirToUv(vec3 N)
+{
+        N /= abs(N.x) + abs(N.y) + abs(N.z);
+        vec2 P = N.yz; // the wrap hemisphere is x < 0, the fold rides the world up axis
+        if (N.x < 0.0)
+        {
+                P = (1.0 - abs(P.yx)) * vec2(P.x >= 0.0 ? 1.0 : -1.0, P.y >= 0.0 ? 1.0 : -1.0);
+        }
+        return P * 0.5 + 0.5;
+}
+
+float LocalShadowFactor(vec3 ViewPosition, vec3 Normal, float NdotL, vec3 ToLight, float Distance, uint PageIndex)
+{
+        if (Local.LocalParams.x < 0.5 || PageIndex == 0xFFFFFFFFu)
+        {
+                return 1.0;
+        }
+        mat4 WorldToPage = Local.PageWorldToPage[PageIndex];
+        vec4 Params = Local.PageParams[PageIndex];
+        vec4 Params2 = Local.PageParams2[PageIndex];
+        mat3 InvRotation = transpose(mat3(Frame.View));
+        vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
+        vec3 WorldNormal = normalize(InvRotation * Normal);
+        vec3 OffsetWorld = WorldPosition + WorldNormal * Distance * Params2.x
+                * (1.0 + 2.0 * (1.0 - clamp(NdotL, 0.0, 1.0)));
+        vec3 Uvd;
+        if (Params2.y > 0.5)
+        {
+                vec4 Clip = WorldToPage * vec4(OffsetWorld, 1.0);
+                Uvd = vec3(Clip.xy * 0.5 + 0.5, Clip.z / Clip.w); // the perspective page divides
+        }
+        else
+        {
+                vec3 LightWorld = Frame.ViewPosition.xyz + InvRotation * (ViewPosition + ToLight);
+                Uvd = vec3(OctaDirToUv(normalize(OffsetWorld - LightWorld)), Distance / Params.y);
+        }
+        if (Uvd.x < 0.0 || Uvd.x > 1.0 || Uvd.y < 0.0 || Uvd.y > 1.0 || Uvd.z > 1.0)
+        {
+                return 1.0; // outside the page: unshadowed (the cone or the falloff ends there)
+        }
+        float Radius = max(Params.z, 0.75);
+        float Shadow = 0.0;
+        for (int Y = -1; Y <= 1; ++Y)
+        {
+                for (int X = -1; X <= 1; ++X)
+                {
+                        Shadow += texture(LocalShadowMap, vec4(Uvd.xy + vec2(X, Y) * Radius / 256.0, Params.x, Uvd.z));
+                }
+        }
+        return mix(1.0, Shadow / 9.0, Params.w); // a fresh page fades in, so a hand-over never pops
 }
 
 // The indirect diffuse irradiance of PhosphorGI's probe clipmap at a shaded
@@ -270,8 +344,24 @@ void main()
                         vec4 SpotParams = LightsData[LightIndex].SpotParams;
                         float ConeDot = -dot(Direction, SpotDirection.xyz); // Direction points at the light, the axis away from it
                         float ConeFactor = mix(1.0, smoothstep(SpotDirection.w, SpotParams.x, ConeDot), SpotParams.y);
+                        // the local light page of this light: the loop only reaches here
+                        // when the light contributes, so a page-less light never samples.
+                        // Below full quality the cluster visibility tier replaces the
+                        // per-pixel PCF with the page's bit of the pixel's cluster - one
+                        // buffer fetch, the binning pass baked it (no branching per pixel)
+                        float LightNdotL = max(dot(Normal, Direction), 0.0);
+                        uint PageIndex = floatBitsToUint(SpotParams.z);
+                        float Shadow;
+                        if (Local.LocalParams.z > 0.5 && PageIndex != 0xFFFFFFFFu)
+                        {
+                                Shadow = (ClusterShadowMasks[ClusterIndex] & (1u << PageIndex)) != 0u ? 0.0 : 1.0;
+                        }
+                        else
+                        {
+                                Shadow = LocalShadowFactor(ViewPosition, Normal, LightNdotL, ToLight, Distance, PageIndex);
+                        }
                         Color += Shade(Albedo, Metallic, Roughness, Normal, View, Direction,
-                                ColorIntensity.rgb * ColorIntensity.w * Attenuation * ConeFactor);
+                                ColorIntensity.rgb * ColorIntensity.w * Attenuation * ConeFactor * Shadow);
                 }
         }
         Color += texelFetch(GEmissive, Pixel, 0).rgb; // emission adds after the lights

@@ -122,10 +122,14 @@ Bool Textures_IsInitialized()
 }
 
 /* The effective streaming budget: the configured bytes, or the automatic
- * share of the adapter's dedicated video memory (45%, clamped 1..4 GiB; the
- * fixed default without dedicated memory). Resolved once, at the first
- * share query - the renderer is up by then and the adapter does not change
- * mid-run. */
+ * share of the adapter's dedicated video memory (90%, never leaving less
+ * than a 512 MiB reserve for the render targets, the swapchain and the
+ * desktop, floored at 1 GiB; the fixed default without dedicated memory).
+ * Resolved once, at the first share query - the renderer is up by then and
+ * the adapter does not change mid-run. The budget is a downscale target
+ * (the share math bounds the bytes a scene's set actually uploads), not a
+ * runtime allocation limit, so a full budget sharpens textures without
+ * stalling the GPU. */
 static U64 Textures_StreamingBudget()
 {
         if (GlobalTextures.StreamingBudgetBytes == 0)
@@ -135,15 +139,16 @@ static U64 Textures_StreamingBudget()
                 Renderer_GetAdapter(&Adapter);
                 if (Adapter.DedicatedVideoBytes > 0)
                 {
-                        U64 Budget = Adapter.DedicatedVideoBytes * 45 / 100;
+                        U64 Budget = Adapter.DedicatedVideoBytes * 90 / 100;
+                        U64 Reserve = (U64)512 << 20; // the renderer's targets and the desktop's share
 
+                        if (Budget > Adapter.DedicatedVideoBytes - Reserve)
+                        {
+                                Budget = Adapter.DedicatedVideoBytes - Reserve;
+                        }
                         if (Budget < ((U64)1 << 30))
                         {
                                 Budget = (U64)1 << 30;
-                        }
-                        if (Budget > ((U64)4 << 30))
-                        {
-                                Budget = (U64)4 << 30;
                         }
                         GlobalTextures.StreamingBudgetBytes = Budget;
                 }

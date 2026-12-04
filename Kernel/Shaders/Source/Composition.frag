@@ -6,7 +6,9 @@
 //       Blender 4.x default, so the engine matches the Blender preview), using
 //       rec 2020 primaries,
 //   1 = the ACES filmic approximation (Narkowicz),
-//   2 = linear (a plain clamp, for LDR authored content).
+//   2 = the Hable filmic curve (the Uncharted 2 operator), the Source 2
+//       style look: punchy highlights, a filmic toe,
+//   3 = linear (a plain clamp, for LDR authored content).
 
 layout(set = 0, binding = 0) uniform sampler2D ResolveSampler;
 
@@ -79,6 +81,32 @@ vec3 AcesToneMapping(vec3 Color)
         return clamp((Color * (2.51 * Color + 0.03)) / (Color * (2.43 * Color + 0.59) + 0.14), 0.0, 1.0);
 }
 
+/* The Hable filmic curve ("Filmic Tonemapping Operators", Hable 2010 - the
+ * Uncharted 2 operator): a rational toe-shoulder per channel, normalized
+ * so the white point W maps to 1.0. The look Source 2 popularized: the
+ * crushed toe keeps dark interiors readable, the shoulder rolls the
+ * highlights off without AgX's desaturation. */
+vec3 HableCurve(vec3 Color)
+{
+        const float A = 0.15;
+        const float B = 0.50;
+        const float C = 0.10;
+        const float D = 0.20;
+        const float E = 0.02;
+        const float F = 0.30;
+
+        return ((Color * (A * Color + C * B) + D * E)
+                / (Color * (A * Color + B) + D * F)) - E / F;
+}
+
+vec3 HableToneMapping(vec3 Color)
+{
+        const vec3 WhitePoint = vec3(11.2);
+
+        Color = max(Color, vec3(0.0)); // the rational curve reads only non-negative input
+        return clamp(HableCurve(Color) / HableCurve(WhitePoint), 0.0, 1.0);
+}
+
 void main()
 {
         vec3 Color = texture(ResolveSampler, InUv).rgb;
@@ -89,6 +117,10 @@ void main()
         else if (Push.ToneMap == 1)
         {
                 Color = AcesToneMapping(Color);
+        }
+        else if (Push.ToneMap == 2)
+        {
+                Color = HableToneMapping(Color);
         }
         else
         {

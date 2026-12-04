@@ -18,6 +18,7 @@ enum
         DevToolsKeyVsync = 0x56, // V
         DevToolsKeyAntiAliasing = 0x54, // T
         DevToolsKeyShadows = 0x53, // S
+        DevToolsKeyLocalShadows = 0x4C, // L
         DevToolsKeyGi = 0x47 // G
 };
 
@@ -27,6 +28,7 @@ typedef struct DevToolsState
         Bool Vsync; // the launcher creates outputs with vsync on
         Bool AntiAliasing; // the launcher creates outputs with TAA on
         Bool Shadows; // the launcher creates outputs with the sun cascades on
+        Bool LocalShadows; // ... and with the PhosphorShadows pages on
         Bool Gi; // the PhosphorGI probe update, on by default
         F32 StatsSeconds;
 } DevToolsState;
@@ -49,6 +51,7 @@ void DevTools_Reset()
         GlobalDevTools.Vsync = true;
         GlobalDevTools.AntiAliasing = true;
         GlobalDevTools.Shadows = true;
+        GlobalDevTools.LocalShadows = true;
         GlobalDevTools.Gi = true;
 }
 
@@ -64,7 +67,7 @@ void DevTools_Update(const DevToolsFrame* Frame)
         if (Io_IsKeyPressed(DevToolsKeyToggle))
         {
                 GlobalDevTools.Active = !GlobalDevTools.Active;
-                printf("dev tools %s\n", GlobalDevTools.Active ? "on (F1 toggles, V vsync, T taa)" : "off");
+                printf("dev tools %s\n", GlobalDevTools.Active ? "on (F1 toggles, V vsync, T taa, S sun shadows, L local shadows, G gi)" : "off");
         }
         if (!GlobalDevTools.Active)
         {
@@ -89,6 +92,12 @@ void DevTools_Update(const DevToolsFrame* Frame)
                 RendererOutput_SetShadows(Frame->Output, GlobalDevTools.Shadows);
                 printf("sun shadow cascades %s\n", GlobalDevTools.Shadows ? "on (4 cascades, pcf)" : "off");
         }
+        if (Io_IsKeyPressed(DevToolsKeyLocalShadows))
+        {
+                GlobalDevTools.LocalShadows = !GlobalDevTools.LocalShadows;
+                RendererOutput_SetLocalShadows(Frame->Output, GlobalDevTools.LocalShadows);
+                printf("local light shadows %s\n", GlobalDevTools.LocalShadows ? "on (ranked pages, staggered pcf)" : "off");
+        }
         if (Io_IsKeyPressed(DevToolsKeyGi))
         {
                 GlobalDevTools.Gi = !GlobalDevTools.Gi;
@@ -108,14 +117,14 @@ void DevTools_Update(const DevToolsFrame* Frame)
                                 GiStats Gi;
 
                                 Gi_GetStats(&Gi); // the GI foundation: the pending slab work of the clip ladder
-                                printf("frame %llu: cpu %.2f ms (avg %.2f, fence wait %.2f, acquire wait %.2f), gpu %.2f ms (avg %.2f): shadows %.2f, gbuffer %.2f, binning %.2f, lighting %.2f, forward %.2f, gi %.2f, taa %.2f, composition %.2f; pos %.1f %.1f %.1f, yaw %.0f deg, pitch %.0f deg, speed %.1f; %u draws, %u culled, %u lights, %u clusters %ux%u; gi %u refills, %u invalidations%s\n",
+                                printf("frame %llu: cpu %.2f ms (avg %.2f, fence wait %.2f, acquire wait %.2f), gpu %.2f ms (avg %.2f): shadows %.2f, gbuffer %.2f, binning %.2f, lighting %.2f, forward %.2f, gi %.2f, taa %.2f, composition %.2f; pos %.1f %.1f %.1f, yaw %.0f deg, pitch %.0f deg, speed %.1f; %u draws, %u culled, %u lights, %u local shadow pages (%u refreshed), %u clusters %ux%u; gi %u refills, %u invalidations%s\n",
                                         (unsigned long long)Stats.FrameCount, Stats.LastCpuFrameMs, Stats.SmoothedCpuFrameMs,
                                         Stats.LastCpuFenceWaitMs, Stats.LastCpuAcquireWaitMs,
                                         Stats.LastGpuFrameMs, Stats.SmoothedGpuFrameMs, Stats.GpuShadowsMs, Stats.GpuGBufferMs, Stats.GpuBinningMs,
                                         Stats.GpuLightingMs, Stats.GpuForwardMs, Stats.GpuGiMs, Stats.GpuTaaMs, Stats.GpuCompositionMs,
                                         P->Position[0], P->Position[1], P->Position[2],
                                         P->Yaw * 57.2957795f, P->Pitch * 57.2957795f, P->Speed,
-                                        Stats.DrawCalls, Stats.CulledDraws, Stats.LightCount, Stats.ClusterCount, Stats.Width, Stats.Height,
+                                        Stats.DrawCalls, Stats.CulledDraws, Stats.LightCount, Stats.LocalShadowPages, Stats.LocalShadowRefreshes, Stats.ClusterCount, Stats.Width, Stats.Height,
                                         Gi.PendingRefills, Gi.PendingInvalidations, Gi.FullyInvalidated ? ", full invalidation pending" : "");
                         }
                 }

@@ -1,12 +1,11 @@
 /*
         GameLogic.c - module lifetime, the frame clock and the frame update
-        (player, developer tools, scene system, camera, render).
+        (player, scene system, camera, render).
 */
 
 #include "GameLogic.h"
 
 #include "Player/Player.h"
-#include "DevTools/DevTools.h"
 #include "../Kernel/Settings/Settings.h"
 #include "../Kernel/Time/Time.h"
 #include "../Kernel/Logging/Logging.h"
@@ -75,8 +74,7 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->AmbientColor[2] = 0.04f;
         Environment->Exposure = 1.0f; // Blender's default exposure (0 EV): the tone map below matches the viewport
         Environment->SunAngularDiameter = 0.0091829f; // Blender's default Sun Angle (0.526 degrees): the shadow penumbra of the cascades
-        Environment->ToneMapping = RendererToneMapAgX; // Blender 4.x's default view transform
-        DevTools_Reset();
+        Environment->ToneMapping = RendererToneMapHable; // the Hable filmic curve: the Source 2 style look
         Scenes_RegisterLogic("StartGame", GameLogicStartGame, NULL);
         Scenes_RegisterLogic("MainMenu", GameLogicMainMenu, NULL);
         State->Initialized = true;
@@ -96,12 +94,12 @@ Bool GameLogic_IsInitialized()
 Bool GameLogic_Update(const GameLogicFrame* Frame)
 {
         GameLogicState* State = &GlobalGameLogic;
-        DevToolsFrame Tools;
         RendererCamera Camera;
         RendererEnvironment Environment;
         ScenesFrame SceneFrame;
         ScenesInfo Info;
         const RendererLight* Lights;
+        F32 DeltaSeconds;
         U32 LightCount = 0;
 
         if (!State->Initialized || Frame == NULL || Frame->Window == NULL || Frame->Output == NULL)
@@ -109,12 +107,9 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
                 return false;
         }
         Time_NewFrame();
-        Tools.DeltaSeconds = Time_FrameDelta(); // clamped, a hitch never teleports the player
+        DeltaSeconds = Time_FrameDelta(); // clamped, a hitch never teleports the player
 
-        Tools.Output = Frame->Output;
-        Tools.Player = &State->Player;
-        DevTools_Update(&Tools);
-        Player_Update(&State->Player, Tools.DeltaSeconds);
+        Player_Update(&State->Player, DeltaSeconds);
         if (!Scenes_GetCamera(&Camera))
         {
                 Player_GetCamera(&State->Player, &Camera); // a scene without a camera flies the player

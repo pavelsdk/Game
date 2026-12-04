@@ -393,6 +393,59 @@ void RendererSwapchain_DestroyShadowMap(RendererOutput* Output)
         RendererMemory_DestroyImage(&Output->Shadow);
 }
 
+/* The PhosphorShadows page atlas: one square depth layer per page, sampled
+ * as one array by the light passes and the GI relight while each page
+ * renders through its own per-layer view. Shares the sun map's comparison
+ * sampler (the same PCF lookup), so it must be created after it and
+ * destroyed before it. Size independent, so it lives once per output
+ * instead of recreating with the render targets. */
+Bool RendererSwapchain_CreateLocalShadowMap(RendererOutput* Output)
+{
+        VkImageViewCreateInfo LayerInfo;
+        U32 P;
+
+        if (!RendererMemory_CreateImageArray(&Output->LocalShadow, RENDERER_LOCAL_SHADOW_SIZE, RENDERER_LOCAL_SHADOW_SIZE,
+                RENDERER_LOCAL_SHADOW_PAGES, GlobalRenderer.ShadowFormat,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
+        {
+                return false;
+        }
+        memset(&LayerInfo, 0, sizeof(LayerInfo));
+        LayerInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        LayerInfo.image = Output->LocalShadow.Image;
+        LayerInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        LayerInfo.format = GlobalRenderer.ShadowFormat;
+        LayerInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        LayerInfo.subresourceRange.levelCount = 1;
+        LayerInfo.subresourceRange.layerCount = 1;
+        for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+        {
+                LayerInfo.subresourceRange.baseArrayLayer = P;
+                if (Vk.CreateImageView(GlobalRenderer.Device, &LayerInfo, NULL, &Output->LocalShadowLayerViews[P]) != VK_SUCCESS)
+                {
+                        RendererSwapchain_DestroyLocalShadowMap(Output);
+                        return false;
+                }
+        }
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->LocalShadow.Image, "local light shadow pages");
+        return true;
+}
+
+void RendererSwapchain_DestroyLocalShadowMap(RendererOutput* Output)
+{
+        U32 P;
+
+        for (P = 0; P < RENDERER_LOCAL_SHADOW_PAGES; ++P)
+        {
+                if (Output->LocalShadowLayerViews[P] != VK_NULL_HANDLE)
+                {
+                        Vk.DestroyImageView(GlobalRenderer.Device, Output->LocalShadowLayerViews[P], NULL);
+                        Output->LocalShadowLayerViews[P] = VK_NULL_HANDLE;
+                }
+        }
+        RendererMemory_DestroyImage(&Output->LocalShadow);
+}
+
 void RendererSwapchain_DestroyTargets(RendererOutput* Output)
 {
         U32 I;
@@ -469,6 +522,15 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         Output->PresentModeHasVsync = Params->Vsync;
         Output->AntiAliasing = Params->AntiAliasing; // the resolve runs either way; off turns it into a copy
         Output->Shadows = Params->Shadows;
+        Output->LocalShadows = Params->LocalShadows;
+        Output->LocalShadowLayoutRead = false;
+        Output->LocalRefreshCount = 0;
+        for (I = 0; I < RENDERER_LOCAL_SHADOW_PAGES; ++I)
+        {
+                Output->LocalPages[I].LightIndex = 0xFFFFFFFF; // every page starts free
+                Output->LocalPages[I].RefreshAge = 0xFFFFFFFF; // a fresh assignment renders immediately
+                Output->LocalPages[I].AssignAge = 0;
+        }
         Output->Width = (U32)WindowWidth;
         Output->Height = (U32)WindowHeight;
 
@@ -527,7 +589,9 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                         || !RendererMemory_CreateBuffer(&Frame->FrameUniform, sizeof(RendererGpuFrame),
                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                         || !RendererMemory_CreateBuffer(&Frame->LightBuffer, (VkDeviceSize)RENDERER_MAX_LIGHTS * sizeof(RendererGpuLight),
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                        || !RendererMemory_CreateBuffer(&Frame->LocalShadowBuffer, sizeof(RendererGpuLocalShadows),
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
                 {
                         RendererOutput_Destroy(Output);
                         return NULL;
@@ -570,7 +634,14 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         // shadow map (the descriptor writes bind its views) and the pipeline
         // objects (the composition pipeline needs the surface format); the
         // targets then only depend on the size and can be recreated alone.
+        // The local page atlas follows the sun map: its descriptors bind the
+        // same views and it shares the map's comparison sampler.
         if (!RendererSwapchain_CreateShadowMap(Output))
+        {
+                RendererOutput_Destroy(Output);
+                return NULL;
+        }
+        if (!RendererSwapchain_CreateLocalShadowMap(Output))
         {
                 RendererOutput_Destroy(Output);
                 return NULL;
@@ -601,6 +672,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
         }
         Vk.DeviceWaitIdle(GlobalRenderer.Device);
         RendererSwapchain_DestroyTargets(Output);
+        RendererSwapchain_DestroyLocalShadowMap(Output); // before the sun map: the pages share its comparison sampler
         RendererSwapchain_DestroyShadowMap(Output);
         RendererPipeline_DestroyStaticObjects(Output);
         if (Output->TimestampPool != VK_NULL_HANDLE)
@@ -621,6 +693,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
                         Vk.DestroyFence(GlobalRenderer.Device, Frame->Fence, NULL);
                 }
                 RendererMemory_DestroyBuffer(&Frame->LightBuffer);
+                RendererMemory_DestroyBuffer(&Frame->LocalShadowBuffer);
                 RendererMemory_DestroyBuffer(&Frame->FrameUniform);
                 Frame->Command = VK_NULL_HANDLE; // owned by the pool
                 Frame->CompositionCommand = VK_NULL_HANDLE;

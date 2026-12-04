@@ -32,20 +32,33 @@
                         depth boxes fitted to the camera's frustum slices in light space,
                         snapped onto their own texel grid so a still sun keeps them still;
                         the cutout variants punch Blender's Alpha Hashed foliage through),
-                        (2) G-buffer pass (albedo+metallic, normal+roughness, emission
+                        then the PhosphorShadows local light pages (a bounded refresh
+                        budget of the page atlas's depth layers - a spot's cone as one
+                        perspective page, a point light's full sphere as one octahedral
+                        page per ranked light, the most important page every frame and
+                        the rest staggered by age, the way PhosphorGI rotates its
+                        clipmap levels), (2) G-buffer pass (albedo+metallic, normal+roughness, emission
                         (HDR), D32 depth), (3) compute light binning into a 16x16x16-ish
                         view-space cluster grid (boxes derived in the shader), (4) clustered
                         deferred lighting (GGX + Lambert, the sun term carries the shadow
-                        cascades' PCF with a normal offset, the emission added after
+                        cascades' PCF with a normal offset, the clustered lights carry
+                        their local shadow page's PCF - or, below PhosphorGI's full
+                        quality, the per-cluster visibility bit the binning pass bakes
+                        from the same pages, one fetch instead of the per-pixel
+                        kernel - the emission added after
                         the lights) into an RGBA16F HDR image, (5) the forward alpha pass
                         (the alpha blended materials - Blender's Alpha Blend - shade with
-                        the same clustered lights and blend into the HDR image, sorted
-                        back to front, testing but not writing depth), (6) the temporal
+                        the same clustered lights and local shadow pages and blend into
+                        the HDR image, sorted back to front, testing but not writing
+                        depth), (6) the temporal
                         antialiasing resolve (a subpixel-jittered projection, depth
                         reprojection and a neighborhood-clamped history blend; disabling
                         it turns the pass into a copy), (7) the PhosphorGI probe
                         update (the irradiance probe clipmap blends toward a
-                        stochastic sample of the lit frame; Gi_RecordUpdate of
+                        stochastic sample of the frame's pixels, each relit with the
+                        diffuse feed - the sun with its shadow, the local light pages,
+                        the punctual lights and the previous frame's grid;
+                        Gi_RecordUpdate of
                         Kernel/Gi records it here, one level rotating per frame),
                         (8) fullscreen tone mapping (AgX by default - Blender's
                         view transform - or ACES / linear) into the swapchain image.
@@ -290,8 +303,14 @@ typedef struct RendererCamera
 /* Point light in world space. Color is linear, Intensity is radiometric
 * W/sr (Blender's exporter writes candela, W x 683 / 4pi; the loader
 * divides the 683 out so a scene lit in Blender renders with comparable
-* brightness), Radius is the light's range: the falloff is
-* (1 - (d/Radius)^4)^2 / d^2 (exactly zero at the range). */
+* brightness), Radius is the light's reach: the falloff is
+* (1 - (d/Radius)^4)^2 / d^2 (exactly zero at the reach; the loader treats
+* an authored glTF range as the half-reach, so the radius lands at twice
+* the authored meters - an interior light then reaches the walls around it
+* instead of dying between them). EmitterRadius is
+* the physical size of the emitter (Blender's light Radius; glTF does not
+* carry it, so authored scenes leave it zero): it scales the local shadow
+* page's penumbra, defaulting per light type (0.1 m point, 0.05 m spot). */
 typedef struct RendererLight
 {
         F32 Position[3];
@@ -301,6 +320,7 @@ typedef struct RendererLight
         F32 Direction[3]; // the spot's world-space aim (the node's -Z axis), zero for a point
         F32 InnerCone; // the spot's inner half angle in radians (the penumbra's inner edge)
         F32 OuterCone; // the spot's outer half angle in radians; > 0 marks a spot light
+        F32 EmitterRadius; // the emitter's physical radius in meters (the page penumbra), 0 -> the per-type default
 } RendererLight;
 
 // Tone mapping of the composition pass (the view transform).
@@ -308,6 +328,7 @@ enum
 {
         RendererToneMapAgX = 0, // Blender's view transform (the 4.x default; matches the Blender preview)
         RendererToneMapAces, // the ACES filmic approximation
+        RendererToneMapHable, // the Hable (Uncharted 2) filmic curve, the Source 2 style look
         RendererToneMapLinear // no tone mapping, a plain clamp
 };
 
@@ -335,6 +356,7 @@ typedef struct RendererOutputParams
         Bool Vsync; // FIFO present mode; false prefers MAILBOX when available
         Bool AntiAliasing; // temporal antialiasing (subpixel jitter + history resolve)
         Bool Shadows; // the sun shadow cascades render and shade
+        Bool LocalShadows; // the PhosphorShadows pages of the point and spot lights render and shade
 } RendererOutputParams;
 
 typedef struct RendererOutput RendererOutput;
@@ -387,6 +409,13 @@ Bool RendererOutput_SetAntiAliasing(RendererOutput* Output, Bool Enabled);
 * the light passes stop sampling the map. Returns false for a NULL output. */
 Bool RendererOutput_SetShadows(RendererOutput* Output, Bool Enabled);
 
+/* Switch the PhosphorShadows local light pages on or off at runtime
+* (RendererOutputParams.LocalShadows picks the initial state). While off the
+* page refresh stops and the clustered lights shade unshadowed; turning it
+* back on reassigns the pages fresh, their shadows fading in over the first
+* frames. Returns false for a NULL output. */
+Bool RendererOutput_SetLocalShadows(RendererOutput* Output, Bool Enabled);
+
 // Snapshot of the last completed frame (or the last skipped one). The GPU
 // timings come from timestamp queries and stay 0 on queues that cannot write
 // them; the smoothed values are exponentially averaged over ~10 frames.
@@ -412,6 +441,8 @@ typedef struct RendererStats
         U32 DrawCalls; // draws recorded by the last frame
         U32 CulledDraws; // recorded draws the last frame's culling skipped (outside the frustum, outside every cascade box)
         U32 LightCount; // lights accepted by the last frame
+        U32 LocalShadowPages; // PhosphorShadows pages bound to lights of the last frame
+        U32 LocalShadowRefreshes; // pages the last frame's refresh budget redrew
         U32 ClusterCount; // clusters of the current grid
         U32 Width; // current render resolution
         U32 Height;

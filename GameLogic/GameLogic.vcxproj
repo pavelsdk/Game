@@ -79,7 +79,7 @@
       <WarningLevel>Level3</WarningLevel>
       <AdditionalIncludeDirectories>$(ProjectDir);..\Kernel;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;_DEBUG;_LIB;KERNEL_STATIC;GAMELOGIC_STATIC;GAMELOGIC_DEV_TOOLS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_LIB;KERNEL_STATIC;GAMELOGIC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -113,7 +113,7 @@
       <WarningLevel>Level3</WarningLevel>
       <AdditionalIncludeDirectories>$(ProjectDir);..\Kernel;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_LIB;KERNEL_STATIC;GAMELOGIC_STATIC;GAMELOGIC_DEV_TOOLS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_LIB;KERNEL_STATIC;GAMELOGIC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -147,12 +147,10 @@
   <ItemGroup>
     <ClInclude Include="GameLogic.h" />
     <ClInclude Include="Player\Player.h" />
-    <ClInclude Include="DevTools\DevTools.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="GameLogic.c" />
     <ClCompile Include="Player\Player.c" />
-    <ClCompile Include="DevTools\DevTools.c" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Kernel\Kernel.vcxproj">
