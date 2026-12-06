@@ -2,12 +2,12 @@
 
 STR Kernel_GetVersion()
 {
-	return "0.10";
+	return "0.11";
 }
 
 STR Kernel_GetBuild()
 {
-	return "1508_22112026";
+	return "2050_06122026";
 }
 
 Bool Kernel_IsDeveloperPreview()
