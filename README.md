@@ -5,7 +5,7 @@
 ![C](https://img.shields.io/badge/c-%2300599C.svg?style=for-the-badge&logo=c&logoColor=white)
 
 # Phosphor Game engine
-Proprietary modular game engine developed with a focus on performance, scalability, and flexibility. Built around a fully modular architecture, it offers customizable systems, independent components, and a powerful foundation for advanced game development. Uses Clustered Deferred Renderer and PhosphorGI advanced software technology.
+Modern modular multithreaded Vulkan game engine developed with a focus on performance, scalability, and flexibility. Built around a fully modular architecture, it offers customizable systems, independent components, and a powerful foundation for advanced game development. Uses Clustered Deferred Renderer and PhosphorGI advanced software technology.
 
 See LICENSE for more informations.
 
@@ -20,7 +20,9 @@ Player-oriented settings (video, camera, renderer) live in `Bin\Settings\Setting
 There is no standalone map or game editor. Content is authored in Blender as modular kits (Bethesda-style: reusable kit pieces assembled into levels) and exported through glTF, the primary interchange format; a highly optimized proprietary binary format replaces glTF for shipping builds later.
 
 # Showcase, in-engine photos
-The most latest Intel's graphics showcase sponza scene with 4K Textures and 21.9 million triangle count
+The most latest Sponza scene featuring 4K Textures and up to 21.9 million triangle count with realtime global illumination and shadows. Up to 120 FPS on relatively low-end cheap hardware.
+
+
 ![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image1.webp "Showcase 1")
 ![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image2.webp "Showcase 1")
 ![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image3.webp "Showcase 1")
