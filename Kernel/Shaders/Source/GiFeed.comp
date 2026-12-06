@@ -73,6 +73,7 @@ layout(set = 1, binding = 9) uniform sampler2D GAlbedo;
 layout(set = 1, binding = 10) uniform sampler2D GNormal;
 layout(set = 1, binding = 11) uniform sampler2D GDepth;
 layout(set = 1, binding = 12) uniform sampler2D GEmissive; // emission color * strength (HDR)
+layout(set = 1, binding = 17) uniform sampler2D GVelocity; // the M0 motion vector, z the dynamic-pixel flag
 layout(std430, set = 1, binding = 13) buffer CacheKeysBuffer
 {
         uint CacheKeys[]; // 0: the empty slot sentinel, else the cell's fingerprint
@@ -330,9 +331,16 @@ vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        // glTF attenuation: (1 - (d/range)^4)^2 / d^2
-                        float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
-                        float Attenuation = Window * Window / (Distance * Distance);
+                        // the falloff window: full inside roughly the inner
+                        // eighth of the reach, a smootherstep ease to zero at the
+                        // reach itself (about 90 percent of 1/d^2 at the authored
+                        // meters, the fade spread across the whole outer reach -
+                        // the glTF quartic window saved its drop for the last
+                        // tenth of the range and drew a visible radius ring on
+                        // the walls of a dark interior)
+                        float Fade = clamp((Distance / PositionRadius.w - 0.12) / 0.88, 0.0, 1.0);
+                        float Window = 1.0 - Fade * Fade * Fade * (Fade * (Fade * 6.0 - 15.0) + 10.0);
+                        float Attenuation = Window / (Distance * Distance);
                         vec4 SpotDirection = LightsData[LightIndex].SpotDirection;
                         vec4 SpotParams = LightsData[LightIndex].SpotParams;
                         float ConeDot = -dot(Direction, SpotDirection.xyz); // Direction points at the light, the axis away from it
@@ -344,9 +352,12 @@ vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec
                 }
         }
 
+        // the indirect term: the previous frame's grid carries the bounces -
+        // and with them the sky (the grid's miss term is the sky's mean), so
+        // adding the flat ambient here would double-count it into every cell
         vec3 Indirect = GridIrradiance(WorldPosition, WorldNormal);
-        vec3 Radiance = Emission + Albedo * ((NdotL * Frame.SunColor.rgb * SunShadow + Punctual + Indirect)
-                * (1.0 / 3.14159265) + Frame.Ambient.rgb);
+        vec3 Radiance = Emission + Albedo * (NdotL * Frame.SunColor.rgb * SunShadow + Punctual + Indirect)
+                * (1.0 / 3.14159265);
         vec3 Plausible = Emission + Albedo * (Frame.SunColor.rgb * 0.31830989 + Frame.Ambient.rgb + Gi.Feed.rgb);
         return min(Radiance, Plausible * 4.0 + vec3(1e-4));
 }
@@ -526,6 +537,14 @@ void main()
         if (Depth >= 1.0)
         {
                 return; // sky: no surface to mark or feed
+        }
+        // the dynamic-pixel flag of the design's section 6.7: a pixel of a
+        // moving draw never writes into the static world model - its SDF mark
+        // would smear along the motion and its cell would light from a place
+        // the surface already left
+        if (texelFetch(GVelocity, Pixel, 0).z > 0.5)
+        {
+                return;
         }
         vec2 Uv = (vec2(Pixel) + 0.5) / vec2(Frame.Params.z, Frame.Params.w);
         vec4 Clip = vec4(Uv * 2.0 - 1.0, Depth, 1.0);

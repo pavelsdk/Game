@@ -16,20 +16,29 @@
                         the GI state of the frame is settled when the passes record.
         - The GPU side lives in the module (GiGpu.c): the world SDF clipmaps,
                         the lit surface cache, the albedo scene clipmap, the request
-                        queues and the irradiance probe clipmap of the design
-                        document's radiance/irradiance grid (sections 5.1, 6.2,
-                        6.3, 6.4). Two level-stacked 3D textures hold each
-                        probe's directional irradiance E(n) = A + B*n (A the mean,
-                        B the linear direction term, the A texture's alpha the
-                        convergence age); the update pass (GiProbeUpdate.comp)
-                        traces a stochastic set of jittered rays per probe of the
-                        rotating level through the world SDF - one level rotating
+                        queues and the radiance/irradiance probe clipmap of the
+                        design document's grid (sections 5.1, 6.2,
+                        6.3, 6.4). Every probe owns an 8x8 octahedral
+                        radiance map (GI_MAP_WIDTH, R11G11B10F, the
+                        level-stacked 3D texture packs a probe's map as a
+                        block) - the radiance grid - and the update pass
+                        (GiProbeUpdate.comp) traces a jittered ray per
+                        refreshed map texel of the rotating level through the
+                        world SDF - one level rotating
                         per frame - reads each hit's radiance from the hashed
                         surface cache, queues a request for the missing or stale
                         cells (the relight pass fills them next frame) and falls
-                        back onto the previous frame's grid, and blends toward
-                        what the rays find (the miss term is the flat ambient of
-                        the sky). The world passes that feed the model
+                        back onto the previous frame's grid, and blends the
+                        rays into the map's texels (the miss term is the
+                        analytic sky). The irradiance the shading gathers is
+                        the SH L1 projection of the blended map (section
+                        6.4): the level-stacked E(n) = A + B*n textures (A
+                        the mean,
+                        B the linear direction term, the A texture's alpha the
+                        convergence age) carry A = 1/4 * sum(w * L) and
+                        B = 1/2 * sum(w * L * D) over the map's texels, the w
+                        the texels' octahedral solid angles. The world
+                        passes that feed the model
                         (Gi_RecordWorld): the box clear (GiSdfClear.comp)
                         resets the newly exposed slabs of a scrolled clip and the
                         invalidated boxes, the G-buffer feed (GiFeed.comp) marks
@@ -115,6 +124,7 @@
 #define GI_ALBEDO_CLIPS_GPU 2 // the albedo scene clipmap's levels (the SDF ladder's finest two)
 #define GI_CACHE_ENTRIES_GPU 262144 // the surface cache's fixed power-of-two capacity (the atomics mask into it)
 #define GI_CACHE_REQUESTS_MAX 8192 // the request queue's entries per frame slot
+#define GI_MAP_WIDTH 8 // the radiance grid's octahedral map resolution per axis (the design's 8x8, R11G11B10F)
 
 typedef struct GiParams
 {
@@ -171,14 +181,14 @@ void Gi_InvalidateBox(const F32 Min[3], const F32 Max[3]);
 /* Invalidate everything (a teleport or a level change): every clip refills. */
 void Gi_InvalidateAll();
 
-// The GPU side (the irradiance probe clipmap of the design document's
-// radiance/irradiance grid: sections 5.1, 6.4 - every probe blends toward the
-// lit world by gathering stochastic screen samples and relighting each one
-// with the diffuse feed of section 6.3 - its own emission plus its albedo
-// times the sun with its shadow, the local light pages, the punctual lights
-// of its cluster and the previous frame's grid, so bounces accumulate over
-// frames; the shading passes read the directional E(n) = A + B*n irradiance
-// blended trilinearly over the probes of the covering level)
+// The GPU side (the radiance/irradiance probe clipmap of the design
+// document's grid: sections 5.1, 6.4 - every probe blends a per-texel
+// octahedral radiance map toward the lit world, a traced hit reading the lit
+// surface cache (a missing or stale cell queues a request and leans on the
+// previous frame's grid, so bounces accumulate over frames), and the
+// E(n) = A + B*n irradiance the shading passes gather trilinearly is the
+// SH L1 projection of the blended map - the design's "irradiance grid
+// derived from radiance")
 
 /* The per-frame GPU uniform of the world and probe passes. Keep in sync with
  * the GiData block of GiSdfClear.comp, GiSdfRelax.comp, GiFeed.comp,
@@ -197,7 +207,9 @@ typedef struct GiGpuUniform
 } GiGpuUniform;
 
 /* One update pass: the frame's images and buffers the pass's relight reads.
- * The renderer fills and records it between its lighting and its resolve. */
+ * The renderer fills and records it between its lighting and its resolve (or
+ * onto the async compute queue's batch, when the adapter exposes a compute-only
+ * family). */
 typedef struct GiGpuFrame
 {
         VkImageView SunShadowView; // the sun shadow cascade array, comparison sampled (the relight's sun term)
@@ -207,6 +219,7 @@ typedef struct GiGpuFrame
         VkBuffer ClusterLights; // the frame's cluster light lists (the relight looks each sample's cluster up)
         VkImageView AlbedoView; // SHADER_READ_ONLY
         VkImageView NormalView; // SHADER_READ_ONLY
+        VkImageView VelocityView; // SHADER_READ_ONLY: the M0 motion vector target, z the dynamic-pixel flag the feed skips (the design's 6.7)
         VkImageView DepthView; // SHADER_READ_ONLY
         VkImageView EmissiveView; // SHADER_READ_ONLY: the relight's own emission term
         F32 PunctualPeak[3]; // the lights' peak diffuse radiance (color * intensity * 4 / pi per channel): the feed clamp's punctual bound
@@ -214,6 +227,7 @@ typedef struct GiGpuFrame
         U32 Height;
         U32 FrameSlot; // the renderer's frame slot (the idle per-slot set is rewritten)
         VkDescriptorSet FrameSet; // set 0: the renderer's frame uniform and the local shadow page table
+        Bool Async; // the batch records onto the async compute queue (the pass barriers scope the compute stages alone, the timeline semaphore carries the cross-queue hand-offs)
 } GiGpuFrame;
 
 /* Record the world passes of the frame (the box clear, the G-buffer feed,
@@ -242,6 +256,15 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame);
  * Gi_RecordWorld and Gi_RecordUpdate write it from the GiGpuFrame after
  * this call. */
 void Gi_WriteProbeUniform(GiGpuUniform* Out);
+
+/* The probe grid bindings for the shading gathers of the frame being
+ * recorded: the last update's pair while the GI records inline (the update
+ * follows the gathers in the same command stream), the pair one update back
+ * while the GI batch runs async beside the frame's tail (its update rewrites
+ * the fresh pair while the gathers still read the previous one - the probe
+ * textures ping-pong per update). Returns false when the module is off: the
+ * caller binds its own neutral fallbacks instead. */
+Bool Gi_GetGatherViews(Bool Async, VkImageView OutViews[2]);
 
 /* The probe grid bindings for the shading passes (two 3D image views of the
  * level-stacked probe textures, sampled through the renderer's point
@@ -280,6 +303,7 @@ typedef struct GiSettings
         F32 TraceDistance; // the coarsest clip's coverage radius, scaled by the quality
         U32 FilterPasses; // the edge-aware filter pass count, 1..3
         U32 RelaxPasses; // the SDF relaxation sweeps per rotating level, 3..8 by the quality
+        U32 UpdateLevels; // the probe levels updated per frame, 2 above three quarters quality (faster bounce convergence), else 1
 } GiSettings;
 
 void Gi_GetSettings(GiSettings* Out);

@@ -1,7 +1,12 @@
 #version 450
 
 // G-buffer fragment stage: albedo + metallic, view-space normal + roughness,
-// and the emission color (HDR, for the lighting pass to add after the lights).
+// the emission color (HDR, for the lighting pass to add after the lights) and
+// the M0 motion vector of the draw's raster (the vertex stage's unjittered
+// reprojection through the previous frame's view-projection and the draw's
+// previous transform, alpha the dynamic-pixel flag: a draw whose transform
+// changed - the GI feed never writes those into the static world model, the
+// temporal resolve trusts their history less).
 // The COLOR_0 vertex color (white without the attribute) multiplies the push
 // constant base color, like the glTF base color formula
 // baseColor = baseColorFactor * baseColorTexture * COLOR_0.
@@ -38,10 +43,12 @@ layout(location = 2) in vec4 InColor; // glTF COLOR_0, white without the attribu
 #ifdef SHADER_TEXTURES
 layout(location = 3) in vec3 InViewPosition;
 #endif
+layout(location = 4) in vec3 InVelocity; // xy the motion vector, z the dynamic-pixel flag
 
 layout(location = 0) out vec4 OutAlbedo; // rgb albedo, a metallic
 layout(location = 1) out vec4 OutNormalRoughness; // xyz normal, w roughness
 layout(location = 2) out vec4 OutEmissive; // rgb emission color * strength, a unused
+layout(location = 3) out vec4 OutVelocity; // xy the motion vector (uv per frame), z the dynamic-pixel flag
 
 // The Mapping node's uv transform of one texture slot (KHR_texture_transform,
 // Blender's Mapping node: Offset / Rotation / Scale): two vec4s carry the
@@ -107,4 +114,5 @@ void main()
         OutAlbedo = vec4(BaseColor.rgb, Metallic);
         OutNormalRoughness = vec4(Normal, Roughness);
         OutEmissive = vec4(Emission * Push.Emissive.w, 1.0); // HDR: the strength may push it past 1 for the tone map
+        OutVelocity = vec4(InVelocity, 0.0);
 }

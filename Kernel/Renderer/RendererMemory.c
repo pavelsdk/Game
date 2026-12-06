@@ -25,7 +25,12 @@ Bool RendererMemory_CreateBuffer(RendererBuffer* Out, VkDeviceSize Size, VkBuffe
         BufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         BufferInfo.size = Size;
         BufferInfo.usage = Usage;
-        BufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        // concurrent over the graphics and the async compute family while one
+        // exists: the GI batch reads the frame's buffers from its own queue, and
+        // queue ownership would ping-pong them between the two every frame
+        BufferInfo.sharingMode = GlobalRenderer.SharingFamilyCount > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        BufferInfo.queueFamilyIndexCount = GlobalRenderer.SharingFamilyCount;
+        BufferInfo.pQueueFamilyIndices = GlobalRenderer.SharingFamilies;
         Result = Vk.CreateBuffer(GlobalRenderer.Device, &BufferInfo, NULL, &Out->Buffer);
         if (Result != VK_SUCCESS)
         {
@@ -128,7 +133,13 @@ static Bool RendererMemory_CreateImageEx(RendererImage* Out, U32 Width, U32 Heig
         ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         ImageInfo.usage = Usage;
-        ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        // concurrent over the graphics and the async compute family while one
+        // exists: the GI batch reads and writes the frame's images from its own
+        // queue, and queue ownership would ping-pong them between the two
+        // every frame
+        ImageInfo.sharingMode = GlobalRenderer.SharingFamilyCount > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        ImageInfo.queueFamilyIndexCount = GlobalRenderer.SharingFamilyCount;
+        ImageInfo.pQueueFamilyIndices = GlobalRenderer.SharingFamilies;
         ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         Result = Vk.CreateImage(GlobalRenderer.Device, &ImageInfo, NULL, &Out->Image);
         if (Result != VK_SUCCESS)
@@ -216,7 +227,13 @@ static Bool RendererMemory_CreateImageEx3D(RendererImage* Out, U32 Width, U32 He
         ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         ImageInfo.usage = Usage;
-        ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        // concurrent over the graphics and the async compute family while one
+        // exists: the GI batch reads and writes the frame's images from its own
+        // queue, and queue ownership would ping-pong them between the two
+        // every frame
+        ImageInfo.sharingMode = GlobalRenderer.SharingFamilyCount > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        ImageInfo.queueFamilyIndexCount = GlobalRenderer.SharingFamilyCount;
+        ImageInfo.pQueueFamilyIndices = GlobalRenderer.SharingFamilies;
         ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         Result = Vk.CreateImage(GlobalRenderer.Device, &ImageInfo, NULL, &Out->Image);
         if (Result != VK_SUCCESS)

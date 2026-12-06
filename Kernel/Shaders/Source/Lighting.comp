@@ -270,6 +270,25 @@ vec3 GiIrradiance(vec3 ViewPosition, vec3 Normal)
         return E / Weight * Gi.Gather.x;
 }
 
+// The analytic sky of the design's "sky as real light" (the same directional
+// sky PhosphorGI's probe misses read, so the visible sky and the sky light
+// never disagree): the ambient is the sky's cosine-weighted mean radiance,
+// the gradient leans the zenith bright (mean one under the cosine kernel),
+// a tight forward-scatter aureole rides the sun, and rays below the horizon
+// read the flat mean (the ground's average bounce). Keep in sync with
+// GiProbeUpdate.comp's sky term.
+
+vec3 SkyRadiance(vec3 Direction)
+{
+        if (Direction.y <= 0.0)
+        {
+                return Frame.Ambient.rgb; // below the horizon: the flat mean, not the underside of the sky model
+        }
+        vec3 ToSun = normalize(-(transpose(mat3(Frame.View)) * Frame.SunDirection.xyz)); // the uniform carries the travel direction, view space
+        vec3 Sky = Frame.Ambient.rgb * (0.7 + 0.45 * Direction.y);
+        return Sky + Frame.SunColor.rgb * 0.05 * pow(max(dot(Direction, ToSun), 0.0), 32.0);
+}
+
 void main()
 {
         ivec2 Pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -281,7 +300,14 @@ void main()
         float Depth = texelFetch(GDepth, Pixel, 0).r;
         if (Depth >= 1.0)
         {
-                imageStore(HdrImage, Pixel, vec4(0.01, 0.015, 0.02, 1.0)); // dark sky
+                // the visible sky: the analytic sky along the view ray, through
+                // the exposure exactly like a lit surface (a dark stand-in
+                // constant fought the GI's sky light)
+                vec2 SkyUv = (vec2(Pixel) + 0.5) / vec2(Size);
+                vec4 SkyClip = vec4(SkyUv * 2.0 - 1.0, Depth, 1.0);
+                vec4 SkyView = Frame.InvProj * SkyClip;
+                vec3 WorldDirection = normalize(transpose(mat3(Frame.View)) * (SkyView.xyz / SkyView.w));
+                imageStore(HdrImage, Pixel, vec4(SkyRadiance(WorldDirection) * Frame.Params.y, 1.0));
                 return;
         }
         vec2 Uv = (vec2(Pixel) + 0.5) / vec2(Size);
@@ -333,9 +359,16 @@ void main()
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        // glTF attenuation: (1 - (d/range)^4)^2 / d^2
-                        float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
-                        float Attenuation = Window * Window / (Distance * Distance);
+                        // the falloff window: full inside roughly the inner
+                        // eighth of the reach, a smootherstep ease to zero at the
+                        // reach itself (about 90 percent of 1/d^2 at the authored
+                        // meters, the fade spread across the whole outer reach -
+                        // the glTF quartic window saved its drop for the last
+                        // tenth of the range and drew a visible radius ring on
+                        // the walls of a dark interior)
+                        float Fade = clamp((Distance / PositionRadius.w - 0.12) / 0.88, 0.0, 1.0);
+                        float Window = 1.0 - Fade * Fade * Fade * (Fade * (Fade * 6.0 - 15.0) + 10.0);
+                        float Attenuation = Window / (Distance * Distance);
                         // the spot cone: the axis dot ramps over the penumbra between the
                         // outer and inner half-angle cosines (Blender's Spot Size and
                         // Blend); a point light keeps the neutral cone (SpotParams.y is 0,

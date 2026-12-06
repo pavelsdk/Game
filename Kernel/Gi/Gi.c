@@ -572,6 +572,11 @@ void Gi_GetSettings(GiSettings* Out)
                 GiClipVoxelSize(Params->SdfVoxelSize, GiClipClampLevel(Params->SdfClips - 1, Params->SdfClips))) * Params->Quality;
         Out->FilterPasses = 1 + (U32)(Params->Quality * 2.0f + 0.5f); // 1 at 0, 3 at 1
         Out->RelaxPasses = 3 + (U32)(Params->Quality * 5.0f + 0.5f); // 3 at 0, 8 at 1
+        // two levels per update above three quarters quality: the bounce chain
+        // rides the grid (a cell relit this frame feeds the next trace), so
+        // every level refreshes half as often - the bounces converge in half
+        // the frames; the async compute queue absorbs the doubled update
+        Out->UpdateLevels = Params->Quality >= 0.75f ? 2 : 1;
 }
 
 void Gi_GetStats(GiStats* Out)

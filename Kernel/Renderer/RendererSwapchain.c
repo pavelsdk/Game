@@ -283,6 +283,8 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage(&Output->Emissive, Output->Width, Output->Height, GlobalRenderer.EmissiveFormat,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                || !RendererMemory_CreateImage(&Output->Velocity, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) // the M0 motion vector + the dynamic-pixel flag
                 || !RendererMemory_CreateImage(&Output->Depth, Output->Width, Output->Height, GlobalRenderer.DepthFormat,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) // the view samples depth only; the barriers carry the stencil aspect too
                 || !RendererMemory_CreateImage(&Output->Hdr, Output->Width, Output->Height, GlobalRenderer.NormalFormat,
@@ -298,6 +300,7 @@ Bool RendererSwapchain_CreateTargets(RendererOutput* Output, VkSwapchainKHR OldS
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Albedo.Image, "g-buffer albedo + metallic");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Normal.Image, "g-buffer normal + roughness");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Emissive.Image, "g-buffer emission");
+        RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Velocity.Image, "g-buffer velocity + dynamic flag");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Depth.Image, "g-buffer depth");
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)Output->Hdr.Image, "hdr color");
 
@@ -455,6 +458,7 @@ void RendererSwapchain_DestroyTargets(RendererOutput* Output)
         RendererMemory_DestroyImage(&Output->Resolve[0]);
         RendererMemory_DestroyImage(&Output->Hdr);
         RendererMemory_DestroyImage(&Output->Depth);
+        RendererMemory_DestroyImage(&Output->Velocity);
         RendererMemory_DestroyImage(&Output->Emissive);
         RendererMemory_DestroyImage(&Output->Normal);
         RendererMemory_DestroyImage(&Output->Albedo);
@@ -557,9 +561,9 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         CommandInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         CommandInfo.commandPool = Output->CommandPool;
         CommandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        CommandInfo.commandBufferCount = Output->FrameSlotCount * 2;
+        CommandInfo.commandBufferCount = Output->FrameSlotCount * 3;
         {
-                VkCommandBuffer Buffers[RENDERER_MAX_FRAMES * 2];
+                VkCommandBuffer Buffers[RENDERER_MAX_FRAMES * 3];
 
                 if (Vk.AllocateCommandBuffers(GlobalRenderer.Device, &CommandInfo, Buffers) != VK_SUCCESS)
                 {
@@ -571,7 +575,42 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
                 for (I = 0; I < Output->FrameSlotCount; ++I)
                 {
                         Output->Frames[I].Command = Buffers[I];
-                        Output->Frames[I].CompositionCommand = Buffers[Output->FrameSlotCount + I];
+                        Output->Frames[I].Command2 = Buffers[Output->FrameSlotCount + I]; // the async path's second graphics batch (lighting, forward, resolve)
+                        Output->Frames[I].CompositionCommand = Buffers[Output->FrameSlotCount * 2 + I];
+                }
+        }
+
+        // the async GI batch's own pool and buffers: the compute family's, so
+        // the batch submits on the async queue (no compute-only family: the
+        // pool stays empty and the GI records inline on the graphics queue)
+        if (GlobalRenderer.AsyncFamily != (U32)-1)
+        {
+                memset(&PoolInfo, 0, sizeof(PoolInfo));
+                PoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+                PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+                PoolInfo.queueFamilyIndex = GlobalRenderer.AsyncFamily;
+                if (Vk.CreateCommandPool(GlobalRenderer.Device, &PoolInfo, NULL, &Output->GiCommandPool) != VK_SUCCESS)
+                {
+                        RendererOutput_Destroy(Output);
+                        return NULL;
+                }
+                memset(&CommandInfo, 0, sizeof(CommandInfo));
+                CommandInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                CommandInfo.commandPool = Output->GiCommandPool;
+                CommandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                CommandInfo.commandBufferCount = Output->FrameSlotCount;
+                {
+                        VkCommandBuffer Buffers[RENDERER_MAX_FRAMES];
+
+                        if (Vk.AllocateCommandBuffers(GlobalRenderer.Device, &CommandInfo, Buffers) != VK_SUCCESS)
+                        {
+                                RendererOutput_Destroy(Output);
+                                return NULL;
+                        }
+                        for (I = 0; I < Output->FrameSlotCount; ++I)
+                        {
+                                Output->Frames[I].GiCommand = Buffers[I];
+                        }
                 }
         }
 
@@ -586,12 +625,15 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
 
                 if (Vk.CreateSemaphore(GlobalRenderer.Device, &SemaphoreInfo, NULL, &Frame->AcquireSemaphore) != VK_SUCCESS
                         || Vk.CreateFence(GlobalRenderer.Device, &FenceInfo, NULL, &Frame->Fence) != VK_SUCCESS
+                        || Vk.CreateFence(GlobalRenderer.Device, &FenceInfo, NULL, &Frame->GiFence) != VK_SUCCESS // the async GI batch's completion, signaled from creation like the frame fence
                         || !RendererMemory_CreateBuffer(&Frame->FrameUniform, sizeof(RendererGpuFrame),
                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                         || !RendererMemory_CreateBuffer(&Frame->LightBuffer, (VkDeviceSize)RENDERER_MAX_LIGHTS * sizeof(RendererGpuLight),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                         || !RendererMemory_CreateBuffer(&Frame->LocalShadowBuffer, sizeof(RendererGpuLocalShadows),
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                        || !RendererMemory_CreateBuffer(&Frame->DrawTransforms, (VkDeviceSize)RENDERER_MAX_DRAWS * sizeof(F32) * 20,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) // five vec4s per draw: the previous model matrix and the dynamic flag
                 {
                         RendererOutput_Destroy(Output);
                         return NULL;
@@ -623,8 +665,9 @@ RendererOutput* RendererOutput_Create(const RendererOutputParams* Params)
         }
 
         Output->Draws = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererDraw), MemoryTagRenderer);
+        Output->PrevDraws = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererDraw), MemoryTagRenderer); // the previous frame's list: the motion-vector pairing's history
         Output->ForwardDraws = ContainerArray_Create(GlobalRenderer.Gp, sizeof(RendererForwardDraw), MemoryTagRenderer);
-        if (Output->Draws == NULL || Output->ForwardDraws == NULL)
+        if (Output->Draws == NULL || Output->PrevDraws == NULL || Output->ForwardDraws == NULL)
         {
                 RendererOutput_Destroy(Output);
                 return NULL;
@@ -692,11 +735,23 @@ void RendererOutput_Destroy(RendererOutput* Output)
                 {
                         Vk.DestroyFence(GlobalRenderer.Device, Frame->Fence, NULL);
                 }
+                if (Frame->GiFence != VK_NULL_HANDLE)
+                {
+                        Vk.DestroyFence(GlobalRenderer.Device, Frame->GiFence, NULL);
+                }
+                RendererMemory_DestroyBuffer(&Frame->DrawTransforms);
                 RendererMemory_DestroyBuffer(&Frame->LightBuffer);
                 RendererMemory_DestroyBuffer(&Frame->LocalShadowBuffer);
                 RendererMemory_DestroyBuffer(&Frame->FrameUniform);
                 Frame->Command = VK_NULL_HANDLE; // owned by the pool
+                Frame->Command2 = VK_NULL_HANDLE;
                 Frame->CompositionCommand = VK_NULL_HANDLE;
+                Frame->GiCommand = VK_NULL_HANDLE;
+        }
+        if (Output->GiCommandPool != VK_NULL_HANDLE)
+        {
+                Vk.DestroyCommandPool(GlobalRenderer.Device, Output->GiCommandPool, NULL);
+                Output->GiCommandPool = VK_NULL_HANDLE;
         }
         if (Output->CommandPool != VK_NULL_HANDLE)
         {
@@ -704,6 +759,7 @@ void RendererOutput_Destroy(RendererOutput* Output)
         }
         RendererSwapchain_DestroySurface(Output);
         ContainerArray_Destroy(Output->ForwardDraws);
+        ContainerArray_Destroy(Output->PrevDraws);
         ContainerArray_Destroy(Output->Draws);
         // the idle device has retired every deferred deletion, whatever
         // output it was queued against

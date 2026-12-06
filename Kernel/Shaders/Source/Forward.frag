@@ -77,11 +77,13 @@ layout(std140, set = 0, binding = 1) uniform LocalShadowData // the page table o
         vec4 PageParams2[16]; // x: the texel angular scale (the normal offset), y: 1 spot / 0 point, z,w unused
 } Local;
 
+// the material set rides set 3: the shared vertex stage's draw-transform
+// buffer (the M0 motion vectors) owns set 2 of both pipelines that bind it
 #ifdef SHADER_TEXTURES
-layout(set = 2, binding = 0) uniform sampler2D AlbedoTexture;
-layout(set = 2, binding = 1) uniform sampler2D NormalTexture;
-layout(set = 2, binding = 2) uniform sampler2D MetallicRoughnessTexture;
-layout(set = 2, binding = 3) uniform sampler2D EmissiveTexture; // white (1,1,1) when the material has none
+layout(set = 3, binding = 0) uniform sampler2D AlbedoTexture;
+layout(set = 3, binding = 1) uniform sampler2D NormalTexture;
+layout(set = 3, binding = 2) uniform sampler2D MetallicRoughnessTexture;
+layout(set = 3, binding = 3) uniform sampler2D EmissiveTexture; // white (1,1,1) when the material has none
 #endif
 
 layout(push_constant) uniform PushData
@@ -393,9 +395,16 @@ void main()
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        // glTF attenuation: (1 - (d/range)^4)^2 / d^2
-                        float Window = clamp(1.0 - pow(Distance / PositionRadius.w, 4.0), 0.0, 1.0);
-                        float Attenuation = Window * Window / (Distance * Distance);
+                        // the falloff window: full inside roughly the inner
+                        // eighth of the reach, a smootherstep ease to zero at the
+                        // reach itself (about 90 percent of 1/d^2 at the authored
+                        // meters, the fade spread across the whole outer reach -
+                        // the glTF quartic window saved its drop for the last
+                        // tenth of the range and drew a visible radius ring on
+                        // the walls of a dark interior)
+                        float Fade = clamp((Distance / PositionRadius.w - 0.12) / 0.88, 0.0, 1.0);
+                        float Window = 1.0 - Fade * Fade * Fade * (Fade * (Fade * 6.0 - 15.0) + 10.0);
+                        float Attenuation = Window / (Distance * Distance);
                         // the spot cone: the axis dot ramps over the penumbra between the
                         // outer and inner half-angle cosines (Blender's Spot Size and
                         // Blend); a point light keeps the neutral cone (SpotParams.y is 0,

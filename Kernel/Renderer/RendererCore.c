@@ -137,6 +137,7 @@ static Bool RendererCore_PickPhysicalDevice()
         for (I = 0; I < Count; ++I)
         {
                 VkPhysicalDeviceProperties Properties;
+                VkPhysicalDeviceVulkan12Features Features12;
                 VkPhysicalDeviceVulkan13Features Features13;
                 VkPhysicalDeviceFeatures2 Features2;
                 VkQueueFamilyProperties Families[16];
@@ -155,8 +156,11 @@ static Bool RendererCore_PickPhysicalDevice()
                         RendererCore_RejectAdapter(Properties.deviceName, Reason);
                         continue;
                 }
+                memset(&Features12, 0, sizeof(Features12));
+                Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
                 memset(&Features13, 0, sizeof(Features13));
                 Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                Features13.pNext = &Features12;
                 memset(&Features2, 0, sizeof(Features2));
                 Features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
                 Features2.pNext = &Features13;
@@ -174,11 +178,20 @@ static Bool RendererCore_PickPhysicalDevice()
                         RendererCore_RejectAdapter(Properties.deviceName, "shaderDemoteToHelperInvocation not supported");
                         continue;
                 }
+                // the async GI split's timeline semaphores (core Vulkan 1.2):
+                // the per-frame hand-overs across the two queues
+                if (!Features12.timelineSemaphore)
+                {
+                        RendererCore_RejectAdapter(Properties.deviceName, "timelineSemaphore not supported");
+                        continue;
+                }
                 Vk.GetPhysicalDeviceQueueFamilyProperties(Devices[I], &FamilyCount, Families);
                 if (FamilyCount > UTILS_ARRAY_COUNT(Families))
                 {
                         FamilyCount = UTILS_ARRAY_COUNT(Families);
                 }
+                GlobalRenderer.AsyncFamily = (U32)-1;
+                GlobalRenderer.AsyncTimestampValidBits = 0;
                 for (F = 0; F < FamilyCount; ++F)
                 {
                         if ((Families[F].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)
@@ -196,6 +209,32 @@ static Bool RendererCore_PickPhysicalDevice()
                         RendererCore_RejectAdapter(Properties.deviceName, "no graphics + compute queue family that can present");
                         continue;
                 }
+                // the async compute family of the design document's section 10
+                // ("optional: a dedicated async compute queue"): a COMPUTE-only
+                // family the PhosphorGI batch runs on beside the graphics queue
+                // (a second graphics-capable family would stay in-order with the
+                // first and buy nothing; no such family: the GI records inline on
+                // the graphics queue, everything else is unchanged)
+                for (F = 0; F < FamilyCount; ++F)
+                {
+                        if (F != GlobalRenderer.QueueFamily
+                                && (Families[F].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0
+                                && (Families[F].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0
+                                && Families[F].queueCount > 0)
+                        {
+                                GlobalRenderer.AsyncFamily = F;
+                                GlobalRenderer.AsyncTimestampValidBits = Families[F].timestampValidBits; // 0: the GI batch's span reads 0
+                                break;
+                        }
+                }
+                // every buffer and image the module creates rides CONCURRENT over
+                // the graphics family and the async one (the GI batch reads the
+                // frame's G-buffer, shadow maps and light buffers from its own
+                // queue, and queue ownership would ping-pong them between the two
+                // every frame); alone the graphics family keeps the exclusive mode
+                GlobalRenderer.SharingFamilies[0] = GlobalRenderer.QueueFamily;
+                GlobalRenderer.SharingFamilies[1] = GlobalRenderer.AsyncFamily;
+                GlobalRenderer.SharingFamilyCount = GlobalRenderer.AsyncFamily == (U32)-1 ? 1 : 2;
                 Vk.GetPhysicalDeviceMemoryProperties(Devices[I], &GlobalRenderer.MemoryProperties);
                 for (M = 0; M < GlobalRenderer.MemoryProperties.memoryTypeCount; ++M)
                 {
@@ -214,12 +253,13 @@ static Bool RendererCore_PickPhysicalDevice()
                 GlobalRenderer.PhysicalDevice = Devices[I];
                 GlobalRenderer.TimestampsSupported = GlobalRenderer.TimestampValidBits != 0;
                 GlobalRenderer.TimestampPeriod = (F32)Properties.limits.timestampPeriod;
-                // the material push constant block is 240 bytes (model matrix,
-                // factors and the four Mapping node uv transforms): the
-                // Vulkan minimum of 128 does not carry it
-                if (Properties.limits.maxPushConstantsSize < 240)
+                // the material push constant block is 244 bytes (model matrix,
+                // factors, the four Mapping node uv transforms and the motion
+                // vectors' draw index): the Vulkan minimum of 128 does not carry
+                // it, and many adapters stop at 256
+                if (Properties.limits.maxPushConstantsSize < 244)
                 {
-                        RendererCore_RejectAdapter(Properties.deviceName, "supports fewer than 240 bytes of push constants");
+                        RendererCore_RejectAdapter(Properties.deviceName, "supports fewer than 244 bytes of push constants");
                         continue;
                 }
                 if (!RendererCore_FormatSupported(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
@@ -371,12 +411,15 @@ Bool Renderer_Initialize(const RendererParams* Params)
         const C8* DeviceExtensions[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
         VkInstanceCreateInfo InstanceInfo;
         VkDebugUtilsMessengerCreateInfoEXT DebugInfo;
+        VkPhysicalDeviceVulkan12Features Features12;
         VkPhysicalDeviceVulkan13Features Features13;
-        VkDeviceQueueCreateInfo QueueInfo;
+        VkDeviceQueueCreateInfo QueueInfos[2];
         VkDeviceCreateInfo DeviceInfo;
         VkCommandPoolCreateInfo PoolInfo;
         VkCommandBufferAllocateInfo CommandInfo;
         VkFenceCreateInfo FenceInfo;
+        VkSemaphoreCreateInfo SemaphoreInfo;
+        VkSemaphoreTypeCreateInfo TimelineInfo;
         RendererBuffer Staging;
         VkCommandPool UploadPool;
         VkCommandBuffer UploadCommand;
@@ -387,7 +430,8 @@ Bool Renderer_Initialize(const RendererParams* Params)
         VkPipelineCacheCreateInfo CacheInfo;
         VkPipelineCache PipelineCache = VK_NULL_HANDLE;
         VkResult Result;
-        F32 QueuePriority = 1.0f;
+        F32 QueuePriorities[2] = { 1.0f, 1.0f };
+        U32 QueueInfoCount = 1;
         USize CacheBlobSize = 0;
         void* CacheBlob = NULL;
         U32 Heap;
@@ -501,18 +545,34 @@ Bool Renderer_Initialize(const RendererParams* Params)
                 return false;
         }
 
-        memset(&QueueInfo, 0, sizeof(QueueInfo));
-        QueueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        QueueInfo.queueFamilyIndex = GlobalRenderer.QueueFamily;
-        QueueInfo.queueCount = 1;
-        QueueInfo.pQueuePriorities = &QueuePriority;
+        memset(&QueueInfos[0], 0, sizeof(QueueInfos[0]));
+        QueueInfos[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        QueueInfos[0].queueFamilyIndex = GlobalRenderer.QueueFamily;
+        QueueInfos[0].queueCount = 1;
+        QueueInfos[0].pQueuePriorities = &QueuePriorities[0];
+        if (GlobalRenderer.AsyncFamily != (U32)-1)
+        {
+                // the async compute queue of the GI batch: a separate family, so
+                // the two queues overlap instead of staying in submission order
+                memset(&QueueInfos[1], 0, sizeof(QueueInfos[1]));
+                QueueInfos[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+                QueueInfos[1].queueFamilyIndex = GlobalRenderer.AsyncFamily;
+                QueueInfos[1].queueCount = 1;
+                QueueInfos[1].pQueuePriorities = &QueuePriorities[1];
+                QueueInfoCount = 2;
+        }
 
         // dynamic rendering and synchronization2 are used by every pass;
         // shaderDemoteToHelperInvocation is required by the alpha tested
         // G-buffer variants (discard compiles to OpDemoteToHelperInvocation
-        // with a Vulkan 1.3 target on current glslc versions)
+        // with a Vulkan 1.3 target on current glslc versions); the timeline
+        // semaphore of the async GI batch is a core Vulkan 1.2 feature
+        memset(&Features12, 0, sizeof(Features12));
+        Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        Features12.timelineSemaphore = VK_TRUE;
         memset(&Features13, 0, sizeof(Features13));
         Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        Features13.pNext = &Features12;
         Features13.dynamicRendering = VK_TRUE;
         Features13.synchronization2 = VK_TRUE;
         Features13.shaderDemoteToHelperInvocation = VK_TRUE;
@@ -520,8 +580,8 @@ Bool Renderer_Initialize(const RendererParams* Params)
         memset(&DeviceInfo, 0, sizeof(DeviceInfo));
         DeviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         DeviceInfo.pNext = &Features13;
-        DeviceInfo.queueCreateInfoCount = 1;
-        DeviceInfo.pQueueCreateInfos = &QueueInfo;
+        DeviceInfo.queueCreateInfoCount = QueueInfoCount;
+        DeviceInfo.pQueueCreateInfos = QueueInfos;
         DeviceInfo.enabledExtensionCount = 1;
         DeviceInfo.ppEnabledExtensionNames = DeviceExtensions;
 
@@ -543,6 +603,34 @@ Bool Renderer_Initialize(const RendererParams* Params)
         }
         Vk.GetDeviceQueue(Device, GlobalRenderer.QueueFamily, 0, &Queue);
         GlobalRenderer.Queue = Queue;
+        if (GlobalRenderer.AsyncFamily != (U32)-1)
+        {
+                Vk.GetDeviceQueue(Device, GlobalRenderer.AsyncFamily, 0, &GlobalRenderer.AsyncQueue);
+        }
+
+        // the two timeline semaphores of the async GI split (core Vulkan
+        // 1.2): the frame timeline the graphics submissions signal (the head
+        // where the world passes may start, the tail where the next frame's GI
+        // batch's probes are free) and the GI timeline the compute batch
+        // signals when the probes are ready for the next frame's shading. Two
+        // queues, two semaphores: the frame's tail and the GI batch run
+        // concurrent, and a timeline's signal values must strictly increase
+        // in execution order, so each queue owns one
+        memset(&TimelineInfo, 0, sizeof(TimelineInfo));
+        TimelineInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        TimelineInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        TimelineInfo.initialValue = 0;
+        memset(&SemaphoreInfo, 0, sizeof(SemaphoreInfo));
+        SemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        SemaphoreInfo.pNext = &TimelineInfo;
+        if (Vk.CreateSemaphore(Device, &SemaphoreInfo, NULL, &GlobalRenderer.FrameTimeline) != VK_SUCCESS
+                || Vk.CreateSemaphore(Device, &SemaphoreInfo, NULL, &GlobalRenderer.GiTimeline) != VK_SUCCESS)
+        {
+                RendererCore_SetError("vkCreateSemaphore (the frame and GI timelines) failed");
+                RendererCore_FailInitialize(Instance, Device, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+                return false;
+        }
+        GlobalRenderer.TimelineNext = 1;
 
         GlobalRenderer.Adapter.DedicatedVideoBytes = 0;
         for (Heap = 0; Heap < GlobalRenderer.MemoryProperties.memoryHeapCount; ++Heap)
@@ -778,6 +866,8 @@ void Renderer_Shutdown()
                 }
         }
         Vk.DestroyPipelineCache(GlobalRenderer.Device, GlobalRenderer.PipelineCache, NULL);
+        Vk.DestroySemaphore(GlobalRenderer.Device, GlobalRenderer.GiTimeline, NULL);
+        Vk.DestroySemaphore(GlobalRenderer.Device, GlobalRenderer.FrameTimeline, NULL);
         Vk.DestroyBuffer(GlobalRenderer.Device, GlobalRenderer.UploadStagingBuffer, NULL);
         Vk.FreeMemory(GlobalRenderer.Device, GlobalRenderer.UploadStagingMemory, NULL);
         Vk.DestroyFence(GlobalRenderer.Device, GlobalRenderer.UploadFence, NULL);

@@ -428,3 +428,86 @@ The foundation landed in the Kernel as the Gi module (`Kernel/Gi`):
   earliest read (the first update's clear still defines the content, the
   gathers before it read the empty texture and fall back to the flat
   ambient).
+- The M0 prerequisite of motion vectors landed (the last one standing after
+  the pixel-list relight and the history textures): every draw's vertex stage
+  reprojects its vertices unjittered through the previous frame's
+  unjittered view-projection and the draw's previous transform (a per-frame
+  mapped buffer of previous model matrices, indexed by a push-constant draw
+  index; the renderer pairs the frame's draw list with the last one's index
+  by index - the scene's stable draw order - a changed transform rides its
+  true motion, a missing history stands still), writing a velocity target
+  beside the G-buffer. The temporal resolve reprojects through it instead of
+  its own depth reprojection (camera motion and moving geometry both exact
+  now, where the old reprojection ghosted anything that moved), and the
+  velocity's third channel carries the dynamic-pixel flag of section 6.7: a
+  draw whose transform changed flags its pixels, the resolve halves its
+  history feedback for them (the neighborhood clamp alone left trails), and
+  the feed pass never writes a flagged pixel into the static world model -
+  the SDF mark, the albedo scene and the surface cache receive only static
+  surfaces, exactly as the section asks (a moving surface would smear the
+  SDF along its motion and light its cell from a place it already left).
+- The sky landed as real light (section 6.4's "a miss samples the sky"): the
+  miss term is an analytic directional sky - a zenith-weighted gradient
+  around the ambient's mean radiance (mean one under the cosine kernel, so
+  the all-miss case still reproduces the flat ambient's mean irradiance the
+  gathers fall back to) plus a tight forward-scatter aureole around the sun,
+  rays below the horizon reading the flat mean (the ground's average
+  bounce). The lighting pass renders the same sky as the background (the
+  old dark stand-in fought the GI's sky light), so the visible sky and the
+  sky light never disagree. The relights of the surface cache no longer add
+  the flat ambient on top of the grid's indirect term (the grid's miss term
+  already carries the sky, so the flat ambient double-counted it into every
+  cell and lent the bounce chain a small gain per relay).
+- The async compute of sections 7 and 10 landed (the M5 milestone's async
+  half): the adapter's compute-only family, when it exposes one, runs the
+  whole world batch as its own submission on a dedicated queue. The graphics
+  frame splits after the light binning (everything the batch reads is done
+  there), the batch waits the head's completion and the previous graphics
+  tail, and the lighting, the forward pass and the resolve run beside it -
+  the frame's critical path drops the GI's span instead of carrying it
+  inline. One timeline semaphore orders the three hand-offs (three
+  increasing values per frame), the frame's buffers and images are created
+  CONCURRENT over both families (queue ownership would ping-pong them every
+  frame), and the probe textures ping-pong per update so the batch rewrites
+  one pair while the next frame's gathers still read the other - a slot's
+  async batch gets its own fence the frame entry waits beside the main one.
+  Without a compute-only family (most NVIDIA adapters expose none) the
+  batch records inline exactly as before, nothing else changes.
+- The probe update runs two rotating levels per frame above three quarters
+  quality (the design's "one level per frame" halving its refresh period):
+  the bounce chain rides the grid - a cell relit this frame feeds the next
+  frame's trace - so every level refreshes half as often and the bounces
+  converge in half the frames; the async queue absorbs the doubled update.
+  The two dispatches write disjoint level slabs of the stacked probe
+  textures, so they run back to back without a barrier between them.
+- The radiance grid of sections 5.1 and 6.4 landed as its own storage: every
+  probe owns an 8x8 octahedral radiance map in R11G11B10F (the
+  level-stacked 3D texture packs a probe's map as a block, one ping-pong
+  pair beside the A/B terms, about 24 MiB per parity at 32^3 probes and
+  three levels), the map's fold the same octahedral mapping the
+  PhosphorShadows point pages use. The update pass traces the design's
+  per-texel rays: the quality's ray count covers a strided subset of the 64
+  texels rotating with the frame's seed (every texel refreshes within
+  ceil(64 / rays) updates), each ray jittered within its texel's square,
+  and the traced radiance blends into its texel with the probe's age-based
+  alpha - a texel without a ray this update keeps its value, so the
+  directional history itself is the convergence. The irradiance grid
+  became the SH L1 projection of the blended map, exactly the way 6.4 asks
+  ("project each probe to SH L1 so pixels and dynamic objects can use
+  cheap trilinear sampling"): A = 1/4 * sum(w * L) and B = 1/2 * sum(w *
+  L * D) over the map's texels, the w the texels' solid angles - the
+  octahedral parameterization is not equal-area (the diagonal directions
+  weigh up to about 3.4 times the axis ones), the exact Jacobian 1/|p|^3
+  at the texel centres, normalized so the 64 weights sum to 4 pi. The
+  projection is exact for constant and linear radiance over the sphere
+  (the earlier direct fit's Funk-Hecke moments in quadrature form); the
+  gathers read the A/B terms unchanged (the flat-ambient fallback and the
+  age fade-in stay), the traced hits' interim estimate still reads the
+  grid's irradiance shaded like the mid-grey Lambertian, and the map's
+  texels clamp to the same plausible radiance bound the feed and the
+  relight apply (the A/B tolerance clamps stay as they were). The
+  format's storage support is the one capability GiGpu queries at
+  creation (section 10's list): a miss keeps the module's GPU side off
+  through the creation-failure path, the frame then runs on the flat
+  ambient. The map is what section 6.5's screen probes will trace into as
+  their distance-limit fallback when they land.

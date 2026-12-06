@@ -228,7 +228,8 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         VkDescriptorSetLayoutBinding FrameBindings[2];
         VkDescriptorSetLayoutBinding ComputeBindings[13];
         VkDescriptorSetLayoutBinding ForwardBindings[8];
-        VkDescriptorSetLayoutBinding TaaBindings[4];
+        VkDescriptorSetLayoutBinding TaaBindings[5];
+        VkDescriptorSetLayoutBinding DrawBindings[1];
         VkDescriptorSetLayoutBinding CompositionBindings[1];
         VkDescriptorSetLayoutCreateInfo Info;
 
@@ -350,14 +351,16 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         TaaBindings[1].binding = 1; // the previous resolve (the history)
         TaaBindings[2].binding = 2; // depth
         TaaBindings[3].binding = 3; // the resolve storage image
+        TaaBindings[4].binding = 4; // the M0 motion vector + the dynamic-pixel flag
         TaaBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         TaaBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         TaaBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         TaaBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        TaaBindings[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         {
                 U32 I;
 
-                for (I = 0; I < 4; ++I)
+                for (I = 0; I < 5; ++I)
                 {
                         TaaBindings[I].descriptorCount = 1;
                         TaaBindings[I].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -365,13 +368,38 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         }
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        Info.bindingCount = 4;
+        Info.bindingCount = 5;
         Info.pBindings = TaaBindings;
         if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->TaaSetLayout) != VK_SUCCESS)
         {
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ForwardSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
+                Output->ForwardSetLayout = VK_NULL_HANDLE;
+                Output->ComputeSetLayout = VK_NULL_HANDLE;
+                Output->FrameSetLayout = VK_NULL_HANDLE;
+                return false;
+        }
+
+        // set 2 of the G-buffer and forward pipelines: the per-draw previous
+        // model transforms (the M0 motion vectors) - a storage buffer the
+        // shared G-buffer vertex stage reads
+        memset(DrawBindings, 0, sizeof(DrawBindings));
+        DrawBindings[0].binding = 0;
+        DrawBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        DrawBindings[0].descriptorCount = 1;
+        DrawBindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        memset(&Info, 0, sizeof(Info));
+        Info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        Info.bindingCount = 1;
+        Info.pBindings = DrawBindings;
+        if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->DrawSetLayout) != VK_SUCCESS)
+        {
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->TaaSetLayout, NULL);
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ForwardSetLayout, NULL);
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
+                Output->TaaSetLayout = VK_NULL_HANDLE;
                 Output->ForwardSetLayout = VK_NULL_HANDLE;
                 Output->ComputeSetLayout = VK_NULL_HANDLE;
                 Output->FrameSetLayout = VK_NULL_HANDLE;
@@ -389,10 +417,12 @@ static Bool RendererPipeline_CreateSetLayouts(RendererOutput* Output)
         Info.pBindings = CompositionBindings;
         if (Vk.CreateDescriptorSetLayout(GlobalRenderer.Device, &Info, NULL, &Output->CompositionSetLayout) != VK_SUCCESS)
         {
+                Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->DrawSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->TaaSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ForwardSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
                 Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
+                Output->DrawSetLayout = VK_NULL_HANDLE;
                 Output->TaaSetLayout = VK_NULL_HANDLE;
                 Output->ForwardSetLayout = VK_NULL_HANDLE;
                 Output->ComputeSetLayout = VK_NULL_HANDLE;
@@ -409,24 +439,26 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
 {
         VkDescriptorPoolSize Sizes[4];
         VkDescriptorPoolCreateInfo PoolInfo;
-        VkDescriptorSetLayout Layouts[RENDERER_MAX_FRAMES * 3 + 4];
+        VkDescriptorSetLayout Layouts[RENDERER_MAX_FRAMES * 4 + 4];
         VkDescriptorSetAllocateInfo AllocInfo;
         VkWriteDescriptorSet Writes[2];
         VkDescriptorBufferInfo BufferInfos[2];
+        VkWriteDescriptorSet DrawWrite;
+        VkDescriptorBufferInfo DrawInfo;
         U32 I;
         U32 SetCount;
 
-        // FrameSlotCount frame, compute and forward sets, two TAA sets (one
-        // per resolve parity) and two composition sets (one per resolve
+        // FrameSlotCount frame, compute, forward and draw sets, two TAA sets
+        // (one per resolve parity) and two composition sets (one per resolve
         // parity)
-        SetCount = Output->FrameSlotCount * 3 + 4;
+        SetCount = Output->FrameSlotCount * 4 + 4;
         memset(Sizes, 0, sizeof(Sizes));
         Sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         Sizes[0].descriptorCount = Output->FrameSlotCount * 4; // the frame uniform, the local shadow page table of the frame sets, the Gi frame data of the compute sets and of the forward sets
         Sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        Sizes[1].descriptorCount = Output->FrameSlotCount * 12 + 8; // compute: 8 each (albedo, normal, depth, emission, shadows, the local page atlas, two GI probe grids), forward: 4 each (shadows, the local page atlas, two GI probe grids), the two TAA parities: 3 each, the two composition parities: 1 each
+        Sizes[1].descriptorCount = Output->FrameSlotCount * 12 + 10; // compute: 8 each (albedo, normal, depth, emission, shadows, the local page atlas, two GI probe grids), forward: 4 each (shadows, the local page atlas, two GI probe grids), the two TAA parities: 4 each, the two composition parities: 1 each
         Sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        Sizes[2].descriptorCount = Output->FrameSlotCount * 6; // compute: lights, clusters, the PhosphorShadows visibility masks; forward: lights, clusters, the masks again
+        Sizes[2].descriptorCount = Output->FrameSlotCount * 7; // compute: lights, clusters, the PhosphorShadows visibility masks; forward: lights, clusters, the masks again; the draw sets: the per-draw previous transforms
         Sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         Sizes[3].descriptorCount = Output->FrameSlotCount + 2; // compute HDR + TAA resolve
         memset(&PoolInfo, 0, sizeof(PoolInfo));
@@ -445,7 +477,8 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
                 Layouts[I] = (I < Output->FrameSlotCount) ? Output->FrameSetLayout
                         : (I < Output->FrameSlotCount * 2) ? Output->ComputeSetLayout
                         : (I < Output->FrameSlotCount * 3) ? Output->ForwardSetLayout
-                        : (I < Output->FrameSlotCount * 3 + 2) ? Output->TaaSetLayout : Output->CompositionSetLayout;
+                        : (I < Output->FrameSlotCount * 4) ? Output->DrawSetLayout
+                        : (I < Output->FrameSlotCount * 4 + 2) ? Output->TaaSetLayout : Output->CompositionSetLayout;
         }
         memset(&AllocInfo, 0, sizeof(AllocInfo));
         AllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -453,7 +486,7 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
         AllocInfo.descriptorSetCount = SetCount;
         AllocInfo.pSetLayouts = Layouts;
         {
-                VkDescriptorSet Sets[RENDERER_MAX_FRAMES * 3 + 4];
+                VkDescriptorSet Sets[RENDERER_MAX_FRAMES * 4 + 4];
 
                 if (Vk.AllocateDescriptorSets(GlobalRenderer.Device, &AllocInfo, Sets) != VK_SUCCESS)
                 {
@@ -466,11 +499,12 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
                         Output->Frames[I].FrameSet = Sets[I];
                         Output->ComputeSets[I] = Sets[Output->FrameSlotCount + I];
                         Output->ForwardSets[I] = Sets[Output->FrameSlotCount * 2 + I];
+                        Output->DrawSets[I] = Sets[Output->FrameSlotCount * 3 + I];
                 }
-                Output->TaaSets[0] = Sets[Output->FrameSlotCount * 3];
-                Output->TaaSets[1] = Sets[Output->FrameSlotCount * 3 + 1];
-                Output->CompositionSets[0] = Sets[Output->FrameSlotCount * 3 + 2];
-                Output->CompositionSets[1] = Sets[Output->FrameSlotCount * 3 + 3];
+                Output->TaaSets[0] = Sets[Output->FrameSlotCount * 4];
+                Output->TaaSets[1] = Sets[Output->FrameSlotCount * 4 + 1];
+                Output->CompositionSets[0] = Sets[Output->FrameSlotCount * 4 + 2];
+                Output->CompositionSets[1] = Sets[Output->FrameSlotCount * 4 + 3];
         }
 
         // Frame uniform sets (one per frame in flight, size independent):
@@ -498,6 +532,23 @@ static Bool RendererPipeline_CreateDescriptorSets(RendererOutput* Output)
                 Writes[0].dstSet = Output->Frames[I].FrameSet;
                 Writes[1].dstSet = Output->Frames[I].FrameSet;
                 Vk.UpdateDescriptorSets(GlobalRenderer.Device, 2, Writes, 0, NULL);
+        }
+
+        // the draw sets (one per frame in flight, size independent): the
+        // per-draw previous model transforms the M0 motion vectors read
+        memset(&DrawWrite, 0, sizeof(DrawWrite));
+        DrawWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        DrawWrite.dstBinding = 0;
+        DrawWrite.descriptorCount = 1;
+        DrawWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        DrawWrite.pBufferInfo = &DrawInfo;
+        for (I = 0; I < Output->FrameSlotCount; ++I)
+        {
+                DrawInfo.buffer = Output->Frames[I].DrawTransforms.Buffer;
+                DrawInfo.offset = 0;
+                DrawInfo.range = VK_WHOLE_SIZE;
+                DrawWrite.dstSet = Output->DrawSets[I];
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 1, &DrawWrite, 0, NULL);
         }
         return true;
 }
@@ -702,8 +753,8 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
         // and reads Resolve[1 - P] as the history
         for (P = 0; P < 2; ++P)
         {
-                VkDescriptorImageInfo TaaInfos[4];
-                VkWriteDescriptorSet TaaWrites[4];
+                VkDescriptorImageInfo TaaInfos[5];
+                VkWriteDescriptorSet TaaWrites[5];
 
                 memset(TaaInfos, 0, sizeof(TaaInfos));
                 TaaInfos[0].sampler = Output->PointSampler;
@@ -717,17 +768,20 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
                 TaaInfos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 TaaInfos[3].imageView = Output->Resolve[P].View;
                 TaaInfos[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                TaaInfos[4].sampler = Output->PointSampler;
+                TaaInfos[4].imageView = Output->Velocity.View; // the M0 motion vector + the dynamic-pixel flag
+                TaaInfos[4].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 memset(TaaWrites, 0, sizeof(TaaWrites));
-                for (I = 0; I < 4; ++I)
+                for (I = 0; I < 5; ++I)
                 {
                         TaaWrites[I].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                         TaaWrites[I].dstSet = Output->TaaSets[P];
                         TaaWrites[I].dstBinding = I;
                         TaaWrites[I].descriptorCount = 1;
-                        TaaWrites[I].descriptorType = (I < 3) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                        TaaWrites[I].descriptorType = (I < 3 || I == 4) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                         TaaWrites[I].pImageInfo = &TaaInfos[I];
                 }
-                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 4, TaaWrites, 0, NULL);
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 5, TaaWrites, 0, NULL);
         }
 
         // Composition sets (one per resolve parity: each samples the image
@@ -757,23 +811,24 @@ void RendererPipeline_UpdateDescriptors(RendererOutput* Output)
 static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
 {
         VkPushConstantRange PushRanges[2];
-        VkDescriptorSetLayout GBufferSets[2];
+        VkDescriptorSetLayout GBufferSets[3];
         VkDescriptorSetLayout LightingSets[2];
         VkDescriptorSetLayout TaaSets[2];
         VkPipelineLayoutCreateInfo Info;
 
-        // both stages declare the whole 240 byte block, so one range must cover
+        // both stages declare the whole 244 byte block, so one range must cover
         // it for both; vkCmdPushConstants must then update the full block with
         // both stage flags (VUID-vkCmdPushConstants-offset-01796)
         memset(PushRanges, 0, sizeof(PushRanges));
         PushRanges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         PushRanges[0].offset = 0;
-        PushRanges[0].size = sizeof(F32) * 60; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms
+        PushRanges[0].size = sizeof(F32) * 61; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms and the motion vectors' draw index
         GBufferSets[0] = Output->FrameSetLayout;
         GBufferSets[1] = GlobalRenderer.MaterialSetLayout; // set 1: the four material textures, output independent
+        GBufferSets[2] = Output->DrawSetLayout; // set 2: the per-draw previous transforms (the M0 motion vectors)
         memset(&Info, 0, sizeof(Info));
         Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        Info.setLayoutCount = 2;
+        Info.setLayoutCount = 3;
         Info.pSetLayouts = GBufferSets;
         Info.pushConstantRangeCount = 1;
         Info.pPushConstantRanges = PushRanges;
@@ -853,21 +908,23 @@ static Bool RendererPipeline_CreatePipelineLayouts(RendererOutput* Output)
                 }
         }
 
-        // the forward pass: the frame uniform, the light data and the mesh's
-        // material set (set 2, the same module layout the G-buffer pipelines
-        // bind as set 1)
+        // the forward pass: the frame uniform, the light data, the per-draw
+        // previous transforms (set 2, the same M0 motion-vector set the G-buffer
+        // pipelines bind - the shared G-buffer vertex stage reads it) and the
+        // mesh's material set (set 3)
         {
-                VkDescriptorSetLayout ForwardSets[3];
+                VkDescriptorSetLayout ForwardSets[4];
 
                 ForwardSets[0] = Output->FrameSetLayout;
                 ForwardSets[1] = Output->ForwardSetLayout;
-                ForwardSets[2] = GlobalRenderer.MaterialSetLayout;
+                ForwardSets[2] = Output->DrawSetLayout;
+                ForwardSets[3] = GlobalRenderer.MaterialSetLayout;
                 memset(&Info, 0, sizeof(Info));
                 Info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-                Info.setLayoutCount = 3;
+                Info.setLayoutCount = 4;
                 Info.pSetLayouts = ForwardSets;
                 Info.pushConstantRangeCount = 1;
-                Info.pPushConstantRanges = PushRanges; // the same 112 byte block the G-buffer pipelines use
+                Info.pPushConstantRanges = PushRanges; // the same material block the G-buffer pipelines use, the motion vectors' draw index included
                 if (Vk.CreatePipelineLayout(GlobalRenderer.Device, &Info, NULL, &Output->ForwardPipelineLayout) != VK_SUCCESS)
                 {
                         Vk.DestroyPipelineLayout(GlobalRenderer.Device, Output->LightingPipelineLayout, NULL);
@@ -1002,8 +1059,8 @@ static Bool RendererPipeline_CreateGBufferPipeline(RendererOutput* Output, const
         }
         memset(&RenderingInfo, 0, sizeof(RenderingInfo));
         RenderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-        RenderingInfo.colorAttachmentCount = 3;
-        RenderingInfo.pColorAttachmentFormats = (VkFormat[3]){ GlobalRenderer.AlbedoFormat, GlobalRenderer.NormalFormat, GlobalRenderer.EmissiveFormat };
+        RenderingInfo.colorAttachmentCount = 4;
+        RenderingInfo.pColorAttachmentFormats = (VkFormat[4]){ GlobalRenderer.AlbedoFormat, GlobalRenderer.NormalFormat, GlobalRenderer.EmissiveFormat, GlobalRenderer.NormalFormat }; // the fourth is the velocity target's rgba16f
         RenderingInfo.depthAttachmentFormat = GlobalRenderer.DepthFormat;
         memset(&GraphicsInfo, 0, sizeof(GraphicsInfo));
         GraphicsInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1289,7 +1346,7 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         VkPipelineMultisampleStateCreateInfo Multisample;
         VkPipelineDepthStencilStateCreateInfo DepthStencil;
         VkPipelineColorBlendStateCreateInfo ColorBlend;
-        VkPipelineColorBlendAttachmentState BlendAttachments[3];
+        VkPipelineColorBlendAttachmentState BlendAttachments[4];
         VkPipelineDynamicStateCreateInfo DynamicState;
         VkDynamicState DynamicStates[2];
         U32 I;
@@ -1358,9 +1415,10 @@ static Bool RendererPipeline_CreatePipelines(RendererOutput* Output)
         BlendAttachments[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
         BlendAttachments[1].colorWriteMask = BlendAttachments[0].colorWriteMask;
         BlendAttachments[2].colorWriteMask = BlendAttachments[0].colorWriteMask;
+        BlendAttachments[3].colorWriteMask = BlendAttachments[0].colorWriteMask; // the velocity + dynamic flag target
         memset(&ColorBlend, 0, sizeof(ColorBlend));
         ColorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-        ColorBlend.attachmentCount = 3;
+        ColorBlend.attachmentCount = 4;
         ColorBlend.pAttachments = BlendAttachments;
         DynamicStates[0] = VK_DYNAMIC_STATE_VIEWPORT;
         DynamicStates[1] = VK_DYNAMIC_STATE_SCISSOR;
@@ -1648,11 +1706,13 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
         Output->DescriptorPool = VK_NULL_HANDLE;
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->CompositionSetLayout, NULL);
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->TaaSetLayout, NULL);
+        Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->DrawSetLayout, NULL);
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ForwardSetLayout, NULL);
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->ComputeSetLayout, NULL);
         Vk.DestroyDescriptorSetLayout(GlobalRenderer.Device, Output->FrameSetLayout, NULL);
         Output->CompositionSetLayout = VK_NULL_HANDLE;
         Output->TaaSetLayout = VK_NULL_HANDLE;
+        Output->DrawSetLayout = VK_NULL_HANDLE;
         Output->ForwardSetLayout = VK_NULL_HANDLE;
         Output->ComputeSetLayout = VK_NULL_HANDLE;
         Output->FrameSetLayout = VK_NULL_HANDLE;
@@ -1664,6 +1724,7 @@ void RendererPipeline_DestroyStaticObjects(RendererOutput* Output)
         {
                 Output->ComputeSets[I] = VK_NULL_HANDLE;
                 Output->ForwardSets[I] = VK_NULL_HANDLE;
+                Output->DrawSets[I] = VK_NULL_HANDLE;
                 Output->Frames[I].FrameSet = VK_NULL_HANDLE;
         }
         Output->TaaSets[0] = VK_NULL_HANDLE;

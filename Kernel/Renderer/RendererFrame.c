@@ -69,10 +69,13 @@ static void RendererFrame_ReadTimestamps(RendererOutput* Output)
         Output->Stats.GpuBinningMs = (F32)Diff[2] * Scale;
         Output->Stats.GpuLightingMs = (F32)Diff[3] * Scale;
         Output->Stats.GpuForwardMs = (F32)Diff[4] * Scale;
-        Output->Stats.GpuGiMs = (F32)Diff[5] * Scale;
-        Output->Stats.GpuTaaMs = (F32)Diff[6] * Scale;
-        Output->Stats.GpuCompositionMs = (F32)Diff[7] * Scale;
-        Output->Stats.LastGpuFrameMs = (F32)(Diff[0] + Diff[1] + Diff[2] + Diff[3] + Diff[4] + Diff[5] + Diff[6] + Diff[7]) * Scale;
+        Output->Stats.GpuGiMs = (F32)Diff[6] * Scale; // the GI batch's own start-to-end span, whichever queue wrote it
+        // the resolve's span: right after the forward pass on the async path
+        // (the GI batch overlaps it on the compute queue, its end timestamp
+        // may land after the resolve's), right after the GI batch inline
+        Output->Stats.GpuTaaMs = (F32)(GlobalRenderer.AsyncQueue != VK_NULL_HANDLE ? Ticks[8] - Ticks[5] : Diff[7]) * Scale;
+        Output->Stats.GpuCompositionMs = (F32)Diff[8] * Scale;
+        Output->Stats.LastGpuFrameMs = (F32)(Ticks[9] - Ticks[0]) * Scale; // the wall span (the async overlap included)
         Output->Stats.SmoothedGpuFrameMs = RendererFrame_Smooth(Output->Stats.SmoothedGpuFrameMs, Output->Stats.LastGpuFrameMs);
 }
 
@@ -947,6 +950,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         Uniform->Jitter[1] = Jitter[1];
         Uniform->Jitter[2] = Output->PrevJitter[0];
         Uniform->Jitter[3] = Output->PrevJitter[1];
+        memcpy(Uniform->PrevViewProj, Output->PrevViewProj, sizeof(Uniform->PrevViewProj)); // the world-space base of the M0 motion vectors
         Uniform->TaaParams[0] = Output->AntiAliasing ? 0.9f : 0.0f; // history feedback (0: the resolve copies)
         Uniform->TaaParams[1] = Output->HistoryValid ? 1.0f : 0.0f;
         Uniform->TaaParams[2] = 0.0f;
@@ -1085,6 +1089,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         RendererImage OldAlbedo;
         RendererImage OldNormal;
         RendererImage OldEmissive;
+        RendererImage OldVelocity;
         RendererImage OldDepth;
         RendererImage OldHdr;
         RendererImage OldResolve[2];
@@ -1125,6 +1130,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         OldAlbedo = Output->Albedo;
         OldNormal = Output->Normal;
         OldEmissive = Output->Emissive;
+        OldVelocity = Output->Velocity;
         OldDepth = Output->Depth;
         OldHdr = Output->Hdr;
         OldResolve[0] = Output->Resolve[0];
@@ -1137,6 +1143,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         memset(&Output->Albedo, 0, sizeof(Output->Albedo));
         memset(&Output->Normal, 0, sizeof(Output->Normal));
         memset(&Output->Emissive, 0, sizeof(Output->Emissive));
+        memset(&Output->Velocity, 0, sizeof(Output->Velocity));
         memset(&Output->Depth, 0, sizeof(Output->Depth));
         memset(&Output->Hdr, 0, sizeof(Output->Hdr));
         memset(&Output->Resolve, 0, sizeof(Output->Resolve));
@@ -1163,6 +1170,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
                 Output->Albedo = OldAlbedo;
                 Output->Normal = OldNormal;
                 Output->Emissive = OldEmissive;
+                Output->Velocity = OldVelocity;
                 Output->Depth = OldDepth;
                 Output->Hdr = OldHdr;
                 Output->Resolve[0] = OldResolve[0];
@@ -1181,6 +1189,7 @@ static Bool RendererFrame_RecreateTargets(RendererOutput* Output)
         RendererMemory_DestroyImage(&OldResolve[0]);
         RendererMemory_DestroyImage(&OldHdr);
         RendererMemory_DestroyImage(&OldDepth);
+        RendererMemory_DestroyImage(&OldVelocity);
         RendererMemory_DestroyImage(&OldEmissive);
         RendererMemory_DestroyImage(&OldNormal);
         RendererMemory_DestroyImage(&OldAlbedo);
@@ -1255,6 +1264,14 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         {
                 return false;
         }
+        // the async GI batch of this slot (the compute queue's submission)
+        // must finish beside the main one: its passes read the frame uniform
+        // and the lights the record below rewrites, and its per-slot GI sets
+        // get rewritten at record time
+        if (Frame->GiSubmitted && !RendererCore_WaitFenceBounded(Frame->GiFence))
+        {
+                return false;
+        }
         Output->Stats.LastCpuFenceWaitMs = Time_ElapsedMilliseconds(WaitStart);
         Output->Stats.SmoothedCpuFenceWaitMs = RendererFrame_Smooth(Output->Stats.SmoothedCpuFenceWaitMs, Output->Stats.LastCpuFenceWaitMs);
         // One queue, submissions execute in order: the slot fence that just
@@ -1300,6 +1317,21 @@ Bool RendererOutput_BeginFrame(RendererOutput* Output, const RendererCamera* Cam
         // history after the uniforms were written: patch the TAA flag so the
         // resolve copies instead of reading the fresh, empty image
         ((RendererGpuFrame*)Frame->FrameUniform.Mapped)->TaaParams[1] = Output->HistoryValid ? 1.0f : 0.0f;
+        // the frame's draw list becomes the motion vectors' history: the
+        // scene's stable draw order pairs the two lists index by index at
+        // record time (a reordered list flags a frame dynamic - the world
+        // model skips a frame, nothing breaks)
+        {
+                const RendererDraw* Draws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                U32 Count = ContainerArray_GetCount(Output->Draws);
+                U32 I;
+
+                ContainerArray_Clear(Output->PrevDraws);
+                for (I = 0; I < Count; ++I)
+                {
+                        ContainerArray_Push(Output->PrevDraws, &Draws[I]);
+                }
+        }
         ContainerArray_Clear(Output->Draws); // the buffers and the capacities stay
         ContainerArray_Clear(Output->ForwardDraws);
         Output->FrameBegun = true;
@@ -1467,21 +1499,150 @@ Bool RendererOutput_GetStats(const RendererOutput* Output, RendererStats* Out)
 
 // Command recording
 
+/* The PhosphorGI batch of the frame (the world passes and the probe update):
+ * fills the module's frame struct from the renderer's targets and records the
+ * passes into the given command buffer - the main one while the adapter has
+ * no async compute family, the batch's own one on the async path. Returns
+ * false when the module recorded nothing (off, or its objects failed): the
+ * frame then runs without GI. */
+static Bool RendererFrame_RecordGi(VkCommandBuffer Command, RendererOutput* Output)
+{
+        RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
+        const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
+        const RendererGpuLight* GpuLights = (const RendererGpuLight*)Frame->LightBuffer.Mapped;
+        GiGpuFrame GiFrame;
+        U32 LightCount = (U32)FrameUniform->Params[0];
+        U32 LightIndex;
+        U32 K;
+
+        // the feed clamp's punctual bound: the peak diffuse radiance a
+        // punctual light can put on a surface half a meter away
+        // (color * intensity * 4 / pi), the per-channel maximum of
+        // this frame's lights
+        if (LightCount > RENDERER_MAX_LIGHTS)
+        {
+                LightCount = RENDERER_MAX_LIGHTS;
+        }
+        memset(&GiFrame, 0, sizeof(GiFrame));
+        GiFrame.SunShadowView = Output->Shadow.View;
+        GiFrame.ShadowSampler = Output->ShadowSampler;
+        GiFrame.LocalShadowView = Output->LocalShadow.View;
+        GiFrame.LightBuffer = Frame->LightBuffer.Buffer;
+        GiFrame.ClusterLights = Output->Cluster.Lights.Buffer;
+        GiFrame.AlbedoView = Output->Albedo.View;
+        GiFrame.NormalView = Output->Normal.View;
+        GiFrame.VelocityView = Output->Velocity.View;
+        GiFrame.DepthView = Output->Depth.View;
+        GiFrame.EmissiveView = Output->Emissive.View;
+        GiFrame.Width = Output->Width;
+        GiFrame.Height = Output->Height;
+        GiFrame.FrameSlot = Output->FrameIndex;
+        GiFrame.FrameSet = Frame->FrameSet;
+        GiFrame.Async = GlobalRenderer.AsyncQueue != VK_NULL_HANDLE; // the batch's own barriers scope the queue's stages
+        for (LightIndex = 0; LightIndex < LightCount; ++LightIndex)
+        {
+                for (K = 0; K < 3; ++K)
+                {
+                        F32 Peak = GpuLights[LightIndex].ColorIntensity[K] * GpuLights[LightIndex].ColorIntensity[3] * 1.2732395f;
+
+                        if (Peak > GiFrame.PunctualPeak[K])
+                        {
+                                GiFrame.PunctualPeak[K] = Peak;
+                        }
+                }
+        }
+        return Gi_RecordWorld(Command, &GiFrame) && Gi_RecordUpdate(Command, &GiFrame);
+}
+
 Bool RendererFrame_Record(RendererOutput* Output)
 {
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
         VkCommandBuffer Command = Frame->Command;
         VkCommandBufferBeginInfo BeginInfo;
-        VkImageMemoryBarrier2 ImageBarriers[7];
+        VkImageMemoryBarrier2 ImageBarriers[8];
         VkBufferMemoryBarrier2 BufferBarriers[2];
         VkDependencyInfo Dependency;
-        VkClearValue ClearValues[4];
-        VkRenderingAttachmentInfo ColorAttachments[3];
+        VkClearValue ClearValues[5];
+        VkRenderingAttachmentInfo ColorAttachments[4];
         VkRenderingAttachmentInfo DepthAttachment;
         VkRenderingInfo RenderingInfo;
         VkViewport Viewport;
         VkRect2D Scissor;
+        Bool AsyncGi;
 
+        AsyncGi = GlobalRenderer.AsyncQueue != VK_NULL_HANDLE;
+        Output->FrameGiRecorded = false;
+        // The async GI batch records before the graphics command buffers and
+        // the probe bindings are written before any of them records: the
+        // record's parity flip feeds the gather views, and a descriptor set
+        // updated after a command buffer ended recording invalidates it (the
+        // sets must not change between the record and the submit)
+        if (AsyncGi)
+        {
+                Vk.ResetCommandBuffer(Frame->GiCommand, 0);
+                memset(&BeginInfo, 0, sizeof(BeginInfo));
+                BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (Vk.BeginCommandBuffer(Frame->GiCommand, &BeginInfo) != VK_SUCCESS)
+                {
+                        return false;
+                }
+                if (Output->TimestampPool != VK_NULL_HANDLE && GlobalRenderer.AsyncTimestampValidBits != 0)
+                {
+                        Vk.CmdWriteTimestamp2(Frame->GiCommand, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Output->TimestampPool,
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
+                }
+                Output->FrameGiRecorded = RendererFrame_RecordGi(Frame->GiCommand, Output);
+                if (Output->TimestampPool != VK_NULL_HANDLE && GlobalRenderer.AsyncTimestampValidBits != 0)
+                {
+                        Vk.CmdWriteTimestamp2(Frame->GiCommand, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 7);
+                }
+                if (Vk.EndCommandBuffer(Frame->GiCommand) != VK_SUCCESS)
+                {
+                        return false;
+                }
+        }
+        // the frame's probe bindings: the ping-pong parity the last completed
+        // update wrote (the async batch rewrites the fresh pair beside this
+        // frame's tail - the gathers and the update never share a buffer),
+        // rewritten every frame because the parity rotates with the updates
+        {
+                VkWriteDescriptorSet ProbeWrites[4];
+                VkDescriptorImageInfo ProbeInfos[4];
+                VkImageView GiViews[2];
+                U32 W;
+
+                if (!Gi_GetGatherViews(AsyncGi, GiViews))
+                {
+                        GiViews[0] = Output->GiDummyA.View;
+                        GiViews[1] = Output->GiDummyB.View;
+                }
+                memset(ProbeInfos, 0, sizeof(ProbeInfos));
+                for (W = 0; W < 4; ++W)
+                {
+                        ProbeInfos[W].sampler = Output->PointSampler; // the gathers fetch texels only
+                        ProbeInfos[W].imageView = GiViews[W & 1];
+                        ProbeInfos[W].imageLayout = VK_IMAGE_LAYOUT_GENERAL; // the probe grids live and die in GENERAL
+                }
+                memset(ProbeWrites, 0, sizeof(ProbeWrites));
+                for (W = 0; W < 2; ++W)
+                {
+                        ProbeWrites[W * 2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        ProbeWrites[W * 2].dstSet = Output->ComputeSets[Output->FrameIndex];
+                        ProbeWrites[W * 2].dstBinding = 8 + W;
+                        ProbeWrites[W * 2].descriptorCount = 1;
+                        ProbeWrites[W * 2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        ProbeWrites[W * 2].pImageInfo = &ProbeInfos[W * 2];
+                        ProbeWrites[W * 2 + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        ProbeWrites[W * 2 + 1].dstSet = Output->ForwardSets[Output->FrameIndex];
+                        ProbeWrites[W * 2 + 1].dstBinding = 3 + W;
+                        ProbeWrites[W * 2 + 1].descriptorCount = 1;
+                        ProbeWrites[W * 2 + 1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        ProbeWrites[W * 2 + 1].pImageInfo = &ProbeInfos[W * 2 + 1];
+                }
+                Vk.UpdateDescriptorSets(GlobalRenderer.Device, 4, ProbeWrites, 0, NULL);
+        }
         Vk.ResetCommandBuffer(Command, 0);
         memset(&BeginInfo, 0, sizeof(BeginInfo));
         BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -1520,49 +1681,51 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[1].image = Output->Normal.Image;
         ImageBarriers[2] = ImageBarriers[0];
         ImageBarriers[2].image = Output->Emissive.Image;
-        ImageBarriers[3].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[3].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[3].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        ImageBarriers[3].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        ImageBarriers[3].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        ImageBarriers[3].newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        ImageBarriers[3].image = Output->Depth.Image;
-        ImageBarriers[3].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
-        ImageBarriers[3].subresourceRange.levelCount = 1;
-        ImageBarriers[3].subresourceRange.layerCount = 1;
+        ImageBarriers[3] = ImageBarriers[0];
+        ImageBarriers[3].image = Output->Velocity.Image;
         ImageBarriers[4].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[4].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        ImageBarriers[4].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[4].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[4].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[4].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[4].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[4].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        ImageBarriers[4].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         ImageBarriers[4].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        ImageBarriers[4].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageBarriers[4].image = Output->Hdr.Image;
-        ImageBarriers[4].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[4].newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        ImageBarriers[4].image = Output->Depth.Image;
+        ImageBarriers[4].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
         ImageBarriers[4].subresourceRange.levelCount = 1;
         ImageBarriers[4].subresourceRange.layerCount = 1;
+        ImageBarriers[5].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[5].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        ImageBarriers[5].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[5].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[5].dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[5].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[5].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageBarriers[5].image = Output->Hdr.Image;
+        ImageBarriers[5].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[5].subresourceRange.levelCount = 1;
+        ImageBarriers[5].subresourceRange.layerCount = 1;
         // The resolve pair: the image this frame writes is fully overwritten
         // (the UNDEFINED old layout discards the stale contents), while the
         // history image keeps its contents - both barriers also order the
         // previous, still in flight frames' TAA writes, history reads and
         // composition reads of the ping-pong pair.
-        ImageBarriers[5] = ImageBarriers[4];
-        ImageBarriers[5].image = Output->Resolve[Output->ResolveIndex].Image;
-        ImageBarriers[6].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[6].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[6].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        ImageBarriers[6].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[6].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[6].oldLayout = Output->HistoryValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-        ImageBarriers[6].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ImageBarriers[6].image = Output->Resolve[1 - Output->ResolveIndex].Image;
-        ImageBarriers[6].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        ImageBarriers[6].subresourceRange.levelCount = 1;
-        ImageBarriers[6].subresourceRange.layerCount = 1;
+        ImageBarriers[6] = ImageBarriers[5];
+        ImageBarriers[6].image = Output->Resolve[Output->ResolveIndex].Image;
+        ImageBarriers[7].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[7].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[7].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        ImageBarriers[7].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[7].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[7].oldLayout = Output->HistoryValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ImageBarriers[7].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageBarriers[7].image = Output->Resolve[1 - Output->ResolveIndex].Image;
+        ImageBarriers[7].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImageBarriers[7].subresourceRange.levelCount = 1;
+        ImageBarriers[7].subresourceRange.layerCount = 1;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.imageMemoryBarrierCount = 7;
+        Dependency.imageMemoryBarrierCount = 8;
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
         // The host writes (uniforms, lights) stay in host-coherent mapped
@@ -1915,8 +2078,9 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ClearValues[1] = ClearValues[0];
         ClearValues[1].color.float32[2] = 1.0f; // normal fallback (0, 0, 1)
         ClearValues[2] = ClearValues[0]; // emission clears to black (no emission)
-        ClearValues[3].depthStencil.depth = 1.0f;
-        ClearValues[3].depthStencil.stencil = 0;
+        ClearValues[3] = ClearValues[0]; // the motion vector clears to zero (no history sample)
+        ClearValues[4].depthStencil.depth = 1.0f;
+        ClearValues[4].depthStencil.stencil = 0;
         memset(ColorAttachments, 0, sizeof(ColorAttachments));
         ColorAttachments[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         ColorAttachments[0].imageView = Output->Albedo.View;
@@ -1936,19 +2100,25 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ColorAttachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         ColorAttachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ColorAttachments[2].clearValue = ClearValues[2];
+        ColorAttachments[3].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ColorAttachments[3].imageView = Output->Velocity.View;
+        ColorAttachments[3].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ColorAttachments[3].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ColorAttachments[3].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ColorAttachments[3].clearValue = ClearValues[3];
         memset(&DepthAttachment, 0, sizeof(DepthAttachment));
         DepthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         DepthAttachment.imageView = Output->Depth.View;
         DepthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         DepthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         DepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        DepthAttachment.clearValue = ClearValues[3];
+        DepthAttachment.clearValue = ClearValues[4];
         memset(&RenderingInfo, 0, sizeof(RenderingInfo));
         RenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         RenderingInfo.renderArea.extent.width = Output->Width;
         RenderingInfo.renderArea.extent.height = Output->Height;
         RenderingInfo.layerCount = 1;
-        RenderingInfo.colorAttachmentCount = 3;
+        RenderingInfo.colorAttachmentCount = 4;
         RenderingInfo.pColorAttachments = ColorAttachments;
         RenderingInfo.pDepthAttachment = &DepthAttachment;
         Vk.CmdBeginRendering(Command, &RenderingInfo);
@@ -1966,10 +2136,13 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Vk.CmdSetViewport(Command, 0, 1, &Viewport);
         Vk.CmdSetScissor(Command, 0, 1, &Scissor);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
+        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 2, 1, &Output->DrawSets[Output->FrameIndex], 0, NULL); // the per-draw previous transforms (the M0 motion vectors)
         {
                 const RendererDraw* Draws = (const RendererDraw*)ContainerArray_GetBuffer(Output->Draws);
+                const RendererDraw* PrevDraws = (const RendererDraw*)ContainerArray_GetBuffer(Output->PrevDraws);
                 const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
                 U32 DrawCount = ContainerArray_GetCount(Output->Draws);
+                U32 PrevCount = ContainerArray_GetCount(Output->PrevDraws);
                 F32 FrustumPlanes[6][4]; // the main camera's frustum in world space
                 U32 I;
                 U32 BoundVariant = (U32)-1;
@@ -1979,9 +2152,45 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 {
                         const RendererDraw* Draw = &Draws[I];
                         const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
-                        F32 PushConstants[60]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms
+                        F32 PushConstants[61]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms, the draw index of the motion vectors
                         VkDeviceSize Offset = 0;
+                        U32 K;
 
+                        // the motion-vector pairing (the M0 prerequisite): the
+                        // draw's previous transform - the same mesh at the same
+                        // list index of the previous frame. A changed transform
+                        // rides its true motion flagged dynamic; a missing
+                        // history or a draw past the buffer's capacity renders
+                        // with a zero motion vector flagged dynamic (the vertex
+                        // stage falls back onto the current model)
+                        if (I < RENDERER_MAX_DRAWS)
+                        {
+                                F32* Entry = (F32*)Frame->DrawTransforms.Mapped + I * 20;
+
+                                if (I < PrevCount && PrevDraws[I].Mesh == Draw->Mesh)
+                                {
+                                        Bool Moved = false;
+
+                                        for (K = 0; K < 16; ++K)
+                                        {
+                                                if (fabsf(PrevDraws[I].Model[K] - Draw->Model[K]) > 1e-6f)
+                                                {
+                                                        Moved = true;
+                                                        break;
+                                                }
+                                        }
+                                        memcpy(Entry, PrevDraws[I].Model, sizeof(Draw->Model));
+                                        Entry[16] = Moved ? 1.0f : 0.0f;
+                                }
+                                else
+                                {
+                                        memcpy(Entry, Draw->Model, sizeof(Draw->Model)); // no history: a zero motion vector
+                                        Entry[16] = 1.0f;
+                                }
+                                Entry[17] = 0.0f;
+                                Entry[18] = 0.0f;
+                                Entry[19] = 0.0f;
+                        }
                         if (!RendererFrame_BoxVisible(FrustumPlanes, Draw->BoundsMin, Draw->BoundsMax))
                         {
                                 ++Output->Stats.CulledDraws; // outside the frustum: neither the deferred nor the forward pass records it
@@ -2025,7 +2234,8 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         PushConstants[26] = Mesh->Emissive[2];
                         PushConstants[27] = Mesh->EmissiveStrength;
                         memcpy(&PushConstants[28], Mesh->UvTransforms, sizeof(Mesh->UvTransforms));
-                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 60, PushConstants);
+                        PushConstants[60] = I < RENDERER_MAX_DRAWS ? (F32)I : -1.0f; // the previous-transform buffer's index, -1: no history this frame
+                        Vk.CmdPushConstants(Command, Output->GBufferPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 61, PushConstants);
                         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->GBufferPipelineLayout, 1, 1, &Mesh->MaterialSet, 0, NULL);
                         Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
                         Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -2070,17 +2280,19 @@ Bool RendererFrame_Record(RendererOutput* Output)
         ImageBarriers[1].subresourceRange.layerCount = 1;
         ImageBarriers[2] = ImageBarriers[1];
         ImageBarriers[2].image = Output->Emissive.Image;
-        ImageBarriers[3].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ImageBarriers[3].srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        ImageBarriers[3].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        ImageBarriers[3].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        ImageBarriers[3].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-        ImageBarriers[3].oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        ImageBarriers[3].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ImageBarriers[3].image = Output->Depth.Image;
-        ImageBarriers[3].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
-        ImageBarriers[3].subresourceRange.levelCount = 1;
-        ImageBarriers[3].subresourceRange.layerCount = 1;
+        ImageBarriers[3] = ImageBarriers[1];
+        ImageBarriers[3].image = Output->Velocity.Image; // the resolve's motion vectors and the GI feed's dynamic flag
+        ImageBarriers[4].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ImageBarriers[4].srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        ImageBarriers[4].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        ImageBarriers[4].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ImageBarriers[4].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        ImageBarriers[4].oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        ImageBarriers[4].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ImageBarriers[4].image = Output->Depth.Image;
+        ImageBarriers[4].subresourceRange.aspectMask = RendererCore_DepthBarrierAspect(); // both aspects for the D24S8 fallback
+        ImageBarriers[4].subresourceRange.levelCount = 1;
+        ImageBarriers[4].subresourceRange.layerCount = 1;
         memset(BufferBarriers, 0, sizeof(BufferBarriers));
         BufferBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         BufferBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -2091,7 +2303,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         BufferBarriers[0].size = VK_WHOLE_SIZE;
         memset(&Dependency, 0, sizeof(Dependency));
         Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.imageMemoryBarrierCount = 4;
+        Dependency.imageMemoryBarrierCount = 5;
         Dependency.pImageMemoryBarriers = ImageBarriers;
         Dependency.bufferMemoryBarrierCount = 1;
         Dependency.pBufferMemoryBarriers = BufferBarriers;
@@ -2141,8 +2353,37 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (7) clustered deferred lighting
+        // the async compute split (the design document's section 10, "optional:
+        // a dedicated async compute queue"): the graphics head ends after the
+        // light binning - everything the PhosphorGI batch reads is done - and
+        // the GI batch (recorded at the top of the frame, before the graphics
+        // command buffers) submits onto the compute queue as its own batch,
+        // overlapping the lighting, the forward pass and the resolve below.
+        // Without an async family the GI records inline between the forward
+        // pass and the resolve, exactly as before
+        if (AsyncGi)
+        {
+                if (Vk.EndCommandBuffer(Command) != VK_SUCCESS)
+                {
+                        return false;
+                }
+                Command = Frame->Command2; // the graphics tail: lighting, forward, resolve
+                Vk.ResetCommandBuffer(Command, 0);
+                memset(&BeginInfo, 0, sizeof(BeginInfo));
+                BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (Vk.BeginCommandBuffer(Command, &BeginInfo) != VK_SUCCESS)
+                {
+                        return false;
+                }
+        }
+
+        // (7) clustered deferred lighting. The async split gave this dispatch a
+        // fresh command buffer: bind the sets again (the inline path rebinds
+        // what the binning pass left bound, harmless and identical)
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipeline);
+        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
+        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->LightingPipelineLayout, 1, 1, &Output->ComputeSets[Output->FrameIndex], 0, NULL);
         Vk.CmdDispatch(Command, (Output->Width + 7) / 8, (Output->Height + 7) / 8, 1);
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
@@ -2231,11 +2472,12 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 Vk.CmdBeginRendering(Command, &RenderingInfo);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 1, 1, &Output->ForwardSets[Output->FrameIndex], 0, NULL);
+                Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 2, 1, &Output->DrawSets[Output->FrameIndex], 0, NULL); // the same M0 motion-vector set the G-buffer pass binds (the shared vertex stage reads it)
                 for (I = 0; I < ForwardCount; ++I)
                 {
                         const RendererDraw* Draw = &Draws[ForwardDraws[I].DrawIndex];
                         const RendererMesh* Mesh = (const RendererMesh*)HandlePool_Resolve(GlobalRenderer.MeshPool, Draw->Mesh);
-                        F32 PushConstants[60]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms
+                        F32 PushConstants[61]; // model matrix, base color, material params (roughness, metallic, normal scale, alpha cutoff), emission (rgb color, w strength), the four Mapping node uv transforms, the draw index of the motion vectors
                         VkDeviceSize Offset = 0;
 
                         if (Mesh == NULL)
@@ -2265,8 +2507,9 @@ Bool RendererFrame_Record(RendererOutput* Output)
                         PushConstants[26] = Mesh->Emissive[2];
                         PushConstants[27] = Mesh->EmissiveStrength;
                         memcpy(&PushConstants[28], Mesh->UvTransforms, sizeof(Mesh->UvTransforms));
-                        Vk.CmdPushConstants(Command, Output->ForwardPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 60, PushConstants);
-                        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 2, 1, &Mesh->MaterialSet, 0, NULL);
+                        PushConstants[60] = -1.0f; // no history: a zero motion vector flagged dynamic (a blended surface never feeds the world model anyway)
+                        Vk.CmdPushConstants(Command, Output->ForwardPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(F32) * 61, PushConstants);
+                        Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 3, 1, &Mesh->MaterialSet, 0, NULL);
                         Vk.CmdBindVertexBuffers(Command, 0, 1, &Mesh->VertexBuffer.Buffer, &Offset);
                         Vk.CmdBindIndexBuffer(Command, Mesh->IndexBuffer.Buffer, 0, VK_INDEX_TYPE_UINT32);
                         Vk.CmdDrawIndexed(Command, Mesh->IndexCount, 1, 0, 0, 0);
@@ -2352,78 +2595,30 @@ Bool RendererFrame_Record(RendererOutput* Output)
         Dependency.pBufferMemoryBarriers = BufferBarriers;
         Vk.CmdPipelineBarrier2(Command, &Dependency);
 
-        // (10) the PhosphorGI world passes and the probe update. The world
-        // passes (Gi_RecordWorld) feed the GI's world model: the box clear
-        // resets the scrolled slabs and the invalidated boxes, the G-buffer
-        // feed marks and carves the world SDF from a stochastic subset of
-        // the frame's pixels, writes the albedo scene, relights the samples
-        // into the lit surface cache and resets the frame slot's request
-        // counter; the relaxation sweeps grow the lower-bound distance field
-        // outward from the marks; the request relight fills the cells the
-        // previous frame's trace asked for (the albedo scene's colour, the
-        // SDF gradient's normal, the sun with its shadow and every punctual
-        // light with its PhosphorShadows page). The probe update then traces
-        // every probe of the rotating level's jittered rays through the SDF -
-        // hits read the lit surface cache, misses read the flat ambient of
-        // the sky - and blends the directional irradiance toward them (the
-        // bounces accumulate through the grid). The frame's own gathers
-        // already ran (the lighting and forward passes read the previous
-        // updates); the written probes hand off to the next frame's shading
-        // passes.
+        // (10) the PhosphorGI world passes and the probe update, inline on the
+        // graphics queue (the no-async-family fallback: with one the batch
+        // already recorded onto the compute queue between the graphics head
+        // and this tail). The frame's own gathers already ran (the lighting
+        // and forward passes read the previous updates); the written probes
+        // hand off to the next frame's shading passes
+        if (!AsyncGi)
         {
-                GiGpuFrame GiFrame;
-                const RendererGpuFrame* FrameUniform = (const RendererGpuFrame*)Frame->FrameUniform.Mapped;
-                const RendererGpuLight* GpuLights = (const RendererGpuLight*)Frame->LightBuffer.Mapped;
-                U32 LightCount = (U32)FrameUniform->Params[0];
-                U32 LightIndex;
-                U32 K;
-
-                memset(&GiFrame, 0, sizeof(GiFrame));
-                GiFrame.SunShadowView = Output->Shadow.View;
-                GiFrame.ShadowSampler = Output->ShadowSampler;
-                GiFrame.LocalShadowView = Output->LocalShadow.View;
-                GiFrame.LightBuffer = Frame->LightBuffer.Buffer;
-                GiFrame.ClusterLights = Output->Cluster.Lights.Buffer;
-                GiFrame.AlbedoView = Output->Albedo.View;
-                GiFrame.NormalView = Output->Normal.View;
-                GiFrame.DepthView = Output->Depth.View;
-                GiFrame.EmissiveView = Output->Emissive.View;
-                GiFrame.Width = Output->Width;
-                GiFrame.Height = Output->Height;
-                GiFrame.FrameSlot = Output->FrameIndex;
-                GiFrame.FrameSet = Frame->FrameSet;
-                // the feed clamp's punctual bound: the peak diffuse radiance a
-                // punctual light can put on a surface half a meter away
-                // (color * intensity * 4 / pi), the per-channel maximum of
-                // this frame's lights
-                if (LightCount > RENDERER_MAX_LIGHTS)
+                if (Output->TimestampPool != VK_NULL_HANDLE)
                 {
-                        LightCount = RENDERER_MAX_LIGHTS;
+                        Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
                 }
-                for (LightIndex = 0; LightIndex < LightCount; ++LightIndex)
+                Output->FrameGiRecorded = RendererFrame_RecordGi(Command, Output);
+                if (Output->TimestampPool != VK_NULL_HANDLE)
                 {
-                        for (K = 0; K < 3; ++K)
-                        {
-                                F32 Peak = GpuLights[LightIndex].ColorIntensity[K] * GpuLights[LightIndex].ColorIntensity[3] * 1.2732395f;
-
-                                if (Peak > GiFrame.PunctualPeak[K])
-                                {
-                                        GiFrame.PunctualPeak[K] = Peak;
-                                }
-                        }
+                        Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
+                                Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 7);
                 }
-                Gi_RecordWorld(Command, &GiFrame);
-                Gi_RecordUpdate(Command, &GiFrame);
-        }
-        if (Output->TimestampPool != VK_NULL_HANDLE)
-        {
-                Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 6);
         }
 
-        // (11) temporal antialiasing resolve: blends the reprojected history
-        // into the current HDR image (a copy while the antialiasing is off or
-        // the history is invalid)
+        // (11) temporal antialiasing resolve: blends the motion-reprojected
+        // history into the current HDR image (a copy while the antialiasing is
+        // off or the history is invalid)
         Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipeline);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
         Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, Output->TaaPipelineLayout, 1, 1, &Output->TaaSets[Output->ResolveIndex], 0, NULL);
@@ -2431,7 +2626,7 @@ Bool RendererFrame_Record(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 7);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 8);
         }
 
         // (12) the resolved image to the composition pass
@@ -2537,7 +2732,7 @@ Bool RendererFrame_RecordComposition(RendererOutput* Output)
         if (Output->TimestampPool != VK_NULL_HANDLE)
         {
                 Vk.CmdWriteTimestamp2(Command, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, Output->TimestampPool,
-                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 8);
+                        Output->FrameIndex * RENDERER_TIMESTAMP_QUERIES + 9);
         }
 
         // (12) hand the swapchain image to the presentation engine
@@ -2569,34 +2764,176 @@ Bool RendererFrame_Submit(RendererOutput* Output)
         RendererFrame* Frame = &Output->Frames[Output->FrameIndex];
         VkSemaphore RenderSemaphore = Output->RenderSemaphores[Output->ImageIndex];
         VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkPipelineStageFlags HeadWaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT; // the head batch starts with shadow depth writes, nothing later
         VkSubmitInfo Submits[2];
+        VkPipelineStageFlags ComputeWaitStages[2];
+        VkTimelineSemaphoreSubmitInfo TimelineInfo;
         VkPresentInfoKHR PresentInfo;
         VkResult Result;
 
-        // Two batches in one submission: the G-buffer, binning and lighting
-        // run without any wait, and only the composition batch waits on the
-        // acquire at the color attachment stage - a late image availability
-        // stalls the tone map alone, not the G-buffer pass.
-        memset(&Submits[0], 0, sizeof(Submits[0]));
-        Submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        Submits[0].commandBufferCount = 1;
-        Submits[0].pCommandBuffers = &Frame->Command;
-        memset(&Submits[1], 0, sizeof(Submits[1]));
-        Submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        Submits[1].waitSemaphoreCount = 1;
-        Submits[1].pWaitSemaphores = &Frame->AcquireSemaphore;
-        Submits[1].pWaitDstStageMask = &WaitStage;
-        Submits[1].commandBufferCount = 1;
-        Submits[1].pCommandBuffers = &Frame->CompositionCommand;
-        Submits[1].signalSemaphoreCount = 1;
-        Submits[1].pSignalSemaphores = &RenderSemaphore;
-        if (Vk.QueueSubmit(GlobalRenderer.Queue, 2, Submits, Frame->Fence) != VK_SUCCESS)
+        if (GlobalRenderer.AsyncQueue != VK_NULL_HANDLE)
         {
-                RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant
-                return false;
+                // The async frame, three submissions over two queues: [A] the
+                // graphics head (shadows, G-buffer, binning) waits the previous
+                // frame's GI batch - it rewrites the shadow maps, the G-buffer
+                // and the cluster lists the batch reads - and signals where
+                // the world passes may start; [G] the GI batch on the compute
+                // queue waits the graphics head and the previous frame's
+                // graphics tail (its lighting gathers read the probe pair this
+                // update rewrites - the probes ping-pong, so the batch writes
+                // the buffer nobody reads); [B] the graphics tail (lighting,
+                // forward, resolve) and the composition - the GI overlaps the
+                // whole tail, the frame's critical path drops the GI's span.
+                // Two timeline semaphores, one per queue ([A] and [B] signal
+                // the frame timeline, [G] the GI one): the tail and the batch
+                // run concurrent, and a timeline's signal values must strictly
+                // increase in execution order, so neither may share one with
+                // the other. A frame whose GI recorded nothing signals no G
+                // value and the next frame's head waits nothing.
+                U64 AValue = GlobalRenderer.TimelineNext++;
+                U64 BValue = GlobalRenderer.TimelineNext++;
+                U64 GValue = Output->FrameGiRecorded ? GlobalRenderer.TimelineNext++ : 0;
+                VkSemaphore WaitSemaphores[2];
+                U64 WaitValues[2];
+                U32 WaitCount = 0;
+                Bool GiSubmitted = false;
+                Bool TailSubmitted = false;
+
+                // [A] the graphics head
+                memset(&Submits[0], 0, sizeof(Submits[0]));
+                Submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                if (Output->PrevGiValue != 0)
+                {
+                        WaitSemaphores[WaitCount] = GlobalRenderer.GiTimeline;
+                        WaitValues[WaitCount] = Output->PrevGiValue;
+                        ++WaitCount;
+                }
+                Submits[0].waitSemaphoreCount = WaitCount;
+                Submits[0].pWaitSemaphores = WaitSemaphores;
+                Submits[0].pWaitDstStageMask = &HeadWaitStage;
+                memset(&TimelineInfo, 0, sizeof(TimelineInfo));
+                TimelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                TimelineInfo.waitSemaphoreValueCount = WaitCount;
+                TimelineInfo.pWaitSemaphoreValues = WaitValues;
+                TimelineInfo.signalSemaphoreValueCount = 1;
+                TimelineInfo.pSignalSemaphoreValues = &AValue;
+                Submits[0].pNext = &TimelineInfo;
+                Submits[0].signalSemaphoreCount = 1; // the timeline value rides the semaphore, not the info alone
+                Submits[0].pSignalSemaphores = &GlobalRenderer.FrameTimeline;
+                Submits[0].commandBufferCount = 1;
+                Submits[0].pCommandBuffers = &Frame->Command;
+                if (Vk.QueueSubmit(GlobalRenderer.Queue, 1, &Submits[0], VK_NULL_HANDLE) == VK_SUCCESS)
+                {
+                        // [G] the GI batch on the compute queue
+                        if (Output->FrameGiRecorded)
+                        {
+                                VkSemaphore GiWaits[2];
+                                U64 GiWaitValues[2];
+
+                                GiWaits[0] = GlobalRenderer.FrameTimeline; // the head's signal and the tail's ride the frame timeline
+                                GiWaitValues[0] = AValue;
+                                ComputeWaitStages[0] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                                WaitCount = 1;
+                                if (Output->PrevBValue != 0)
+                                {
+                                        GiWaits[1] = GlobalRenderer.FrameTimeline;
+                                        GiWaitValues[1] = Output->PrevBValue;
+                                        ComputeWaitStages[1] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                                        WaitCount = 2;
+                                }
+                                Vk.ResetFences(GlobalRenderer.Device, 1, &Frame->GiFence);
+                                memset(&Submits[0], 0, sizeof(Submits[0]));
+                                Submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                                Submits[0].pNext = &TimelineInfo;
+                                Submits[0].waitSemaphoreCount = WaitCount;
+                                Submits[0].pWaitSemaphores = GiWaits;
+                                Submits[0].pWaitDstStageMask = ComputeWaitStages;
+                                Submits[0].signalSemaphoreCount = 1;
+                                Submits[0].pSignalSemaphores = &GlobalRenderer.GiTimeline;
+                                TimelineInfo.waitSemaphoreValueCount = WaitCount;
+                                TimelineInfo.pWaitSemaphoreValues = GiWaitValues;
+                                TimelineInfo.signalSemaphoreValueCount = 1;
+                                TimelineInfo.pSignalSemaphoreValues = &GValue;
+                                Submits[0].commandBufferCount = 1;
+                                Submits[0].pCommandBuffers = &Frame->GiCommand;
+                                if (Vk.QueueSubmit(GlobalRenderer.AsyncQueue, 1, &Submits[0], Frame->GiFence) == VK_SUCCESS)
+                                {
+                                        GiSubmitted = true;
+                                        Frame->GiSubmitted = true;
+                                }
+                        }
+                        if (GiSubmitted || !Output->FrameGiRecorded)
+                        {
+                                // [B] the graphics tail and the composition:
+                                // the tail signals where the next frame's GI
+                                // batch may start (its probes), the composition
+                                // waits the acquire like always
+                                memset(&Submits[0], 0, sizeof(Submits[0]));
+                                Submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                                Submits[0].pNext = &TimelineInfo;
+                                Submits[0].signalSemaphoreCount = 1;
+                                Submits[0].pSignalSemaphores = &GlobalRenderer.FrameTimeline; // the tail joins the head's timeline
+                                TimelineInfo.waitSemaphoreValueCount = 0;
+                                TimelineInfo.pWaitSemaphoreValues = NULL;
+                                TimelineInfo.signalSemaphoreValueCount = 1;
+                                TimelineInfo.pSignalSemaphoreValues = &BValue;
+                                Submits[0].commandBufferCount = 1;
+                                Submits[0].pCommandBuffers = &Frame->Command2;
+                                memset(&Submits[1], 0, sizeof(Submits[1]));
+                                Submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                                Submits[1].waitSemaphoreCount = 1;
+                                Submits[1].pWaitSemaphores = &Frame->AcquireSemaphore;
+                                Submits[1].pWaitDstStageMask = &WaitStage;
+                                Submits[1].commandBufferCount = 1;
+                                Submits[1].pCommandBuffers = &Frame->CompositionCommand;
+                                Submits[1].signalSemaphoreCount = 1;
+                                Submits[1].pSignalSemaphores = &RenderSemaphore;
+                                if (Vk.QueueSubmit(GlobalRenderer.Queue, 2, Submits, Frame->Fence) == VK_SUCCESS)
+                                {
+                                        TailSubmitted = true;
+                                }
+                        }
+                }
+                // only the values something actually signaled survive the frame
+                // (a failed submission's waits would hang the next frame)
+                Output->PrevGiValue = GiSubmitted ? GValue : 0;
+                Output->PrevBValue = TailSubmitted ? BValue : 0;
+                if (!TailSubmitted)
+                {
+                        RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant
+                        return false;
+                }
+                Frame->TimestampsWritten = true; // this submission resets and writes the slot's queries
+                Output->SubmissionSerial += 1;
         }
-        Frame->TimestampsWritten = true; // this submission resets and writes the slot's queries
-        Output->SubmissionSerial += 1;
+        else
+        {
+                // Two batches in one submission: the G-buffer, binning, the
+                // lighting, the inline GI and the resolve run without any wait,
+                // and only the composition batch waits on the acquire at the
+                // color attachment stage - a late image availability stalls the
+                // tone map alone, not the G-buffer pass.
+                memset(&Submits[0], 0, sizeof(Submits[0]));
+                Submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                Submits[0].commandBufferCount = 1;
+                Submits[0].pCommandBuffers = &Frame->Command;
+                memset(&Submits[1], 0, sizeof(Submits[1]));
+                Submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                Submits[1].waitSemaphoreCount = 1;
+                Submits[1].pWaitSemaphores = &Frame->AcquireSemaphore;
+                Submits[1].pWaitDstStageMask = &WaitStage;
+                Submits[1].commandBufferCount = 1;
+                Submits[1].pCommandBuffers = &Frame->CompositionCommand;
+                Submits[1].signalSemaphoreCount = 1;
+                Submits[1].pSignalSemaphores = &RenderSemaphore;
+                if (Vk.QueueSubmit(GlobalRenderer.Queue, 2, Submits, Frame->Fence) != VK_SUCCESS)
+                {
+                        RendererCore_SignalFenceBounded(Frame->Fence, Frame->AcquireSemaphore); // keep the fence invariant
+                        return false;
+                }
+                Frame->TimestampsWritten = true; // this submission resets and writes the slot's queries
+                Output->SubmissionSerial += 1;
+        }
 
         memset(&PresentInfo, 0, sizeof(PresentInfo));
         PresentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;

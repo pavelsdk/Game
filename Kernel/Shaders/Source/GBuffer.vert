@@ -8,6 +8,14 @@
 // stage the view-space position (the derivative TBN of the normal map).
 // The COLOR_0 vertex color passes through untouched: the fragment stage
 // multiplies it into the base color (glTF: factor * texture * vertex color).
+// Every variant also evaluates the M0 motion vector: the unjittered current
+// clip position against the previous frame's unjittered clip through the
+// draw's previous transform (a per-frame buffer of previous model matrices,
+// indexed by the push constant's draw index; -1 marks a draw without
+// history, a zero vector flagged dynamic), written into the velocity target
+// for the temporal resolve and the dynamic-pixel flag the GI feed reads. The
+// flag rides the velocity's z (an unused scalar output trips the interface
+// validation on the shared forward pipelines; a vector component does not).
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -29,7 +37,8 @@ layout(std140, set = 0, binding = 0) uniform FrameData
         vec4 ShadowSplit; // view-space far distance of each cascade
         vec4 ShadowTexel; // world texel size of each cascade (the normal offset scale)
         vec4 ShadowKernel; // PCF kernel radius of each cascade, in texels (the sun penumbra)
-        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z,w unused
+        vec4 ShadowParams; // x: shadows on, y: normal offset strength, z: the fitted range's end, w unused
+        mat4 PrevViewProj; // world space -> the previous frame's unjittered clip space (the motion vectors)
 } Frame;
 
 layout(push_constant) uniform PushData
@@ -39,7 +48,17 @@ layout(push_constant) uniform PushData
         vec4 MaterialParams; // x: roughness, y: metallic, z: normal scale, w: alpha cutoff
         vec4 Emissive; // rgb emission color, w emission strength (the fragment stage writes the emissive target)
         vec4 UvTransforms[8]; // the Mapping node (KHR_texture_transform) affine uv matrix per texture slot: two vec4s each, (a, b, offset.x, 0) and (c, d, offset.y, 0)
+        float DrawIndex; // the frame's draw list index into the previous-transform buffer, -1: no history
 } Push;
+
+// The previous model transforms of the frame's draws: five vec4s per draw -
+// the previous model matrix and the dynamic flag (a draw whose transform
+// changed or whose history is missing), the renderer pairs the lists at
+// record time.
+layout(std430, set = 2, binding = 0) readonly buffer DrawTransformsBuffer
+{
+        vec4 DrawTransforms[];
+};
 
 layout(location = 0) in vec3 InPosition;
 layout(location = 1) in vec3 InNormal;
@@ -52,20 +71,49 @@ layout(location = 2) out vec4 OutColor;
 #ifdef SHADER_TEXTURES
 layout(location = 3) out vec3 OutViewPosition;
 #endif
+layout(location = 4) out vec3 OutVelocity; // xy the unjittered motion (uv units per frame), z the dynamic flag (1: the draw's transform changed or it has no history)
 
 void main()
 {
         mat3 NormalMatrix = transpose(inverse(mat3(Push.Model)));
+        vec4 World = Push.Model * vec4(InPosition, 1.0);
 
 #ifdef SHADER_TEXTURES
-        vec4 ViewPosition = Frame.View * (Push.Model * vec4(InPosition, 1.0));
+        vec4 ViewPosition = Frame.View * World;
 
         gl_Position = Frame.Proj * ViewPosition;
         OutViewPosition = ViewPosition.xyz;
 #else
-        gl_Position = Frame.ViewProj * (Push.Model * vec4(InPosition, 1.0));
+        gl_Position = Frame.ViewProj * World;
 #endif
         OutNormal = mat3(Frame.View) * (NormalMatrix * InNormal);
         OutUv = InUv;
         OutColor = InColor;
+
+        // the motion vector: the previous model transform comes from the draw
+        // buffer; without one (a draw without history) the current model
+        // stands in, so the vector is zero and the pixel flags dynamic
+        mat4 PrevModel = Push.Model;
+        float Dynamic = 1.0;
+        if (Push.DrawIndex > -0.5)
+        {
+                int DrawIndex = int(Push.DrawIndex + 0.5);
+                vec4 E0 = DrawTransforms[DrawIndex * 5];
+                vec4 E1 = DrawTransforms[DrawIndex * 5 + 1];
+                vec4 E2 = DrawTransforms[DrawIndex * 5 + 2];
+                vec4 E3 = DrawTransforms[DrawIndex * 5 + 3];
+
+                PrevModel = mat4(E0, E1, E2, E3);
+                Dynamic = DrawTransforms[DrawIndex * 5 + 4].x;
+        }
+        vec2 CurUv = gl_Position.xy / gl_Position.w * 0.5 + 0.5 - Frame.Jitter.xy / vec2(Frame.Params.z, Frame.Params.w); // the unjittered position (the raster carries the subpixel offset)
+        vec4 PrevClip = Frame.PrevViewProj * (PrevModel * vec4(InPosition, 1.0));
+        if (PrevClip.w > 0.0)
+        {
+                OutVelocity = vec3(CurUv - (PrevClip.xy / PrevClip.w * 0.5 + 0.5), Dynamic);
+        }
+        else
+        {
+                OutVelocity = vec3(0.0, 0.0, Dynamic); // the previous frame put the point behind its camera: no trustworthy history sample
+        }
 }

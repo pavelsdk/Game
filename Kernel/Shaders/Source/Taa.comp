@@ -1,13 +1,14 @@
 #version 450
 
 // Temporal antialiasing resolve: one invocation per pixel of the jittered HDR
-// image. The pixel's view position is reconstructed from depth and reprojected
-// into the previous frame's clip space (Frame.Reproject, unjittered), giving
-// the history sample position (plus the previous frame's jitter, where the
-// point actually landed in the history raster). The history color is clamped
-// into the current 3x3 neighborhood box (limits ghosting of moving geometry:
-// there are no per-object motion vectors yet, so the reprojection is exact for
-// static geometry and camera motion only) and blended with a fixed feedback.
+// image. The history sample position comes from the M0 motion vector the
+// G-buffer vertex stage wrote (the unjittered current position against the
+// previous frame's unjittered view-projection through the draw's previous
+// transform: camera motion and moving geometry both reproject exactly; the
+// vector's z flags a dynamic pixel, and the resolve halves its history
+// feedback - the neighborhood clamp alone left visible trails on moving
+// geometry). The history color is clamped into the current 3x3 neighborhood
+// box (limits ghosting when the vectors miss) and blended with the feedback.
 // TaaParams.x = 0 disables the history (the pass becomes a copy), y = 0 marks
 // it invalid (the first frame after a resize: the resolve buffer holds no
 // usable image).
@@ -41,6 +42,7 @@ layout(set = 1, binding = 0) uniform sampler2D CurrentSampler; // this frame's H
 layout(set = 1, binding = 1) uniform sampler2D HistorySampler; // the previous resolve
 layout(set = 1, binding = 2) uniform sampler2D DepthSampler;
 layout(set = 1, binding = 3, rgba16f) writeonly uniform image2D ResolveImage;
+layout(set = 1, binding = 4) uniform sampler2D VelocitySampler; // the M0 motion vector, z the dynamic-pixel flag
 
 void main()
 {
@@ -61,34 +63,37 @@ void main()
         {
                 vec2 Texel = 1.0 / vec2(Size);
                 vec2 Uv = (vec2(Pixel) + 0.5) * Texel;
-                vec4 Clip = vec4(Uv * 2.0 - 1.0, Depth, 1.0);
-                vec4 ViewPosition = Frame.InvProj * Clip; // the jittered inverse removes the jitter
-                vec4 PrevClip = Frame.Reproject * vec4(ViewPosition.xyz / ViewPosition.w, 1.0);
-                if (PrevClip.w > 0.0)
+                vec4 Velocity = texelFetch(VelocitySampler, Pixel, 0);
+                // the history raster position: the pixel's unjittered position,
+                // back along the motion vector, forward onto the previous
+                // frame's jitter (the vertex stage measured both frames
+                // unjittered, so both jitters translate the lookup by hand)
+                vec2 PrevUv = Uv - Frame.Jitter.xy * Texel + Frame.Jitter.zw * Texel - Velocity.xy;
+                if (PrevUv.x >= 0.0 && PrevUv.x <= 1.0 && PrevUv.y >= 0.0 && PrevUv.y <= 1.0)
                 {
-                        vec2 PrevUv = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5 + Frame.Jitter.zw * Texel;
-                        if (PrevUv.x >= 0.0 && PrevUv.x <= 1.0 && PrevUv.y >= 0.0 && PrevUv.y <= 1.0)
-                        {
-                                vec3 Min = Current;
-                                vec3 Max = Current;
+                        vec3 Min = Current;
+                        vec3 Max = Current;
 
-                                for (int Y = -1; Y <= 1; ++Y)
+                        for (int Y = -1; Y <= 1; ++Y)
+                        {
+                                for (int X = -1; X <= 1; ++X)
                                 {
-                                        for (int X = -1; X <= 1; ++X)
+                                        if (X == 0 && Y == 0)
                                         {
-                                                if (X == 0 && Y == 0)
-                                                {
-                                                        continue;
-                                                }
-                                                ivec2 Neighbor = clamp(Pixel + ivec2(X, Y), ivec2(0), Size - ivec2(1));
-                                                vec3 Color = texelFetch(CurrentSampler, Neighbor, 0).rgb;
-                                                Min = min(Min, Color);
-                                                Max = max(Max, Color);
+                                                continue;
                                         }
+                                        ivec2 Neighbor = clamp(Pixel + ivec2(X, Y), ivec2(0), Size - ivec2(1));
+                                        vec3 Color = texelFetch(CurrentSampler, Neighbor, 0).rgb;
+                                        Min = min(Min, Color);
+                                        Max = max(Max, Color);
                                 }
-                                vec3 History = clamp(texture(HistorySampler, PrevUv).rgb, Min, Max);
-                                Result = mix(Current, History, Frame.TaaParams.x);
                         }
+                        vec3 History = clamp(texture(HistorySampler, PrevUv).rgb, Min, Max);
+                        // a dynamic pixel reprojects exactly, but its history
+                        // still lags the shading of a moving surface: trust it
+                        // half as far
+                        float Feedback = Velocity.z > 0.5 ? Frame.TaaParams.x * 0.5 : Frame.TaaParams.x;
+                        Result = mix(Current, History, Feedback);
                 }
         }
         imageStore(ResolveImage, Pixel, vec4(Result, 1.0));

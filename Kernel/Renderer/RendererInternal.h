@@ -21,9 +21,10 @@
 
 // Timestamps written per frame slot: frame start, after the shadow cascades,
 // after the G-buffer pass, after light binning, after lighting, after the
-// forward alpha pass, after the GI probe update, after the TAA resolve,
-// after composition.
-#define RENDERER_TIMESTAMP_QUERIES 9
+// forward alpha pass, the GI batch's start and end (its own pair: the async
+// compute batch runs beside the graphics tail, a single span's endpoints
+// would straddle two queues), after the TAA resolve, after composition.
+#define RENDERER_TIMESTAMP_QUERIES 10
 
 // Bounded surface format enumeration; a surface with more formats than this
 // is scanned truncated (the bounded query returns VK_INCOMPLETE).
@@ -50,6 +51,11 @@
 #define RENDERER_LOCAL_SHADOW_SIZE 256
 #define RENDERER_LOCAL_SHADOW_PAGES 16
 #define RENDERER_LOCAL_SHADOW_REFRESH 8
+
+/* The per-frame draw transform buffer's capacity (the M0 motion vectors): a
+ * draw past it renders without a previous transform (a zero motion vector,
+ * flagged dynamic). Blender kit scenes sit well below it. */
+#define RENDERER_MAX_DRAWS 4096
 
 /* Every Vulkan command the module uses, resolved at initialization
  * (instance level via vkGetInstanceProcAddr, device level via
@@ -183,6 +189,14 @@ typedef struct RendererState
         VkDevice Device;
         U32 QueueFamily;
         VkQueue Queue;
+        U32 AsyncFamily; // (U32)-1: the adapter exposes no compute-only family, the GI records inline on the graphics queue
+        VkQueue AsyncQueue; // the async compute queue of the GI batch (VK_NULL_HANDLE without a family)
+        U32 AsyncTimestampValidBits; // 0: the async family cannot write timestamps, the GI batch's span reads 0
+        VkSemaphore GiTimeline; // the GI batch's timeline: the batch signals it when the probes are ready, the next frame's head waits it (core Vulkan 1.2)
+        VkSemaphore FrameTimeline; // the graphics frame's timeline: the head and the tail signal it, the GI batch waits it (the frame timeline and the GI one are separate because the two queues signal concurrently and a timeline's values must strictly increase in execution order)
+        U64 TimelineNext; // the next unissued timeline value (one A, B and G triplet per frame, globally monotonic across outputs)
+        U32 SharingFamilies[2]; // the families every buffer and image is created CONCURRENT over (the graphics family alone while there is no async family)
+        U32 SharingFamilyCount;
         VkPhysicalDeviceMemoryProperties MemoryProperties;
         VkPipelineCache PipelineCache; // shared by every pipeline creation
         RendererOutput* Outputs; // every live output, for deferred delete progress tracking
@@ -234,6 +248,7 @@ typedef struct RendererGpuFrame
         F32 ShadowTexel[4]; // world texel size of each cascade (the normal offset scale)
         F32 ShadowKernel[4]; // PCF kernel radius of each cascade, in texels (the sun penumbra)
         F32 ShadowParams[4]; // x: shadows on, y: normal offset strength, z: the fitted range's end (the fade), w unused
+        F32 PrevViewProj[16]; // world space -> the previous frame's unjittered clip space (the G-buffer vertex stage's motion vectors)
 } RendererGpuFrame;
 
 typedef struct RendererGpuLight
@@ -303,13 +318,18 @@ typedef struct RendererTexture
 typedef struct RendererFrame
 {
         VkCommandBuffer Command; // G-buffer, binning, lighting and the TAA resolve: never waits on the acquire
+        VkCommandBuffer Command2; // the async path's second graphics batch: lighting, forward and the resolve (idle while the GI records inline)
         VkCommandBuffer CompositionCommand; // swapchain transition and composition: waits on the acquire
+        VkCommandBuffer GiCommand; // the async GI batch on the compute queue (VK_NULL_HANDLE while the GI records inline)
         VkFence Fence;
+        VkFence GiFence; // the async GI batch's completion (created signaled, waited at BeginFrame beside the frame fence)
+        Bool GiSubmitted; // the slot's async GI batch is in flight: its fence is worth waiting on
         VkSemaphore AcquireSemaphore;
         VkDescriptorSet FrameSet; // set 0 of the frame uniform and the local shadow page table
         RendererBuffer FrameUniform; // mapped
         RendererBuffer LightBuffer; // mapped
         RendererBuffer LocalShadowBuffer; // mapped: the page table of the frame (RendererGpuLocalShadows)
+        RendererBuffer DrawTransforms; // mapped: the frame's per-draw previous model matrices + dynamic flags (the M0 motion vectors)
         U32 ToneMap; // RendererToneMap* of this frame, pushed to the composition
         Bool TimestampsWritten; // false until the slot's command buffer (which resets and writes its queries) has been submitted at least once
 } RendererFrame;
@@ -395,6 +415,7 @@ struct RendererOutput
         RendererImage Albedo;
         RendererImage Normal;
         RendererImage Emissive; // the emission color * strength (HDR): added by the lighting pass after the lights
+        RendererImage Velocity; // the M0 motion vector (xy, uv per frame) + the dynamic-pixel flag (z): written by the G-buffer pass, read by the TAA resolve and the GI feed
         RendererImage Depth;
         RendererImage Hdr;
         RendererImage Resolve[2]; // the TAA ping-pong: ResolveIndex is written, the other is the history
@@ -408,11 +429,13 @@ struct RendererOutput
         VkDescriptorSetLayout FrameSetLayout; // set 0: frame uniform
         VkDescriptorSetLayout ComputeSetLayout; // set 1: g-buffer, lights, clusters, hdr
         VkDescriptorSetLayout ForwardSetLayout; // set 1 of the forward pass: lights and cluster light lists
-        VkDescriptorSetLayout TaaSetLayout; // set 1 of the resolve: hdr, history, depth, resolve
+        VkDescriptorSetLayout TaaSetLayout; // set 1 of the resolve: hdr, history, depth, velocity, resolve
         VkDescriptorSetLayout CompositionSetLayout; // set 0: resolve sampler
+        VkDescriptorSetLayout DrawSetLayout; // set 2 of the G-buffer and forward pipelines: the per-draw previous transforms (the motion vectors)
         VkDescriptorPool DescriptorPool;
         VkDescriptorSet ComputeSets[RENDERER_MAX_FRAMES]; // set 1 per frame (lights binding differs)
         VkDescriptorSet ForwardSets[RENDERER_MAX_FRAMES]; // set 1 of the forward pass per frame (lights binding differs)
+        VkDescriptorSet DrawSets[RENDERER_MAX_FRAMES]; // set 2 per frame: the per-draw previous transforms
         VkDescriptorSet TaaSets[2]; // parity of the resolve: 0 writes Resolve[0], 1 writes Resolve[1]
         VkDescriptorSet CompositionSets[2]; // parity of the resolve: samples the just-resolved image
         VkPipelineLayout GBufferPipelineLayout;
@@ -445,13 +468,18 @@ struct RendererOutput
         VkPipeline TaaPipeline;
         VkPipeline CompositionPipeline;
         VkCommandPool CommandPool;
+        VkCommandPool GiCommandPool; // the async GI batch's pool (the compute family; unused while the GI records inline)
         U32 FrameSlotCount; // frames in flight
         U32 FrameIndex;
         RendererFrame Frames[RENDERER_MAX_FRAMES];
         VkQueryPool TimestampPool; // RENDERER_TIMESTAMP_QUERIES per frame slot
         RendererClusterGrid Cluster;
         ContainerArray* Draws; // RendererDraw elements, cleared every frame
+        ContainerArray* PrevDraws; // the previous frame's draws (the motion-vector pairing at record time)
         ContainerArray* ForwardDraws; // RendererForwardDraw elements, the sorted blended draws of the frame
+        U64 PrevGiValue; // the timeline value the previous frame's async GI batch signaled (0: it ran none)
+        U64 PrevBValue; // the timeline value the previous frame's graphics tail signaled
+        Bool FrameGiRecorded; // this frame's GI batch recorded (the async submit and the timeline waits key off it)
         Bool FrameBegun;
         Bool Recreate; // swapchain out of date or suboptimal, rebuild at next begin
         Bool FrameValid; // BeginFrame succeeded, EndFrame may record

@@ -37,31 +37,44 @@
                         perspective page, a point light's full sphere as one octahedral
                         page per ranked light, the most important page every frame and
                         the rest staggered by age, the way PhosphorGI rotates its
-                        clipmap levels), (2) G-buffer pass (albedo+metallic, normal+roughness, emission
-                        (HDR), D32 depth), (3) compute light binning into a 16x16x16-ish
-                        view-space cluster grid (boxes derived in the shader), (4) clustered
-                        deferred lighting (GGX + Lambert, the sun term carries the shadow
-                        cascades' PCF with a normal offset, the clustered lights carry
-                        their local shadow page's PCF - or, below PhosphorGI's full
-                        quality, the per-cluster visibility bit the binning pass bakes
-                        from the same pages, one fetch instead of the per-pixel
-                        kernel - the emission added after
-                        the lights) into an RGBA16F HDR image, (5) the forward alpha pass
-                        (the alpha blended materials - Blender's Alpha Blend - shade with
-                        the same clustered lights and local shadow pages and blend into
-                        the HDR image, sorted back to front, testing but not writing
-                        depth), (6) the temporal
-                        antialiasing resolve (a subpixel-jittered projection, depth
-                        reprojection and a neighborhood-clamped history blend; disabling
-                        it turns the pass into a copy), (7) the PhosphorGI probe
-                        update (the irradiance probe clipmap blends toward a
-                        stochastic sample of the frame's pixels, each relit with the
-                        diffuse feed - the sun with its shadow, the local light pages,
-                        the punctual lights and the previous frame's grid;
-                        Gi_RecordUpdate of
-                        Kernel/Gi records it here, one level rotating per frame),
-                        (8) fullscreen tone mapping (AgX by default - Blender's
-                        view transform - or ACES / linear) into the swapchain image.
+                        clipmap levels), (2) G-buffer pass (albedo+metallic,
+                        normal+roughness, emission (HDR), the M0 motion vector +
+                        dynamic-pixel flag target, D32 depth; every draw's vertex stage
+                        reprojects unjittered through its previous transform - the
+                        renderer pairs the frame's draw list with the last one's - so
+                        the velocity target carries camera motion and moving geometry
+                        alike), (3) compute light binning into a 16x16x16-ish
+                        view-space cluster grid (boxes derived in the shader), (4)
+                        clustered deferred lighting (GGX + Lambert, the sun term carries
+                        the shadow cascades' PCF with a normal offset, the clustered
+                        lights carry their local shadow page's PCF - or, below
+                        PhosphorGI's full quality, the per-cluster visibility bit the
+                        binning pass bakes from the same pages, one fetch instead of the
+                        per-pixel kernel - the emission added after the lights; the
+                        background pixels render the analytic sky the GI's probe
+                        misses read) into an RGBA16F HDR image, (5) the forward alpha
+                        pass (the alpha blended materials - Blender's Alpha Blend -
+                        shade with the same clustered lights and local shadow pages and
+                        blend into the HDR image, sorted back to front, testing but not
+                        writing depth), (6) the PhosphorGI world batch and probe update
+                        (the box clear, the G-buffer feed that marks and carves the
+                        world SDF and relights samples into the lit surface cache,
+                        the relaxation sweeps, the request relight, then the traced
+                        probe update - one or two rotating levels per frame - whose
+                        miss term is the analytic sky; on an adapter with a
+                        compute-only family the whole batch records onto a dedicated
+                        async compute queue through one timeline semaphore, overlapping
+                        the lighting, the forward pass and the resolve below, with the
+                        probe textures ping-ponging per update so the batch rewrites
+                        one pair while the gathers read the other; otherwise it records
+                        inline between the forward pass and the resolve), (7) the
+                        temporal antialiasing resolve (a subpixel-jittered projection,
+                        motion-vector reprojection - a dynamic pixel trusts its history
+                        half as far - and a neighborhood-clamped history blend;
+                        disabling it turns the pass into a copy), (8) fullscreen tone
+                        mapping (the Khronos PBR Neutral operator - Blender 4.2's view
+                        transform, what the game layer selects - or AgX, ACES, the Hable
+                        curve, linear) into the swapchain image.
         - Lights are glTF / KHR_lights_punctual lights: the loader converts
                         Blender's exported photometry to the radiometric units the
                         engine shades (a light's Intensity W/sr, the sun's color
@@ -303,11 +316,13 @@ typedef struct RendererCamera
 /* Point light in world space. Color is linear, Intensity is radiometric
 * W/sr (Blender's exporter writes candela, W x 683 / 4pi; the loader
 * divides the 683 out so a scene lit in Blender renders with comparable
-* brightness), Radius is the light's reach: the falloff is
-* (1 - (d/Radius)^4)^2 / d^2 (exactly zero at the reach; the loader treats
-* an authored glTF range as the half-reach, so the radius lands at twice
-* the authored meters - an interior light then reaches the walls around it
-* instead of dying between them). EmitterRadius is
+* brightness), Radius is the light's reach: the falloff is a smootherstep
+* window over the outer reach divided by d^2 (about 90 percent of 1/d^2 at a
+* third of the reach, exactly zero at the reach itself; the loader maps an
+* authored glTF range onto a third of the radius, so the fade band lands at
+* three times the authored meters - an interior light then eases out over
+* the walls around it instead of drawing its radius as a visible circle on
+* them). EmitterRadius is
 * the physical size of the emitter (Blender's light Radius; glTF does not
 * carry it, so authored scenes leave it zero): it scales the local shadow
 * page's penumbra, defaulting per light type (0.1 m point, 0.05 m spot). */

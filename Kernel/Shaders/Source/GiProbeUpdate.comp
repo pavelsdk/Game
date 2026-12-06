@@ -1,13 +1,24 @@
 #version 450
 
-// GiProbeUpdate.comp - the PhosphorGI irradiance probe update (the design
-// document's radiance/irradiance grid, sections 5.1 and 6.4): one thread per
-// probe of the rotating update level (one level per frame, so every level
-// refreshes within LevelCount frames). Each probe traces a stochastic set
-// of jittered rays through the world SDF and blends its directional
-// irradiance E(n) = A + B*n toward what they find: A is the mean irradiance,
-// B the linear direction term (a first order fit of the hemisphere
-// integral, exact for constant and linear radiance over the sphere).
+// GiProbeUpdate.comp - the PhosphorGI radiance/irradiance grid update (the
+// design document's sections 5.1 and 6.4): one thread per probe of the
+// rotating update level (one level per frame, so every level refreshes
+// within LevelCount frames). Each probe owns an 8x8 octahedral radiance map
+// (R11G11B10F, the level-stacked 3D texture packs a probe's map as an 8x8
+// block): the traced rays blend into the map's texels - the design's
+// "every texel of a selected probe traces one jittered ray", the quality's
+// ray count a strided subset of the 64 texels rotating per frame - and the
+// irradiance the shading gathers is projected from the blended map to SH L1
+// (section 6.4's "project each probe to SH L1 so pixels and dynamic objects
+// can use cheap trilinear sampling"): the cosine-convolved first order fit
+// E(n) = A + B*n with A = 1/4 * sum(w * L) and B = 1/2 * sum(w * L * D),
+// the w the map texels' solid angles (the octahedral parameterization is
+// not equal-area, the exact Jacobian 1/|p|^3 at the texel centers, normalized
+// so the 64 weights sum to 4 pi). The map's directional history carries the
+// convergence: a settled probe's whole sphere stays stable while its texels
+// keep sipping new radiance, and the A/B terms derive from the complete
+// blended distribution every update instead of one frame's Monte Carlo
+// estimate.
 //
 // The tracing is the design's radiance grid update proper: a ray hit reads
 // the lit surface cache (fed by the G-buffer feed pass and filled by the
@@ -15,10 +26,13 @@
 // stale cell queues a request and falls back onto the previous frame's
 // grid at the hit, so an unseen surface starts from the ambient-ish estimate
 // and converges as its request lands; a miss (the ray escapes the clip
-// ladder or the step budget ends it) reads the sky term - the flat ambient
-// the engine carries. The probes no longer gather the screen directly: the
-// view-dependence of the screen-fed v1 is gone, what the camera merely
-// looked at a second ago keeps feeding the probes through the cache.
+// ladder or the step budget ends it) reads the sky term - the analytic
+// directional sky of the design's "sky as real light" (a zenith-weighted
+// gradient around the ambient's mean plus the sun's aureole), not the flat
+// ambient the earlier updates carried. The probes no longer gather the
+// screen directly: the view-dependence of the screen-fed v1 is gone, what
+// the camera merely looked at a second ago keeps feeding the probes through
+// the cache.
 //
 // The push constant picks the level: -1 clears the whole stacked texture
 // (the first use defines the content).
@@ -46,9 +60,11 @@ layout(std140, set = 1, binding = 0) uniform GiData
 } Gi;
 layout(set = 1, binding = 1, rgba16f) uniform image3D ProbesAStorage; // rgb = the A term, a = the convergence age
 layout(set = 1, binding = 2, rgba16f) uniform image3D ProbesBStorage; // rgb = the B term
-layout(set = 1, binding = 3) uniform sampler3D ProbesA; // the history read
+layout(set = 1, binding = 3) uniform sampler3D ProbesA; // the history read (the ping-pong pair's other parity)
 layout(set = 1, binding = 4) uniform sampler3D ProbesB;
 layout(set = 1, binding = 5, r8) uniform image3D Sdf; // the world SDF the rays trace
+layout(set = 1, binding = 10, r11f_g11f_b10f) uniform image3D RadianceStorage; // the radiance map, storage write (this update's parity)
+layout(set = 1, binding = 11) uniform sampler3D Radiance; // the radiance map, the history read (the other parity)
 layout(std430, set = 1, binding = 6) readonly buffer CacheKeysBuffer
 {
         uint CacheKeys[]; // the surface cache's cell fingerprints
@@ -108,6 +124,45 @@ const uint CacheProbeDepth = 4u;
 // sampled level, so an under-propagated field cannot stall the walk).
 const int TraceSteps = 48;
 const float TraceMinStepVoxels = 0.5;
+// The radiance map's octahedral resolution per axis (the design's 8x8).
+const int MapWidth = 8;
+
+// The octahedron point of a map position in [-1, 1] (the inverse of the
+// OctaDirToUv mapping the local light pages use in Lighting.comp /
+// LocalShadow.vert: the wrap hemisphere is x < 0, the fold rides the world
+// up axis - the same fold, so the map and the pages stay one
+// parameterization): the point is unnormalized with |p|_1 = 1, its length
+// feeds the solid-angle weight, its normalization the texel's direction.
+
+vec3 OctaUvToPoint(vec2 Uv)
+{
+        vec3 N = vec3(1.0 - abs(Uv.x) - abs(Uv.y), Uv.x, Uv.y);
+        if (N.x < 0.0)
+        {
+                vec2 P = N.yz;
+                N.yz = (1.0 - abs(P.yx)) * vec2(P.x >= 0.0 ? 1.0 : -1.0, P.y >= 0.0 ? 1.0 : -1.0);
+        }
+        return N;
+}
+
+// The analytic sky of the design's "sky as real light": the ambient is the
+// sky's cosine-weighted mean radiance, the gradient leans the zenith bright
+// (mean one under the cosine kernel, so the all-miss case still reproduces
+// the flat ambient's mean irradiance the gathers fall back to), a tight
+// forward-scatter aureole rides the sun, and rays below the horizon read
+// the flat mean (the ground's average bounce). Keep in sync with the
+// background sky of Lighting.comp.
+
+vec3 SkyRadiance(vec3 Direction)
+{
+        if (Direction.y <= 0.0)
+        {
+                return Frame.Ambient.rgb; // below the horizon: the flat mean, not the underside of the sky model
+        }
+        vec3 ToSun = normalize(-(transpose(mat3(Frame.View)) * Frame.SunDirection.xyz)); // the uniform carries the travel direction, view space
+        vec3 Sky = Frame.Ambient.rgb * (0.7 + 0.45 * Direction.y);
+        return Sky + Frame.SunColor.rgb * 0.05 * pow(max(dot(Direction, ToSun), 0.0), 32.0);
+}
 
 uint Hash(uint V)
 {
@@ -275,7 +330,7 @@ vec3 TraceRay(vec3 Origin, vec3 Direction)
         int Level = SdfLevelFor(distance(Origin, Frame.ViewPosition.xyz));
         if (Level < 0)
         {
-                return Frame.Ambient.rgb; // the probe sits outside the clip ladder: the sky term
+                return SkyRadiance(Direction); // the probe sits outside the clip ladder: the sky term
         }
         if (SdfDistance(Origin, Level) <= 0.0)
         {
@@ -287,7 +342,7 @@ vec3 TraceRay(vec3 Origin, vec3 Direction)
                 int Level = SdfLevelFor(distance(Position, Frame.ViewPosition.xyz));
                 if (Level < 0)
                 {
-                        return Frame.Ambient.rgb; // the ray escaped the clip ladder: the sky term
+                        return SkyRadiance(Direction); // the ray escaped the clip ladder: the sky term
                 }
                 float Voxel = Gi.SdfOrigin[Level].w;
                 float D = SdfDistance(Position, Level);
@@ -298,10 +353,10 @@ vec3 TraceRay(vec3 Origin, vec3 Direction)
                 Distance += max(D, Voxel * TraceMinStepVoxels);
                 if (Distance > Gi.World.y)
                 {
-                        return Frame.Ambient.rgb; // the trace distance of the quality preset ended the walk
+                        return SkyRadiance(Direction); // the trace distance of the quality preset ended the walk
                 }
         }
-        return Frame.Ambient.rgb; // the step budget: a miss (an under-propagated field converges over frames)
+        return SkyRadiance(Direction); // the step budget: a miss (an under-propagated field converges over frames)
 }
 
 void main()
@@ -309,11 +364,20 @@ void main()
         int Width = textureSize(ProbesA, 0).x; // the probe count per axis
         ivec3 Cell = ivec3(gl_GlobalInvocationID.xyz);
 
-        // the clear mode: the invocation covers the whole stacked depth
+        // the clear mode: the invocation covers the whole stacked depth of
+        // this update's parity (the pair's other parity stays untouched until
+        // the next update writes it - the concurrent gathers read that one,
+        // and a cross-queue clear of it would race them)
         if (Push.Level < -0.5)
         {
+                ivec3 MapBase = ivec3(Cell.x * MapWidth, Cell.y * MapWidth, Cell.z);
+
                 imageStore(ProbesAStorage, Cell, vec4(0.0));
                 imageStore(ProbesBStorage, Cell, vec4(0.0));
+                for (int T = 0; T < MapWidth * MapWidth; ++T)
+                {
+                        imageStore(RadianceStorage, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), vec4(0.0));
+                }
                 return;
         }
         int Level = int(Push.Level + 0.5);
@@ -322,11 +386,11 @@ void main()
                 return;
         }
         ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
+        ivec3 MapBase = ivec3(Cell.x * MapWidth, Cell.y * MapWidth, Texel.z); // the probe's map block: an 8x8 tile at the probe's stacked depth
 
         vec3 Voxel = vec3(Gi.Origin[Level].w);
         vec3 ProbePos = Gi.Origin[Level].xyz + (vec3(Cell) + 0.5) * Voxel;
         vec4 HistoryA = texelFetch(ProbesA, Texel, 0);
-        vec3 HistoryB = texelFetch(ProbesB, Texel, 0).rgb;
         float Age = HistoryA.a;
 
         // the clips walked with the camera this frame: every probe position
@@ -337,54 +401,91 @@ void main()
         {
                 Age *= 0.25;
         }
+        // the age-based blend of the map's texels: a fresh probe takes the
+        // traced radiance whole, a settled probe averages - the floor keeps
+        // slow changes propagating
+        float Alpha = clamp(1.0 / (1.0 + Age * 0.5), 0.06, 1.0);
 
         // the seed walks per probe and per frame, so every probe traces its
-        // own stochastic set of directions and the sets rotate
+        // own jittered directions and the strided texel subsets rotate
         uint Seed = Hash((uint(Gi.Params.w) ^ 0x9e3779b9u) * 2654435761u
                 + uint(Cell.x) * 1597334677u + uint(Cell.y) * 3812015801u + uint(Cell.z) * 2798796415u);
         int Rays = int(Gi.Params.z);
-        vec3 SumA = vec3(0.0);
-        vec3 SumB = vec3(0.0);
+        uint Offset = Seed & 63u; // the frame's rotation of the strided texel subset
+
+        // the map's history: the 64 texels of the probe's block, blended per
+        // texel by the trace below (a texel without a ray this update keeps
+        // its value - the directional history is the convergence)
+        vec3 Map[64];
+        for (int T = 0; T < MapWidth * MapWidth; ++T)
+        {
+                Map[T] = texelFetch(Radiance, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), 0).rgb;
+        }
+
+        // the traced rays: the design's "every texel of a selected probe
+        // traces one jittered ray" - the quality's ray count covers a strided
+        // subset of the 64 texels (every texel refreshes within ceil(64/rays)
+        // updates, the subset rotating with the frame), each ray jittered
+        // within its texel's square so the per-texel history sips a new
+        // sample every update
         for (int Ray = 0; Ray < Rays; ++Ray)
         {
+                int T = int((uint(Ray) * 64u + uint(Rays) / 2u) / uint(Rays) + Offset) & 63;
                 Seed = Hash(Seed);
                 float U = float(Seed & 0xffffu) * (1.0 / 65536.0);
                 Seed = Hash(Seed);
                 float V = float(Seed & 0xffffu) * (1.0 / 65536.0);
-                // the uniform sphere direction of the jittered pair
-                float Z = 1.0 - 2.0 * U;
-                float R = sqrt(max(0.0, 1.0 - Z * Z));
-                float Phi = 6.28318530 * V;
-                vec3 Direction = vec3(R * cos(Phi), R * sin(Phi), Z);
-                vec3 Radiance = TraceRay(ProbePos, Direction);
-                SumA += Radiance;
-                SumB += Radiance * Direction;
+                vec2 Uv = (vec2(float(T % MapWidth), float(T / MapWidth)) + vec2(U, V))
+                        / float(MapWidth) * 2.0 - 1.0;
+                vec3 Direction = normalize(OctaUvToPoint(Uv));
+                Map[T] = mix(Map[T], TraceRay(ProbePos, Direction), Alpha);
         }
 
-        // the integral estimate over the linear model L(D) = l0 + l1 * D,
-        // irradiance E(n) = A + B * n (the clamped cosine kernel's
-        // Funk-Hecke moments: A = integral(L) / 4 and B = integral(L * D) /
-        // 2, the integrals over the sphere): the uniform J-direction
-        // sampling gives A = pi / J * sum(L) and B = 2 pi / J * sum(L * D)
-        float ScaleA = 3.14159265 / float(Rays);
-        float ScaleB = 6.28318530 / float(Rays);
-        vec3 NewA = SumA * ScaleA;
-        vec3 NewB = SumB * ScaleB;
-
-        // the age-based blend: a fresh probe takes the new data whole, a
-        // settled probe averages - the floor keeps slow changes propagating
-        float Alpha = clamp(1.0 / (1.0 + Age * 0.5), 0.06, 1.0);
-        // the tolerance clamp of the accumulated terms: the bounces can
-        // never exceed the plausible irradiance of the scene (pi times the
-        // radiance bound the feed and the relight clamp into), and a
-        // history some runaway saturated heals within a few updates - the
-        // blend alone cannot pull an inf back down
+        // the tolerance clamp of the accumulated map: the bounces can never
+        // exceed the plausible radiance of the scene (the same bound the feed
+        // and the relight clamp into), and a history some runaway saturated
+        // heals within a few updates - the blend alone cannot pull an inf
+        // back down
         vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
+        for (int T = 0; T < MapWidth * MapWidth; ++T)
+        {
+                Map[T] = clamp(Map[T], vec3(0.0), Plausible);
+        }
+
+        // the SH L1 projection of the blended map (the irradiance grid,
+        // derived from the radiance grid the way the design's 5.1 table
+        // asks): A = 1/4 * sum(w * L) and B = 1/2 * sum(w * L * D) over the
+        // texels, the w the texels' solid angles - the octahedral
+        // parameterization is not equal-area, the exact Jacobian 1/|p|^3 at
+        // each texel center, normalized so the 64 weights sum to 4 pi (the
+        // cosine-convolved first order fit, exact for constant and linear
+        // radiance over the sphere)
+        vec3 NewA = vec3(0.0);
+        vec3 NewB = vec3(0.0);
+        float WeightSum = 0.0;
+        for (int T = 0; T < MapWidth * MapWidth; ++T)
+        {
+                vec2 Uv = (vec2(float(T % MapWidth), float(T / MapWidth)) + 0.5) / float(MapWidth) * 2.0 - 1.0;
+                vec3 P = OctaUvToPoint(Uv);
+                float Length = length(P);
+                vec3 Direction = P / Length;
+                float W = 1.0 / (Length * Length * Length);
+                WeightSum += W;
+                imageStore(RadianceStorage, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), vec4(Map[T], 0.0));
+                // accumulate unnormalized; the weights scale to 4 pi below
+                NewA += W * Map[T];
+                NewB += W * Map[T] * Direction;
+        }
+        NewA *= 0.25 * 12.5663706 / WeightSum;
+        NewB *= 0.5 * 12.5663706 / WeightSum;
+
+        // the A/B tolerance clamp: the bounces can never exceed the plausible
+        // irradiance of the scene (pi times the radiance bound)
         vec3 Bound = Plausible * 3.14159265;
         vec4 OutA;
-        OutA.rgb = clamp(mix(HistoryA.rgb, NewA, Alpha), vec3(0.0), Bound);
+        OutA.rgb = clamp(NewA, vec3(0.0), Bound);
         OutA.a = min(Age + 1.0, 63.0); // the convergence age rides the A term's alpha
-        vec3 OutB = clamp(mix(HistoryB, NewB, Alpha), vec3(-2.0) * Bound, vec3(2.0) * Bound);
+        vec3 OutB = clamp(NewB, vec3(-2.0) * Bound, vec3(2.0) * Bound);
         imageStore(ProbesAStorage, Texel, OutA);
         imageStore(ProbesBStorage, Texel, vec4(OutB, 0.0));
 }

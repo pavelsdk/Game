@@ -69,9 +69,9 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->SunColor[0] = 0.25f;
         Environment->SunColor[1] = 0.23f;
         Environment->SunColor[2] = 0.2f;
-        Environment->AmbientColor[0] = 0.03f; // a rough stand-in for Blender's world lighting (glTF carries no environment)
+        Environment->AmbientColor[0] = 0.03f; // a rough stand-in for Blender's world lighting (glTF carries no environment): neutral gray - the tone maps' toes boost the saturation of dark pixels, so a tinted ambient would shift every shadow's hue
         Environment->AmbientColor[1] = 0.03f;
-        Environment->AmbientColor[2] = 0.04f;
+        Environment->AmbientColor[2] = 0.03f;
         Environment->Exposure = 1.0f; // Blender's default exposure (0 EV): the tone map below matches the viewport
         Environment->SunAngularDiameter = 0.0091829f; // Blender's default Sun Angle (0.526 degrees): the shadow penumbra of the cascades
         Environment->ToneMapping = RendererToneMapNeutral; // the Khronos PBR Neutral view transform: PBR content keeps its colour and saturation through the shoulder
