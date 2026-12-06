@@ -8,7 +8,10 @@
 //   1 = the ACES filmic approximation (Narkowicz),
 //   2 = the Hable filmic curve (the Uncharted 2 operator), the Source 2
 //       style look: punchy highlights, a filmic toe,
-//   3 = linear (a plain clamp, for LDR authored content).
+//   3 = the Khronos PBR Neutral operator (2023, Blender 4.2's "Khronos PBR
+//       Neutral"): built for PBR content, the base colour and its saturation
+//       survive the shoulder (no hue shift, no washed-out highlights),
+//   4 = linear (a plain clamp, for LDR authored content).
 
 layout(set = 0, binding = 0) uniform sampler2D ResolveSampler;
 
@@ -107,6 +110,32 @@ vec3 HableToneMapping(vec3 Color)
         return clamp(HableCurve(Color) / HableCurve(WhitePoint), 0.0, 1.0);
 }
 
+/* The Khronos PBR Neutral tone mapper (KhronosGroup/ToneMapping, 2023 -
+ * Blender 4.2 ships it as the "Khronos PBR Neutral" view transform):
+ * made for PBR content, so the base colour and its saturation survive the
+ * shoulder - no hue shift, the colour is exact in [0.08, 0.8] and the
+ * highlights desaturate only partially as they roll off. Input: linear sRGB
+ * (rec 709 primaries) HDR, output: linear sRGB. */
+vec3 PbrNeutralToneMapping(vec3 Color)
+{
+        const float StartCompression = 0.8 - 0.04;
+        const float Desaturation = 0.15;
+
+        float Low = min(Color.r, min(Color.g, Color.b));
+        float Offset = Low < 0.08 ? Low - 6.25 * Low * Low : 0.04;
+        Color -= Offset;
+        float Peak = max(Color.r, max(Color.g, Color.b));
+        if (Peak < StartCompression)
+        {
+                return Color;
+        }
+        const float D = 1.0 - StartCompression;
+        float NewPeak = 1.0 - D * D / (Peak + D - StartCompression);
+        Color *= NewPeak / Peak;
+        float G = 1.0 - 1.0 / (Desaturation * (Peak - NewPeak) + 1.0);
+        return mix(Color, vec3(NewPeak), G);
+}
+
 void main()
 {
         vec3 Color = texture(ResolveSampler, InUv).rgb;
@@ -121,6 +150,10 @@ void main()
         else if (Push.ToneMap == 2)
         {
                 Color = HableToneMapping(Color);
+        }
+        else if (Push.ToneMap == 3)
+        {
+                Color = PbrNeutralToneMapping(Color);
         }
         else
         {

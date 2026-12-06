@@ -329,6 +329,7 @@ enum
         RendererToneMapAgX = 0, // Blender's view transform (the 4.x default; matches the Blender preview)
         RendererToneMapAces, // the ACES filmic approximation
         RendererToneMapHable, // the Hable (Uncharted 2) filmic curve, the Source 2 style look
+        RendererToneMapNeutral, // the Khronos PBR Neutral operator (Blender 4.2's "Khronos PBR Neutral"): PBR content keeps its colour and saturation through the shoulder
         RendererToneMapLinear // no tone mapping, a plain clamp
 };
 

@@ -74,7 +74,7 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->AmbientColor[2] = 0.04f;
         Environment->Exposure = 1.0f; // Blender's default exposure (0 EV): the tone map below matches the viewport
         Environment->SunAngularDiameter = 0.0091829f; // Blender's default Sun Angle (0.526 degrees): the shadow penumbra of the cascades
-        Environment->ToneMapping = RendererToneMapHable; // the Hable filmic curve: the Source 2 style look
+        Environment->ToneMapping = RendererToneMapNeutral; // the Khronos PBR Neutral view transform: PBR content keeps its colour and saturation through the shoulder
         Scenes_RegisterLogic("StartGame", GameLogicStartGame, NULL);
         Scenes_RegisterLogic("MainMenu", GameLogicMainMenu, NULL);
         State->Initialized = true;

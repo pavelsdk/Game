@@ -216,7 +216,14 @@ vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
 
 // The radiance a traced hit brings: the lit surface cache's cell if it holds
 // a fresh entry, else a queued request (the relight pass fills the cell for
-// the next trace) and the previous frame's grid as the interim estimate.
+// the next trace) and the previous frame's grid as the interim estimate - the
+// grid's irradiance shaded like the mid-grey Lambertian the relight reads
+// off an unwritten albedo voxel, in radiance units (the irradiance itself
+// read as radiance would feed the grid back into itself with a gain of pi
+// per update and blow it up wherever the cache misses, the fresh territory
+// a wandering camera traces into), clamped to the same plausible bound the
+// feed and the relight apply so the interim estimate stays within the
+// scene's range.
 
 vec3 HitRadiance(vec3 Position, vec3 Direction)
 {
@@ -250,7 +257,8 @@ vec3 HitRadiance(vec3 Position, vec3 Direction)
         }
         // the interim estimate: the hit's back-facing normal is the reversed
         // ray direction (the surface the ray landed on faces the probe)
-        return GridIrradiance(Position, -Direction);
+        vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
+        return clamp(GridIrradiance(Position, -Direction) * (0.5 / 3.14159265), vec3(0.0), Plausible);
 }
 
 // The sphere trace of one ray: step through the SDF level by level (the
@@ -366,10 +374,17 @@ void main()
         // the age-based blend: a fresh probe takes the new data whole, a
         // settled probe averages - the floor keeps slow changes propagating
         float Alpha = clamp(1.0 / (1.0 + Age * 0.5), 0.06, 1.0);
+        // the tolerance clamp of the accumulated terms: the bounces can
+        // never exceed the plausible irradiance of the scene (pi times the
+        // radiance bound the feed and the relight clamp into), and a
+        // history some runaway saturated heals within a few updates - the
+        // blend alone cannot pull an inf back down
+        vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
+        vec3 Bound = Plausible * 3.14159265;
         vec4 OutA;
-        OutA.rgb = mix(HistoryA.rgb, NewA, Alpha);
+        OutA.rgb = clamp(mix(HistoryA.rgb, NewA, Alpha), vec3(0.0), Bound);
         OutA.a = min(Age + 1.0, 63.0); // the convergence age rides the A term's alpha
-        vec3 OutB = mix(HistoryB, NewB, Alpha);
+        vec3 OutB = clamp(mix(HistoryB, NewB, Alpha), vec3(-2.0) * Bound, vec3(2.0) * Bound);
         imageStore(ProbesAStorage, Texel, OutA);
         imageStore(ProbesBStorage, Texel, vec4(OutB, 0.0));
 }
