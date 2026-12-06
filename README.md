@@ -20,7 +20,9 @@ Player-oriented settings (video, camera, renderer) live in `Bin\Settings\Setting
 There is no standalone map or game editor. Content is authored in Blender as modular kits (Bethesda-style: reusable kit pieces assembled into levels) and exported through glTF, the primary interchange format; a highly optimized proprietary binary format replaces glTF for shipping builds later.
 
 # Showcase, in-engine photos
-The most latest Intel's graphics showcase sponza scene with 4K Textures and 21.9 million triangle count
+The most latest Sponza scene featuring 4K Textures and up to 21.9 million triangle count realtime with realtime global illumination and shadows. Up to 120 FPS on relatively low-end cheap hardware.
+
+
 ![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image1.webp "Showcase 1")
 ![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image2.webp "Showcase 1")
 ![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image3.webp "Showcase 1")
