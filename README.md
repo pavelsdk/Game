@@ -9,6 +9,12 @@ Proprietary modular game engine developed with a focus on performance, scalabili
 
 See LICENSE for more informations.
 
+# Showcase, in-engine photos
+The most latest Intel's graphics showcase sponza scene with 4K Textures and 21.9 million triangle count
+![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image1.webp "Showcase 1")
+![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image2.webp "Showcase 1")
+![alt_text](https://github.com/pavelsdk/Game/blob/main/Resources/Branding/image3.webp "Showcase 1")
+
 # Projects
 - `Kernel` - the engine library: memory managers, containers, file system, settings, time, logging and crash logging, hashing, threading, job system, windowing, player input, Vulkan renderer, shaders, textures, materials, glTF content pipeline, scene system, PhosphorGI global illumination (the Gi module plus the GiTests clip math suite). No game code lives here.
 - `GameLogic` - the game-oriented library on top of the Kernel: player, world. Same modular architecture and coding rules as the Kernel.
