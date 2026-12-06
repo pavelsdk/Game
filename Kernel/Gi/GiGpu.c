@@ -15,12 +15,30 @@
 #include "../Utils/Utils.h"
 
 #include <string.h>
+#include <math.h>
 
 // The 4^3 dispatch local size of the volume passes (the probe update, the
 // SDF clear and the relaxation sweeps).
 #define GI_GPU_LOCAL 4
 // The 64 wide dispatch local size of the pixel / request passes.
 #define GI_GPU_LOCAL_1D 64
+
+// The per-slot cached frame objects of the feed and relight sets (an
+// unchanged handle set skips the descriptor rewrite: the objects are
+// per-slot / per-output stable in the steady state).
+typedef struct GiGpuFrameHandles
+{
+        VkImageView SunShadow;
+        VkImageView LocalShadow;
+        VkImageView Albedo;
+        VkImageView Normal;
+        VkImageView Depth;
+        VkImageView Emissive;
+        VkImageView Velocity;
+        VkSampler ShadowSampler;
+        VkBuffer LightBuffer;
+        VkBuffer ClusterLights;
+} GiGpuFrameHandles;
 
 typedef struct GiGpuState
 {
@@ -60,6 +78,7 @@ typedef struct GiGpuState
         VkDescriptorSet FeedSets[RENDERER_MAX_FRAMES];
         VkDescriptorSet RelightSets[RENDERER_MAX_FRAMES];
         VkDescriptorSet Sets[RENDERER_MAX_FRAMES]; // the probe update pass
+        GiGpuFrameHandles FrameHandles[RENDERER_MAX_FRAMES]; // the last written frame objects per slot (the skip of an unchanged rewrite)
         RendererBuffer Uniforms[RENDERER_MAX_FRAMES]; // the GiGpuUniform per frame slot, host visible and mapped
         U32 LevelCount; // the irradiance probe clipmap's levels
         U32 Width; // probes per axis
@@ -197,6 +216,8 @@ static Bool GiGpu_CreatePipelineLayout(VkPipelineLayout* Out, VkDescriptorSetLay
         return Vk.CreatePipelineLayout(GlobalRenderer.Device, &PipelineLayoutInfo, NULL, Out) == VK_SUCCESS;
 }
 
+static void GiGpu_WriteStableSets(U32 Slot); // the creation-time stable bindings (the writers live below with the record path)
+
 /* Create every GPU object once. The Gi module's settings fix the shape; the
  * renderer must be initialized (the shaders and the device). */
 static Bool GiGpu_CreateObjects()
@@ -329,7 +350,7 @@ static Bool GiGpu_CreateObjects()
                 VkFormatProperties FormatProperties;
 
                 memset(&FormatProperties, 0, sizeof(FormatProperties));
-                Vk.GetPhysicalDeviceFormatProperties(GlobalRenderer.PhysicalDevice, VK_FORMAT_R11G11B10_UFLOAT_PACK32, &FormatProperties);
+                Vk.GetPhysicalDeviceFormatProperties(GlobalRenderer.PhysicalDevice, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &FormatProperties);
                 if ((FormatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0)
                 {
                         GiGpu_DestroyObjects();
@@ -338,9 +359,9 @@ static Bool GiGpu_CreateObjects()
                 }
         }
         if (!RendererMemory_CreateImage3D(&GlobalGiGpu.Radiance[0], Width * GI_MAP_WIDTH, Width * GI_MAP_WIDTH, Depth,
-                VK_FORMAT_R11G11B10_UFLOAT_PACK32, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+                VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
                 || !RendererMemory_CreateImage3D(&GlobalGiGpu.Radiance[1], Width * GI_MAP_WIDTH, Width * GI_MAP_WIDTH, Depth,
-                VK_FORMAT_R11G11B10_UFLOAT_PACK32, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+                VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
         {
                 GiGpu_DestroyObjects();
                 GlobalGiGpu.Failed = true;
@@ -495,7 +516,7 @@ static Bool GiGpu_CreateObjects()
         }
 
         // the pipeline layouts (the clear pass carries the mode push constant)
-        if (!GiGpu_CreatePipelineLayout(&GlobalGiGpu.SdfPipelineLayout, GlobalGiGpu.SdfSetLayout, sizeof(F32))
+        if (!GiGpu_CreatePipelineLayout(&GlobalGiGpu.SdfPipelineLayout, GlobalGiGpu.SdfSetLayout, sizeof(F32) * 5) // the clear's mode, box and texel base
                 || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.FeedPipelineLayout, GlobalGiGpu.FeedSetLayout, 0)
                 || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.RelightPipelineLayout, GlobalGiGpu.RelightSetLayout, 0)
                 || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.PipelineLayout, GlobalGiGpu.SetLayout, sizeof(F32)))
@@ -569,6 +590,14 @@ static Bool GiGpu_CreateObjects()
                         GlobalGiGpu.RelightSets[S] = All[S * 4 + 2];
                         GlobalGiGpu.Sets[S] = All[S * 4 + 3];
                 }
+        }
+
+        // the stable object bindings of the per-slot sets, written once here:
+        // the record path rewrites only the parity bindings that rotate and
+        // the frame objects that change
+        for (I = 0; I < RENDERER_MAX_FRAMES; ++I)
+        {
+                GiGpu_WriteStableSets(I);
         }
 
         RendererCore_NameObject(VK_OBJECT_TYPE_IMAGE, (U64)GlobalGiGpu.ProbesA[0].Image, "gi probes A, parity 0 (A term + age)");
@@ -689,23 +718,19 @@ static void GiGpu_WriteImage(VkWriteDescriptorSet* Write, VkDescriptorSet Set, U
         Write->pImageInfo = Info;
 }
 
-/* The uniform and the stable object bindings of the frame's sets: the
- * SDF / albedo / cache / request bindings the world passes and the probe
- * update read, the probe bindings at this frame's ping-pong parities (the
- * histories read the last update's pair, the update writes the fresh one).
- * The per-frame images (the shadow maps, the G-buffer) land in
- * the record functions. */
-static void GiGpu_WriteWorldSets(U32 Slot)
+/* The stable object bindings of the per-slot sets, written once at creation:
+ * the uniform, the world SDF, the albedo scene, the surface cache and the
+ * request queues (this slot's and the previous slot's) - the objects they
+ * point at never change for a slot, so a per-frame rewrite would be pure
+ * redundancy. */
+static void GiGpu_WriteStableSets(U32 Slot)
 {
-        VkWriteDescriptorSet Writes[36];
+        VkWriteDescriptorSet Writes[23];
         VkDescriptorBufferInfo BufferInfos[6];
-        VkDescriptorImageInfo ImageInfos[8];
-        U32 WriteParity;
-        U32 ReadParity;
+        VkDescriptorImageInfo ImageInfos[2];
+        U32 Previous = (Slot + RENDERER_MAX_FRAMES - 1) % RENDERER_MAX_FRAMES;
         U32 Count = 0;
 
-        WriteParity = GlobalGiGpu.UpdateParity; // the pair this frame's update writes
-        ReadParity = GlobalGiGpu.GatherParity; // the last update's pair: the histories and the shading gathers
         memset(BufferInfos, 0, sizeof(BufferInfos));
         BufferInfos[0].buffer = GlobalGiGpu.Uniforms[Slot].Buffer;
         BufferInfos[0].offset = 0;
@@ -722,26 +747,14 @@ static void GiGpu_WriteWorldSets(U32 Slot)
         BufferInfos[4].buffer = GlobalGiGpu.Requests[Slot].Buffer;
         BufferInfos[4].offset = 0;
         BufferInfos[4].range = VK_WHOLE_SIZE;
+        BufferInfos[5].buffer = GlobalGiGpu.Requests[Previous].Buffer; // the queue the last frame's trace filled
+        BufferInfos[5].offset = 0;
+        BufferInfos[5].range = VK_WHOLE_SIZE;
         memset(ImageInfos, 0, sizeof(ImageInfos));
         ImageInfos[0].imageView = GlobalGiGpu.Sdf.View;
         ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ImageInfos[1].imageView = GlobalGiGpu.AlbedoScene.View;
         ImageInfos[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageInfos[2].imageView = GlobalGiGpu.ProbesA[ReadParity].View;
-        ImageInfos[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL; // the history reads fetch texels only
-        ImageInfos[2].sampler = GlobalGiGpu.PointSampler;
-        ImageInfos[3].imageView = GlobalGiGpu.ProbesB[ReadParity].View;
-        ImageInfos[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageInfos[3].sampler = GlobalGiGpu.PointSampler;
-        ImageInfos[4].imageView = GlobalGiGpu.ProbesA[WriteParity].View; // the storage writes of the update pass
-        ImageInfos[4].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageInfos[5].imageView = GlobalGiGpu.ProbesB[WriteParity].View;
-        ImageInfos[5].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageInfos[6].imageView = GlobalGiGpu.Radiance[WriteParity].View; // the radiance map's storage writes
-        ImageInfos[6].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageInfos[7].imageView = GlobalGiGpu.Radiance[ReadParity].View; // the radiance map's history read
-        ImageInfos[7].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ImageInfos[7].sampler = GlobalGiGpu.PointSampler;
 
         // the SDF set: the uniform, the SDF and the albedo scene
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.SdfSets[Slot], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &BufferInfos[0]);
@@ -751,16 +764,12 @@ static void GiGpu_WriteWorldSets(U32 Slot)
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.SdfSets[Slot], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[1]);
         ++Count;
 
-        // the feed set: the uniform, the two images, the cache and the requests
+        // the feed set: the uniform, the two images, the cache and this slot's requests
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &BufferInfos[0]);
         ++Count;
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[0]);
         ++Count;
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[1]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[2]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[3]);
         ++Count;
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[1]);
         ++Count;
@@ -771,16 +780,14 @@ static void GiGpu_WriteWorldSets(U32 Slot)
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[4]);
         ++Count;
 
-        // the relight set: the uniform, the probes, the images, the cache and the requests
+        // the relight set: the uniform, the images, the cache and the previous slot's requests
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &BufferInfos[0]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[2]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[3]);
         ++Count;
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[0]);
         ++Count;
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[1]);
+        ++Count;
+        GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[5]);
         ++Count;
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[1]);
         ++Count;
@@ -789,18 +796,8 @@ static void GiGpu_WriteWorldSets(U32 Slot)
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[3]);
         ++Count;
 
-        // the probe update set: the uniform, the two probe terms (storage and
-        // history), the radiance map (storage and history), the SDF, the
-        // cache and the requests
+        // the probe update set: the uniform, the SDF, the cache and this slot's requests
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.Sets[Slot], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &BufferInfos[0]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[4]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[5]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[2]);
-        ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[3]);
         ++Count;
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[0]);
         ++Count;
@@ -812,25 +809,99 @@ static void GiGpu_WriteWorldSets(U32 Slot)
         ++Count;
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.Sets[Slot], 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[3]);
         ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[6]);
+        Vk.UpdateDescriptorSets(GlobalRenderer.Device, Count, Writes, 0, NULL);
+}
+
+/* The parity bindings of the per-slot sets: the probe and radiance images at
+ * this frame's ping-pong parities (the histories read the last update's
+ * pair, the update writes the fresh one) - the only bindings that rotate
+ * with the updates, so the only ones the record path rewrites. The per-frame
+ * images (the shadow maps, the G-buffer) land in the frame writer below. */
+static void GiGpu_WriteParitySets(U32 Slot)
+{
+        VkWriteDescriptorSet Writes[10];
+        VkDescriptorImageInfo ImageInfos[6];
+        U32 WriteParity;
+        U32 ReadParity;
+        U32 Count = 0;
+
+        WriteParity = GlobalGiGpu.UpdateParity; // the pair this frame's update writes
+        ReadParity = GlobalGiGpu.GatherParity; // the last update's pair: the histories and the shading gathers
+        memset(ImageInfos, 0, sizeof(ImageInfos));
+        ImageInfos[0].imageView = GlobalGiGpu.ProbesA[ReadParity].View;
+        ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL; // the history reads fetch texels only
+        ImageInfos[0].sampler = GlobalGiGpu.PointSampler;
+        ImageInfos[1].imageView = GlobalGiGpu.ProbesB[ReadParity].View;
+        ImageInfos[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageInfos[1].sampler = GlobalGiGpu.PointSampler;
+        ImageInfos[2].imageView = GlobalGiGpu.ProbesA[WriteParity].View; // the storage writes of the update pass
+        ImageInfos[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageInfos[3].imageView = GlobalGiGpu.ProbesB[WriteParity].View;
+        ImageInfos[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageInfos[4].imageView = GlobalGiGpu.Radiance[WriteParity].View; // the radiance map's storage writes
+        ImageInfos[4].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageInfos[5].imageView = GlobalGiGpu.Radiance[ReadParity].View; // the radiance map's history read
+        ImageInfos[5].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ImageInfos[5].sampler = GlobalGiGpu.PointSampler;
+
+        // the feed set: the two probe histories
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[0]);
         ++Count;
-        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[7]);
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[1]);
+        ++Count;
+
+        // the relight set: the two probe histories
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[0]);
+        ++Count;
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[1]);
+        ++Count;
+
+        // the probe update set: the two probe terms (storage and history)
+        // and the radiance map (storage and history)
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[2]);
+        ++Count;
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[3]);
+        ++Count;
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[0]);
+        ++Count;
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[1]);
+        ++Count;
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ImageInfos[4]);
+        ++Count;
+        GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.Sets[Slot], 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[5]);
         ++Count;
         Vk.UpdateDescriptorSets(GlobalRenderer.Device, Count, Writes, 0, NULL);
 }
 
 // The per-frame bindings of the feed and relight sets (the shadow maps, the
-// lights, the lists and the G-buffer of the frame's output)
+// lights, the lists and the G-buffer of the frame's output). The bound
+// objects are per-slot / per-output stable in the steady state, so a cached
+// handle comparison skips the rewrite until one of them really changes (a
+// target recreation hands new views over and the next record rewrites).
 
 static void GiGpu_WriteFrameSets(U32 Slot, const GiGpuFrame* Frame)
 {
-        VkWriteDescriptorSet Writes[13];
-        VkDescriptorBufferInfo BufferInfos[3];
-        VkDescriptorImageInfo ImageInfos[9];
+        VkWriteDescriptorSet Writes[12];
+        VkDescriptorBufferInfo BufferInfos[2];
+        VkDescriptorImageInfo ImageInfos[7];
+        GiGpuFrameHandles Handles;
         U32 Count = 0;
-        U32 Previous;
 
-        Previous = (Slot + RENDERER_MAX_FRAMES - 1) % RENDERER_MAX_FRAMES; // the slot the previous frame used
+        Handles.SunShadow = Frame->SunShadowView;
+        Handles.LocalShadow = Frame->LocalShadowView;
+        Handles.Albedo = Frame->AlbedoView;
+        Handles.Normal = Frame->NormalView;
+        Handles.Depth = Frame->DepthView;
+        Handles.Emissive = Frame->EmissiveView;
+        Handles.Velocity = Frame->VelocityView;
+        Handles.ShadowSampler = Frame->ShadowSampler;
+        Handles.LightBuffer = Frame->LightBuffer;
+        Handles.ClusterLights = Frame->ClusterLights;
+        if (memcmp(&GlobalGiGpu.FrameHandles[Slot], &Handles, sizeof(Handles)) == 0)
+        {
+                return; // the same objects as the last record: the bindings already point at them
+        }
+        GlobalGiGpu.FrameHandles[Slot] = Handles;
         memset(BufferInfos, 0, sizeof(BufferInfos));
         BufferInfos[0].buffer = Frame->LightBuffer;
         BufferInfos[0].offset = 0;
@@ -838,9 +909,6 @@ static void GiGpu_WriteFrameSets(U32 Slot, const GiGpuFrame* Frame)
         BufferInfos[1].buffer = Frame->ClusterLights;
         BufferInfos[1].offset = 0;
         BufferInfos[1].range = VK_WHOLE_SIZE;
-        BufferInfos[2].buffer = GlobalGiGpu.Requests[Previous].Buffer; // the queue the last frame's trace filled
-        BufferInfos[2].offset = 0;
-        BufferInfos[2].range = VK_WHOLE_SIZE;
         memset(ImageInfos, 0, sizeof(ImageInfos));
         ImageInfos[0].imageView = Frame->SunShadowView;
         ImageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -885,63 +953,175 @@ static void GiGpu_WriteFrameSets(U32 Slot, const GiGpuFrame* Frame)
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.FeedSets[Slot], 17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[6]);
         ++Count;
 
-        // the relight set: the shadow maps, the lights and the requests of
-        // the PREVIOUS slot (the queue the last frame's trace filled)
+        // the relight set: the shadow maps and the lights (the previous
+        // slot's requests are a stable binding of the creation-time write)
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[0]);
         ++Count;
         GiGpu_WriteImage(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ImageInfos[1]);
         ++Count;
         GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[0]);
         ++Count;
-        GiGpu_WriteBuffer(&Writes[Count], GlobalGiGpu.RelightSets[Slot], 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &BufferInfos[2]);
-        ++Count;
         Vk.UpdateDescriptorSets(GlobalRenderer.Device, Count, Writes, 0, NULL);
 }
 
 // The barrier helpers of the world passes
 
+static void GiGpu_FillImageBarrier(VkImageMemoryBarrier2* Barrier, VkImage Image, VkPipelineStageFlags2 SrcStage, VkAccessFlags2 SrcAccess, VkPipelineStageFlags2 DstStage, VkAccessFlags2 DstAccess, VkImageLayout OldLayout, VkImageLayout NewLayout)
+{
+        memset(Barrier, 0, sizeof(*Barrier));
+        Barrier->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        Barrier->srcStageMask = SrcStage;
+        Barrier->srcAccessMask = SrcAccess;
+        Barrier->dstStageMask = DstStage;
+        Barrier->dstAccessMask = DstAccess;
+        Barrier->oldLayout = OldLayout;
+        Barrier->newLayout = NewLayout;
+        Barrier->image = Image;
+        Barrier->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        Barrier->subresourceRange.levelCount = 1;
+        Barrier->subresourceRange.layerCount = 1;
+}
+
+static void GiGpu_FillBufferBarrier(VkBufferMemoryBarrier2* Barrier, VkBuffer Buffer, VkAccessFlags2 SrcAccess, VkAccessFlags2 DstAccess)
+{
+        memset(Barrier, 0, sizeof(*Barrier));
+        Barrier->sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        Barrier->srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        Barrier->srcAccessMask = SrcAccess;
+        Barrier->dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        Barrier->dstAccessMask = DstAccess;
+        Barrier->buffer = Buffer;
+        Barrier->size = VK_WHOLE_SIZE;
+}
+
+/* One barrier batch: every hand-off of one point in the pass order lands as
+ * a single dependency instead of a chain of separate stalls. */
+static void GiGpu_Barriers(VkCommandBuffer Command, const VkImageMemoryBarrier2* Images, U32 ImageCount, const VkBufferMemoryBarrier2* Buffers, U32 BufferCount)
+{
+        VkDependencyInfo Dependency;
+
+        memset(&Dependency, 0, sizeof(Dependency));
+        Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dependency.imageMemoryBarrierCount = ImageCount;
+        Dependency.pImageMemoryBarriers = Images;
+        Dependency.bufferMemoryBarrierCount = BufferCount;
+        Dependency.pBufferMemoryBarriers = Buffers;
+        Vk.CmdPipelineBarrier2(Command, &Dependency);
+}
+
 static void GiGpu_ImageBarrier(VkCommandBuffer Command, VkImage Image, VkPipelineStageFlags2 SrcStage, VkAccessFlags2 SrcAccess, VkPipelineStageFlags2 DstStage, VkAccessFlags2 DstAccess, VkImageLayout OldLayout, VkImageLayout NewLayout)
 {
         VkImageMemoryBarrier2 Barrier;
-        VkDependencyInfo Dependency;
 
-        memset(&Barrier, 0, sizeof(Barrier));
-        Barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        Barrier.srcStageMask = SrcStage;
-        Barrier.srcAccessMask = SrcAccess;
-        Barrier.dstStageMask = DstStage;
-        Barrier.dstAccessMask = DstAccess;
-        Barrier.oldLayout = OldLayout;
-        Barrier.newLayout = NewLayout;
-        Barrier.image = Image;
-        Barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        Barrier.subresourceRange.levelCount = 1;
-        Barrier.subresourceRange.layerCount = 1;
-        memset(&Dependency, 0, sizeof(Dependency));
-        Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.imageMemoryBarrierCount = 1;
-        Dependency.pImageMemoryBarriers = &Barrier;
-        Vk.CmdPipelineBarrier2(Command, &Dependency);
+        GiGpu_FillImageBarrier(&Barrier, Image, SrcStage, SrcAccess, DstStage, DstAccess, OldLayout, NewLayout);
+        GiGpu_Barriers(Command, &Barrier, 1, NULL, 0);
 }
 
 static void GiGpu_BufferBarrier(VkCommandBuffer Command, VkBuffer Buffer, VkAccessFlags2 SrcAccess, VkAccessFlags2 DstAccess)
 {
         VkBufferMemoryBarrier2 Barrier;
-        VkDependencyInfo Dependency;
 
-        memset(&Barrier, 0, sizeof(Barrier));
-        Barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        Barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        Barrier.srcAccessMask = SrcAccess;
-        Barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        Barrier.dstAccessMask = DstAccess;
-        Barrier.buffer = Buffer;
-        Barrier.size = VK_WHOLE_SIZE;
-        memset(&Dependency, 0, sizeof(Dependency));
-        Dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dependency.bufferMemoryBarrierCount = 1;
-        Dependency.pBufferMemoryBarriers = &Barrier;
-        Vk.CmdPipelineBarrier2(Command, &Dependency);
+        GiGpu_FillBufferBarrier(&Barrier, Buffer, SrcAccess, DstAccess);
+        GiGpu_Barriers(Command, NULL, 0, &Barrier, 1);
+}
+
+/* The stacked texel footprint of one clear box, the conservative coverage
+ * a per-box dispatch needs: the world box's texel range per covered clip
+ * level (floor / ceil outward, clamped into the volume), the levels' ranges
+ * unioned for an every-level invalidation. The empty slots and the boxes
+ * that miss the ladder report false. */
+static Bool GiGpu_ClearBoxTexels(const GiGpuUniform* Uniform, U32 Box, I32 MinTexel[3], I32 MaxTexel[3])
+{
+        F32 BoxLevel = Uniform->Clear[Box][3];
+        I32 LevelFirst;
+        I32 LevelLast;
+        I32 Level;
+        Bool Any = false;
+
+        if (BoxLevel <= -1.5f)
+        {
+                return false; // the empty sentinel: the slot clears nothing
+        }
+        LevelFirst = BoxLevel > -0.5f ? (I32)(BoxLevel + 0.5f) : 0;
+        LevelLast = BoxLevel > -0.5f ? LevelFirst : (I32)GlobalGiGpu.SdfLevels - 1;
+        if (LevelFirst < 0 || LevelLast >= (I32)GlobalGiGpu.SdfLevels || LevelFirst > LevelLast)
+        {
+                return false;
+        }
+        for (Level = LevelFirst; Level <= LevelLast; ++Level)
+        {
+                F32 Voxel = Uniform->SdfOrigin[Level][3];
+                I32 Lo[3];
+                I32 Hi[3];
+                Bool Misses = false;
+                I32 K;
+
+                for (K = 0; K < 3; ++K)
+                {
+                        I32 Limit = (I32)GlobalGiGpu.SdfWidth - 1;
+
+                        Lo[K] = (I32)floorf((Uniform->Clear[Box][K] - Uniform->SdfOrigin[Level][K]) / Voxel - 0.5f);
+                        Hi[K] = (I32)ceilf((Uniform->ClearMax[Box][K] - Uniform->SdfOrigin[Level][K]) / Voxel - 0.5f);
+                        if (Lo[K] < 0)
+                        {
+                                Lo[K] = 0;
+                        }
+                        if (Hi[K] > Limit)
+                        {
+                                Hi[K] = Limit;
+                        }
+                        if (Lo[K] > Hi[K])
+                        {
+                                Misses = true; // the box lies outside this clip on an axis
+                                break;
+                        }
+                }
+                if (Misses)
+                {
+                        continue;
+                }
+                if (!Any)
+                {
+                        MinTexel[0] = Lo[0];
+                        MinTexel[1] = Lo[1];
+                        MinTexel[2] = Level * (I32)GlobalGiGpu.SdfWidth + Lo[2];
+                        MaxTexel[0] = Hi[0];
+                        MaxTexel[1] = Hi[1];
+                        MaxTexel[2] = Level * (I32)GlobalGiGpu.SdfWidth + Hi[2];
+                        Any = true;
+                }
+                else
+                {
+                        I32 ZLo = Level * (I32)GlobalGiGpu.SdfWidth + Lo[2];
+                        I32 ZHi = Level * (I32)GlobalGiGpu.SdfWidth + Hi[2];
+
+                        if (Lo[0] < MinTexel[0])
+                        {
+                                MinTexel[0] = Lo[0];
+                        }
+                        if (Lo[1] < MinTexel[1])
+                        {
+                                MinTexel[1] = Lo[1];
+                        }
+                        if (ZLo < MinTexel[2])
+                        {
+                                MinTexel[2] = ZLo;
+                        }
+                        if (Hi[0] > MaxTexel[0])
+                        {
+                                MaxTexel[0] = Hi[0];
+                        }
+                        if (Hi[1] > MaxTexel[1])
+                        {
+                                MaxTexel[1] = Hi[1];
+                        }
+                        if (ZHi > MaxTexel[2])
+                        {
+                                MaxTexel[2] = ZHi;
+                        }
+                }
+        }
+        return Any;
 }
 
 // The world passes
@@ -953,7 +1133,6 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
         GiSettings Settings;
         U32 Slot;
         U32 Pass;
-        U32 I;
 
         if (Command == VK_NULL_HANDLE || Frame == NULL || Frame->Width == 0 || Frame->Height == 0
                 || Frame->FrameSlot >= RENDERER_MAX_FRAMES || Frame->FrameSet == VK_NULL_HANDLE
@@ -971,40 +1150,47 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
         Uniform->Feed[2] = Frame->PunctualPeak[2];
         Uniform->Feed[3] = 0.0f;
         Gi_GetSettings(&Settings);
-        GiGpu_WriteWorldSets(Slot);
+        GiGpu_WriteParitySets(Slot);
         GiGpu_WriteFrameSets(Slot, Frame);
 
         // the world SDF and the albedo scene reach their working layout
         // (GENERAL: the storage writes and loads of the world passes); the
         // first use discards and clears (the SDF to the far sentinel, the
-        // albedo scene to the unwritten marker)
-        if (!GlobalGiGpu.SdfLayoutGeneral)
+        // albedo scene to the unwritten marker). The two hand-offs batch
+        // into one dependency: separate barriers would stall once each for
+        // nothing between them
         {
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.Sdf.Image, 0, 0,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-        }
-        else
-        {
-                // the previous frame's readers (the relight and the probe
-                // trace) order before this frame's writes
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.Sdf.Image,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        }
-        if (!GlobalGiGpu.AlbedoLayoutGeneral)
-        {
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.AlbedoScene.Image, 0, 0,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-        }
-        else
-        {
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.AlbedoScene.Image,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                VkImageMemoryBarrier2 Barriers[2];
+
+                if (!GlobalGiGpu.SdfLayoutGeneral)
+                {
+                        GiGpu_FillImageBarrier(&Barriers[0], GlobalGiGpu.Sdf.Image, 0, 0,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                }
+                else
+                {
+                        // the previous frame's readers (the relight and the probe
+                        // trace) order before this frame's writes
+                        GiGpu_FillImageBarrier(&Barriers[0], GlobalGiGpu.Sdf.Image,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                }
+                if (!GlobalGiGpu.AlbedoLayoutGeneral)
+                {
+                        GiGpu_FillImageBarrier(&Barriers[1], GlobalGiGpu.AlbedoScene.Image, 0, 0,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                }
+                else
+                {
+                        GiGpu_FillImageBarrier(&Barriers[1], GlobalGiGpu.AlbedoScene.Image,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                }
+                GiGpu_Barriers(Command, Barriers, 2, NULL, 0);
         }
         BoundSets[0] = Frame->FrameSet;
         BoundSets[1] = GlobalGiGpu.SdfSets[Slot];
@@ -1014,12 +1200,12 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
         // scene to the unwritten marker)
         if (!GlobalGiGpu.SdfLayoutGeneral)
         {
-                F32 ModePush[1] = { 2.0f };
+                F32 ModePush[5] = { 2.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
                 Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.ClearPipeline);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 0, 1, &BoundSets[0], 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 1, 1, &BoundSets[1], 0, NULL);
-                Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 1, ModePush);
+                Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 5, ModePush);
                 Vk.CmdDispatch(Command, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL,
                         GlobalGiGpu.SdfLevels * GlobalGiGpu.SdfWidth / GI_GPU_LOCAL);
                 GlobalGiGpu.SdfLayoutGeneral = true;
@@ -1029,12 +1215,12 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
         }
         if (!GlobalGiGpu.AlbedoLayoutGeneral)
         {
-                F32 ModePush[1] = { 1.0f };
+                F32 ModePush[5] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
                 Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.ClearPipeline);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 0, 1, &BoundSets[0], 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 1, 1, &BoundSets[1], 0, NULL);
-                Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 1, ModePush);
+                Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 5, ModePush);
                 Vk.CmdDispatch(Command, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL,
                         GI_ALBEDO_CLIPS_GPU * GlobalGiGpu.SdfWidth / GI_GPU_LOCAL);
                 GlobalGiGpu.AlbedoLayoutGeneral = true;
@@ -1045,21 +1231,52 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
 
         // the box clear of the frame's drained refill and invalidation
         // boxes: the newly exposed slabs of a scrolled clip and the marked
-        // boxes reset to the far sentinel before the feed marks anything
+        // boxes reset to the far sentinel before the feed marks anything.
+        // One dispatch per box, sized to the box's texel footprint - a
+        // full-volume dispatch would wake every level's stack (ten and a
+        // half million invocations) for a thin refill slab's sake; the
+        // overlapping boxes of an invalidation over refills both write the
+        // same sentinel, the benign kind of overlap
         if (Uniform->Clear[0][3] > -1.5f)
         {
-                F32 ModePush[1] = { 0.0f };
+                F32 ModePush[5];
+                U32 Box;
+                Bool AnyDispatch = false;
 
                 Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.ClearPipeline);
                 BoundSets[1] = GlobalGiGpu.SdfSets[Slot];
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 0, 1, &BoundSets[0], 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 1, 1, &BoundSets[1], 0, NULL);
-                Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 1, ModePush);
-                Vk.CmdDispatch(Command, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL,
-                        GlobalGiGpu.SdfLevels * GlobalGiGpu.SdfWidth / GI_GPU_LOCAL);
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.Sdf.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                for (Box = 0; Box < GI_SDF_CLEAR_BOXES; ++Box)
+                {
+                        I32 MinTexel[3];
+                        I32 MaxTexel[3];
+                        U32 Work[3];
+                        U32 K;
+
+                        if (!GiGpu_ClearBoxTexels(Uniform, Box, MinTexel, MaxTexel))
+                        {
+                                continue; // the empty sentinel or a box that misses the ladder
+                        }
+                        for (K = 0; K < 3; ++K)
+                        {
+                                Work[K] = (U32)(MaxTexel[K] - MinTexel[K] + 1 + GI_GPU_LOCAL - 1) / GI_GPU_LOCAL;
+                        }
+                        ModePush[0] = 0.0f;
+                        ModePush[1] = (F32)Box;
+                        ModePush[2] = (F32)MinTexel[0];
+                        ModePush[3] = (F32)MinTexel[1];
+                        ModePush[4] = (F32)MinTexel[2];
+                        Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 5, ModePush);
+                        Vk.CmdDispatch(Command, Work[0], Work[1], Work[2]);
+                        AnyDispatch = true;
+                }
+                if (AnyDispatch)
+                {
+                        GiGpu_ImageBarrier(Command, GlobalGiGpu.Sdf.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                }
         }
 
         // the G-buffer feed: the stochastic pixel subset marks and carves the
@@ -1073,23 +1290,24 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
 
         // the feed's writes hand off to the sweeps (the SDF reads and writes
         // of the relaxation), the relight (the albedo and cache reads) and
-        // the probe trace (the SDF, cache and counter reads)
-        GiGpu_ImageBarrier(Command, GlobalGiGpu.Sdf.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        GiGpu_ImageBarrier(Command, GlobalGiGpu.AlbedoScene.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        for (I = 0; I < 3; ++I)
+        // the probe trace (the SDF, cache and counter reads): six hand-offs,
+        // one dependency
         {
-                const RendererBuffer* Cache[3];
+                VkImageMemoryBarrier2 Images[2];
+                VkBufferMemoryBarrier2 Buffers[4];
 
-                Cache[0] = &GlobalGiGpu.CacheKeys;
-                Cache[1] = &GlobalGiGpu.CacheValues;
-                Cache[2] = &GlobalGiGpu.CacheAges;
-                GiGpu_BufferBarrier(Command, Cache[I]->Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                GiGpu_FillImageBarrier(&Images[0], GlobalGiGpu.Sdf.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                GiGpu_FillImageBarrier(&Images[1], GlobalGiGpu.AlbedoScene.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                GiGpu_FillBufferBarrier(&Buffers[0], GlobalGiGpu.CacheKeys.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                GiGpu_FillBufferBarrier(&Buffers[1], GlobalGiGpu.CacheValues.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                GiGpu_FillBufferBarrier(&Buffers[2], GlobalGiGpu.CacheAges.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                GiGpu_FillBufferBarrier(&Buffers[3], GlobalGiGpu.Requests[Slot].Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                GiGpu_Barriers(Command, Images, 2, Buffers, 4);
         }
-        GiGpu_BufferBarrier(Command, GlobalGiGpu.Requests[Slot].Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
         // the relaxation sweeps of the rotating level: the chamfer
         // propagation grows the lower-bound field outward from the marks
         BoundSets[1] = GlobalGiGpu.SdfSets[Slot];
@@ -1115,9 +1333,14 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
         Vk.CmdDispatch(Command, (GI_CACHE_REQUESTS_MAX + GI_GPU_LOCAL_1D - 1) / GI_GPU_LOCAL_1D, 1, 1);
 
         // the relight's cache writes hand off to the probe trace's reads
-        GiGpu_BufferBarrier(Command, GlobalGiGpu.CacheKeys.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
-        GiGpu_BufferBarrier(Command, GlobalGiGpu.CacheValues.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
-        GiGpu_BufferBarrier(Command, GlobalGiGpu.CacheAges.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+        {
+                VkBufferMemoryBarrier2 Buffers[3];
+
+                GiGpu_FillBufferBarrier(&Buffers[0], GlobalGiGpu.CacheKeys.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                GiGpu_FillBufferBarrier(&Buffers[1], GlobalGiGpu.CacheValues.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                GiGpu_FillBufferBarrier(&Buffers[2], GlobalGiGpu.CacheAges.Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                GiGpu_Barriers(Command, NULL, 0, Buffers, 3);
+        }
         return true;
 }
 
@@ -1143,20 +1366,13 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
         }
         Slot = Frame->FrameSlot;
 
-        // the slot's uniform: the two ladders' origins, the rotating update
-        // level, the quality-scaled ray count and the renderer's punctual
-        // feed bound (the module state does not know the lights, so it
-        // arrives through the frame). The stable set bindings stay as the
-        // world pass wrote them earlier in this same command buffer: a
-        // rewrite here would update sets the buffer already bound, which
-        // invalidates it (no UPDATE_AFTER_BIND) - the bindings point at the
-        // same objects every frame anyway
+        // the slot's uniform stays as the world pass wrote it earlier in
+        // this same command buffer (Gi_RecordWorld runs first by contract
+        // and its content is this frame's already); the set bindings stay
+        // as it wrote them too: a rewrite here would update sets the command
+        // buffer already bound, which invalidates them (no
+        // UPDATE_AFTER_BIND)
         Uniform = (GiGpuUniform*)GlobalGiGpu.Uniforms[Slot].Mapped;
-        Gi_WriteProbeUniform(Uniform);
-        Uniform->Feed[0] = Frame->PunctualPeak[0];
-        Uniform->Feed[1] = Frame->PunctualPeak[1];
-        Uniform->Feed[2] = Frame->PunctualPeak[2];
-        Uniform->Feed[3] = 0.0f;
         UpdateLevel = (U32)Uniform->Params[1];
         Gi_GetSettings(&Settings);
 
@@ -1170,18 +1386,23 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
         // compute-only queue can execute)
         GatherStages = Frame->Async ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
                 : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        GiGpu_ImageBarrier(Command, GlobalGiGpu.ProbesA[GlobalGiGpu.UpdateParity].Image,
-                GatherStages, VK_ACCESS_2_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        GiGpu_ImageBarrier(Command, GlobalGiGpu.ProbesB[GlobalGiGpu.UpdateParity].Image,
-                GatherStages, VK_ACCESS_2_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        GiGpu_ImageBarrier(Command, GlobalGiGpu.Radiance[GlobalGiGpu.UpdateParity].Image,
-                GatherStages, VK_ACCESS_2_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        {
+                VkImageMemoryBarrier2 Barriers[3];
+
+                GiGpu_FillImageBarrier(&Barriers[0], GlobalGiGpu.ProbesA[GlobalGiGpu.UpdateParity].Image,
+                        GatherStages, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                GiGpu_FillImageBarrier(&Barriers[1], GlobalGiGpu.ProbesB[GlobalGiGpu.UpdateParity].Image,
+                        GatherStages, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                GiGpu_FillImageBarrier(&Barriers[2], GlobalGiGpu.Radiance[GlobalGiGpu.UpdateParity].Image,
+                        GatherStages, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                GiGpu_Barriers(Command, Barriers, 3, NULL, 0);
+        }
 
         BoundSets[0] = Frame->FrameSet;
         BoundSets[1] = GlobalGiGpu.Sets[Slot];
@@ -1199,15 +1420,20 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
                 Vk.CmdDispatch(Command, GlobalGiGpu.Width / GI_GPU_LOCAL, GlobalGiGpu.Width / GI_GPU_LOCAL,
                         GlobalGiGpu.LevelCount * GlobalGiGpu.Width / GI_GPU_LOCAL);
                 GlobalGiGpu.LayoutGeneral = true;
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.ProbesA[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.ProbesB[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.Radiance[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                {
+                        VkImageMemoryBarrier2 Barriers[3];
+
+                        GiGpu_FillImageBarrier(&Barriers[0], GlobalGiGpu.ProbesA[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                        GiGpu_FillImageBarrier(&Barriers[1], GlobalGiGpu.ProbesB[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                        GiGpu_FillImageBarrier(&Barriers[2], GlobalGiGpu.Radiance[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                        GiGpu_Barriers(Command, Barriers, 3, NULL, 0);
+                }
         }
         // the quality-scaled level budget (the design's "one level rotating
         // per frame" doubling above three quarters quality): the levels of
@@ -1230,19 +1456,22 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
         {
                 VkPipelineStageFlags2 NextStages = Frame->Async ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
                         : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                VkImageMemoryBarrier2 Images[3];
+                VkBufferMemoryBarrier2 Buffers[1];
 
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.ProbesA[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                GiGpu_FillImageBarrier(&Images[0], GlobalGiGpu.ProbesA[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                         NextStages, VK_ACCESS_2_SHADER_READ_BIT,
                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.ProbesB[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                GiGpu_FillImageBarrier(&Images[1], GlobalGiGpu.ProbesB[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                         NextStages, VK_ACCESS_2_SHADER_READ_BIT,
                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-                GiGpu_ImageBarrier(Command, GlobalGiGpu.Radiance[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                GiGpu_FillImageBarrier(&Images[2], GlobalGiGpu.Radiance[GlobalGiGpu.UpdateParity].Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                         NextStages, VK_ACCESS_2_SHADER_READ_BIT,
                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                GiGpu_FillBufferBarrier(&Buffers[0], GlobalGiGpu.Requests[Slot].Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                GiGpu_Barriers(Command, Images, 3, Buffers, 1);
         }
         GlobalGiGpu.GatherParity = GlobalGiGpu.UpdateParity; // the next frame's gathers read this update's pair
         GlobalGiGpu.UpdateParity ^= 1u;
-        GiGpu_BufferBarrier(Command, GlobalGiGpu.Requests[Slot].Buffer, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
         return true;
 }

@@ -2470,6 +2470,23 @@ Bool RendererFrame_Record(RendererOutput* Output)
                 RenderingInfo.pColorAttachments = ColorAttachments;
                 RenderingInfo.pDepthAttachment = &DepthAttachment;
                 Vk.CmdBeginRendering(Command, &RenderingInfo);
+                // the async split hands the graphics tail a fresh command
+                // buffer and dynamic state never crosses that boundary: the
+                // pass sets its own viewport and scissor before the first
+                // draw (the inline path inherits the G-buffer's, the same
+                // values - the set is a no-op there)
+                Viewport.x = 0.0f;
+                Viewport.y = 0.0f;
+                Viewport.width = (F32)Output->Width;
+                Viewport.height = (F32)Output->Height;
+                Viewport.minDepth = 0.0f;
+                Viewport.maxDepth = 1.0f;
+                Scissor.offset.x = 0;
+                Scissor.offset.y = 0;
+                Scissor.extent.width = Output->Width;
+                Scissor.extent.height = Output->Height;
+                Vk.CmdSetViewport(Command, 0, 1, &Viewport);
+                Vk.CmdSetScissor(Command, 0, 1, &Scissor);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 0, 1, &Frame->FrameSet, 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 1, 1, &Output->ForwardSets[Output->FrameIndex], 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_GRAPHICS, Output->ForwardPipelineLayout, 2, 1, &Output->DrawSets[Output->FrameIndex], 0, NULL); // the same M0 motion-vector set the G-buffer pass binds (the shared vertex stage reads it)

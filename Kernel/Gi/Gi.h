@@ -253,8 +253,9 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame);
  * level ladders' origins, the rotating update level, the ray count, the
  * frame seed and stamp, the quality budgets and the drained boxes); the
  * feed bound of the Feed vec4 is the renderer's per-frame knowledge, so
- * Gi_RecordWorld and Gi_RecordUpdate write it from the GiGpuFrame after
- * this call. */
+ * Gi_RecordWorld writes it from the GiGpuFrame after this call (the update
+ * pass of the same frame reads the uniform the world pass left - the same
+ * command buffer, the same content). */
 void Gi_WriteProbeUniform(GiGpuUniform* Out);
 
 /* The probe grid bindings for the shading gathers of the frame being

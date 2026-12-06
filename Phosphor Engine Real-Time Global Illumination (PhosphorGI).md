@@ -511,3 +511,71 @@ The foundation landed in the Kernel as the Gi module (`Kernel/Gi`):
   through the creation-failure path, the frame then runs on the flat
   ambient. The map is what section 6.5's screen probes will trace into as
   their distance-limit fallback when they land.
+- The creation code spelled the 11-11-10 packed float with a name the Vulkan
+  headers do not declare (VK_FORMAT_R11G11B10_UFLOAT_PACK32 - the D3D-style
+  spelling; the MSVC build rejected it as an undeclared identifier). Vulkan's
+  own enum lists the channels from the high bits, VK_FORMAT_B10G11R11_UFLOAT_
+  PACK32, the same four-byte layout the GLSL r11f_g11f_b10f storage qualifier
+  and the D3D name describe - the fix is the rename alone (the shader side
+  already matched), and the capability query now reads the format the image
+  creation actually uses.
+- The quality-neutral performance pass over the module: the probe update no
+  longer holds the blended map in a private vec3[64] - a dynamically indexed
+  array that size is 768 bytes of local memory per invocation, 48 KB per
+  64-thread workgroup, deep enough to starve the whole dispatch's occupancy.
+  The restructured pass keeps the map in the radiance texture: one loop
+  clamps and stores every texel as the history leaves it while the SH L1
+  accumulators ride along, and each traced ray overwrites its own texel and
+  folds its delta into the same accumulators (verified numerically: the
+  projection is algebraically the same, the fp32 accumulation-order drift
+  sits under the rgba16f storage quantum of the A/B terms - sporadic single
+  quanta on about one percent of probes, beneath the ray blend's own
+  stochastic noise). The relaxation sweeps store only when a texel's value
+  really dropped: a settled field is read-mostly and the write traffic was
+  the sweep's cost (storing the unchanged value reads as the no-op it is).
+  The module's hand-off barriers batch: every group of image and buffer
+  barriers that guarded one point in the pass order lands as one
+  vkCmdPipelineBarrier2 dependency instead of a chain of separate stalls -
+  the world passes and the update went from about thirteen barrier calls to
+  seven. The per-slot descriptor sets split their bindings: the stable
+  objects (the uniform, the SDF, the albedo scene, the cache, the request
+  queues of this and the previous slot) are written once at creation, the
+  record path rewrites only the ten parity bindings that rotate with the
+  ping-pong updates, and the frame bindings (the shadow maps, the lights,
+  the G-buffer) compare cached handles and skip the rewrite until an object
+  really changes - the steady state went from about forty descriptor writes
+  a frame to ten. The update pass no longer rewrites the slot's uniform the
+  world pass wrote earlier in the same command buffer (identical content,
+  pure redundancy). The light radius convention audited end to end on the
+  way: the loader triples the authored Custom Distance once, the uploaded
+  PositionRadius.w carries it, and every consumer (the deferred lighting,
+  the forward pass, both relights, the cluster binning and the PhosphorShadows
+  page ranges) reads the same field with the same smootherstep window - no
+  double scaling, no binning gap, the falloff and the culling agree.
+- The async split's graphics tail left its first raster pass stateless: the
+  forward alpha pass drew blended geometry on the fresh command buffer the
+  split hands the tail without ever setting the dynamic viewport and scissor
+  its pipeline declares (dynamic state never crosses a command buffer
+  boundary - the validation layer flagged every blended draw, VUIDs
+  07831/07832; the inline path worked by inheriting the G-buffer pass's
+  state, which is why only the async adapters showed it). The pass sets its
+  own viewport and scissor after vkCmdBeginRendering now, the same values
+  the G-buffer pass sets: self-contained, immune to any future split, a
+  no-op on the inline path.
+- The box clear's dispatch shrank to the box: the pass used to light the
+  whole stacked clipmap (five levels, 128^3 texels each - ten and a half
+  million invocations) whenever a single thin refill slab queued, every
+  invocation testing the eight boxes just to write nothing. The CPU now
+  computes each drained box's stacked texel footprint (the world box's texel
+  range per covered level, floor/ceil outward, clamped into the volume, the
+  levels' ranges unioned for an every-level invalidation) and dispatches one
+  box at a time through the clear's extended push constant (the mode, the
+  box index, the footprint's texel base) - a typical one-voxel scroll drops
+  the clear from 10.5M invocations to about 82K, a 128x cut, the footprint
+  verified conservative (every texel whose center the box covers falls
+  inside the dispatch; the shader's world-position containment stays the
+  authority and filters the workgroup rounding overshoot). Overlapping
+  boxes (an invalidation over refill slabs) write the same far sentinel,
+  the benign kind of overlap, and the barrier after the loop still hands
+  the SDF to the feed - one barrier whether the frame drained one box or
+  eight.

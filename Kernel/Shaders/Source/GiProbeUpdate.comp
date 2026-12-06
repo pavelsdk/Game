@@ -413,13 +413,38 @@ void main()
         int Rays = int(Gi.Params.z);
         uint Offset = Seed & 63u; // the frame's rotation of the strided texel subset
 
-        // the map's history: the 64 texels of the probe's block, blended per
-        // texel by the trace below (a texel without a ray this update keeps
-        // its value - the directional history is the convergence)
-        vec3 Map[64];
+        // the tolerance clamp of the accumulated map: the bounces can never
+        // exceed the plausible radiance of the scene (the same bound the feed
+        // and the relight clamp into), and a history some runaway saturated
+        // heals within a few updates - the blend alone cannot pull an inf
+        // back down
+        vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
+
+        // the map stays in the image: a 64 texel private array with
+        // data-dependent indexing spills into local memory (192 floats per
+        // invocation, 48 KB per 64-thread workgroup) and starves the whole
+        // dispatch's occupancy. One loop over the 64 texels clamps and
+        // stores each as the history leaves it (a texel without a ray this
+        // update keeps its value - the directional history is the
+        // convergence) while the SH L1 accumulators ride along, and each
+        // traced ray below overwrites its own texel and folds its delta
+        // into the same accumulators: the projection sees exactly the
+        // blended-and-clamped map the stores leave behind
+        vec3 AccA = vec3(0.0);
+        vec3 AccB = vec3(0.0);
+        float WeightSum = 0.0;
         for (int T = 0; T < MapWidth * MapWidth; ++T)
         {
-                Map[T] = texelFetch(Radiance, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), 0).rgb;
+                ivec2 TexelXY = ivec2(T % MapWidth, T / MapWidth);
+                vec2 Uv = (vec2(TexelXY) + 0.5) / float(MapWidth) * 2.0 - 1.0;
+                vec3 P = OctaUvToPoint(Uv);
+                float Length = length(P);
+                float W = 1.0 / (Length * Length * Length);
+                vec3 Old = clamp(texelFetch(Radiance, MapBase + ivec3(TexelXY, 0), 0).rgb, vec3(0.0), Plausible);
+                imageStore(RadianceStorage, MapBase + ivec3(TexelXY, 0), vec4(Old, 0.0));
+                WeightSum += W;
+                AccA += W * Old;
+                AccB += W * Old * (P / Length);
         }
 
         // the traced rays: the design's "every texel of a selected probe
@@ -431,25 +456,24 @@ void main()
         for (int Ray = 0; Ray < Rays; ++Ray)
         {
                 int T = int((uint(Ray) * 64u + uint(Rays) / 2u) / uint(Rays) + Offset) & 63;
+                ivec2 TexelXY = ivec2(T % MapWidth, T / MapWidth);
                 Seed = Hash(Seed);
                 float U = float(Seed & 0xffffu) * (1.0 / 65536.0);
                 Seed = Hash(Seed);
                 float V = float(Seed & 0xffffu) * (1.0 / 65536.0);
-                vec2 Uv = (vec2(float(T % MapWidth), float(T / MapWidth)) + vec2(U, V))
-                        / float(MapWidth) * 2.0 - 1.0;
+                vec2 Uv = (vec2(TexelXY) + vec2(U, V)) / float(MapWidth) * 2.0 - 1.0;
                 vec3 Direction = normalize(OctaUvToPoint(Uv));
-                Map[T] = mix(Map[T], TraceRay(ProbePos, Direction), Alpha);
-        }
-
-        // the tolerance clamp of the accumulated map: the bounces can never
-        // exceed the plausible radiance of the scene (the same bound the feed
-        // and the relight clamp into), and a history some runaway saturated
-        // heals within a few updates - the blend alone cannot pull an inf
-        // back down
-        vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
-        for (int T = 0; T < MapWidth * MapWidth; ++T)
-        {
-                Map[T] = clamp(Map[T], vec3(0.0), Plausible);
+                vec2 UvCenter = (vec2(TexelXY) + 0.5) / float(MapWidth) * 2.0 - 1.0;
+                vec3 P = OctaUvToPoint(UvCenter);
+                float Length = length(P);
+                float W = 1.0 / (Length * Length * Length);
+                vec3 Old = texelFetch(Radiance, MapBase + ivec3(TexelXY, 0), 0).rgb;
+                vec3 OldClamped = clamp(Old, vec3(0.0), Plausible);
+                vec3 Blended = clamp(mix(Old, TraceRay(ProbePos, Direction), Alpha), vec3(0.0), Plausible);
+                imageStore(RadianceStorage, MapBase + ivec3(TexelXY, 0), vec4(Blended, 0.0));
+                vec3 Delta = Blended - OldClamped;
+                AccA += W * Delta;
+                AccB += W * Delta * (P / Length);
         }
 
         // the SH L1 projection of the blended map (the irradiance grid,
@@ -460,24 +484,8 @@ void main()
         // each texel center, normalized so the 64 weights sum to 4 pi (the
         // cosine-convolved first order fit, exact for constant and linear
         // radiance over the sphere)
-        vec3 NewA = vec3(0.0);
-        vec3 NewB = vec3(0.0);
-        float WeightSum = 0.0;
-        for (int T = 0; T < MapWidth * MapWidth; ++T)
-        {
-                vec2 Uv = (vec2(float(T % MapWidth), float(T / MapWidth)) + 0.5) / float(MapWidth) * 2.0 - 1.0;
-                vec3 P = OctaUvToPoint(Uv);
-                float Length = length(P);
-                vec3 Direction = P / Length;
-                float W = 1.0 / (Length * Length * Length);
-                WeightSum += W;
-                imageStore(RadianceStorage, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), vec4(Map[T], 0.0));
-                // accumulate unnormalized; the weights scale to 4 pi below
-                NewA += W * Map[T];
-                NewB += W * Map[T] * Direction;
-        }
-        NewA *= 0.25 * 12.5663706 / WeightSum;
-        NewB *= 0.5 * 12.5663706 / WeightSum;
+        vec3 NewA = AccA * (0.25 * 12.5663706 / WeightSum);
+        vec3 NewB = AccB * (0.5 * 12.5663706 / WeightSum);
 
         // the A/B tolerance clamp: the bounces can never exceed the plausible
         // irradiance of the scene (pi times the radiance bound)

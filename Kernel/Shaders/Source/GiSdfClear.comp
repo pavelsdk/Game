@@ -6,10 +6,18 @@
 // wrapped out of it, and a destroyed or constructed box of geometry resets
 // what it covered. Every invocation owns one texel of one clip level and
 // resets it to the far sentinel (1.0 - the unorm distance of 255 voxels)
-// when the frame's box list covers it. The clear runs before the G-buffer
+// when its box covers it. The clear runs before the G-buffer
 // feed of the frame so a freshly marked surface voxel never gets cleared
 // after the fact. Unused box slots carry the empty sentinel (a level of
 // -2) and match nothing.
+//
+// The box mode dispatches one box at a time, sized to the box's stacked
+// texel footprint (the push constant's TexelBase): a single full-volume
+// dispatch would wake every level's stack - ten and a half million
+// invocations - for a thin refill slab's sake. The box's world-position
+// containment test below stays the authority - the dispatch footprint is
+// the coverage the CPU rounded outward, so the rounding overshoot at the
+// workgroup multiple writes nothing.
 //
 // The push constant's second mode clears the whole albedo scene clipmap on
 // its first use (the image content is undefined until then, and the request
@@ -22,6 +30,8 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(push_constant) uniform PushData
 {
         float Mode; // 0: the SDF box clear, 1: the albedo scene's first-use clear, 2: the SDF's first-use clear
+        float Box; // the clear list's box this dispatch covers (mode 0)
+        float TexelBase[3]; // the stacked texel this dispatch's corner invocation covers (mode 0)
 } Push;
 
 // Keep the block in sync with Gi.h's GiGpuUniform (the C side appends the
@@ -59,10 +69,10 @@ void main()
         }
         int Width = imageSize(Sdf).x; // the texels per axis of one clip
         int Levels = max(imageSize(Sdf).z / Width, 1);
-        ivec3 Cell = ivec3(gl_GlobalInvocationID.xyz);
+        ivec3 Cell = ivec3(Push.TexelBase[0], Push.TexelBase[1], Push.TexelBase[2]) + ivec3(gl_GlobalInvocationID.xyz);
         if (Cell.x >= Width || Cell.y >= Width || Cell.z >= Width * Levels)
         {
-                return;
+                return; // the dispatch's rounding overshoot past the footprint's top
         }
         int Level = Cell.z / Width;
         int LocalZ = Cell.z % Width;
@@ -70,25 +80,22 @@ void main()
         {
                 return; // a stacked depth beyond the uniform's ladder (a coarser clip the GPU side does not track)
         }
+        int Box = int(Push.Box + 0.5);
+        float BoxLevel = Gi.Clear[Box].w;
+        if (BoxLevel <= -1.5)
+        {
+                return; // the empty sentinel of an unused slot
+        }
+        if (BoxLevel > -0.5 && int(BoxLevel + 0.5) != Level)
+        {
+                return; // the box belongs to another clip's slab
+        }
+        // BoxLevel in (-1.5, -0.5) clears every level (an invalidation)
         float Voxel = Gi.SdfOrigin[Level].w;
         vec3 Position = Gi.SdfOrigin[Level].xyz + (vec3(Cell.x, Cell.y, LocalZ) + 0.5) * Voxel;
-        for (int Box = 0; Box < 8; ++Box)
+        if (all(greaterThanEqual(Position, Gi.Clear[Box].xyz))
+                && all(lessThanEqual(Position, Gi.ClearMax[Box].xyz)))
         {
-                float BoxLevel = Gi.Clear[Box].w;
-                if (BoxLevel <= -1.5)
-                {
-                        continue; // the empty sentinel of an unused slot
-                }
-                if (BoxLevel > -0.5 && int(BoxLevel + 0.5) != Level)
-                {
-                        continue; // the box belongs to another clip's slab
-                }
-                // BoxLevel in (-1.5, -0.5) clears every level (an invalidation)
-                if (all(greaterThanEqual(Position, Gi.Clear[Box].xyz))
-                        && all(lessThanEqual(Position, Gi.ClearMax[Box].xyz)))
-                {
-                        imageStore(Sdf, Cell, vec4(1.0)); // the far sentinel: nothing known near this texel
-                        return;
-                }
+                imageStore(Sdf, Cell, vec4(1.0)); // the far sentinel: nothing known near this texel
         }
 }

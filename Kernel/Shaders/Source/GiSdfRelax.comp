@@ -55,7 +55,8 @@ void main()
         Neighbor[4] = ivec3(Cell.x, Cell.y, (LocalZ + 1) % Width + Level * Width);
         Neighbor[5] = ivec3(Cell.x, Cell.y, (LocalZ + Width - 1) % Width + Level * Width);
 
-        float Best = imageLoad(Sdf, Texel).r; // the self distance in voxel units / 255
+        float Self = imageLoad(Sdf, Texel).r; // the self distance in voxel units / 255
+        float Best = Self;
         for (int N = 0; N < 6; ++N)
         {
                 float NeighborDistance = imageLoad(Sdf, Neighbor[N]).r + 1.0 / 255.0; // one voxel of travel
@@ -64,5 +65,11 @@ void main()
                         Best = NeighborDistance;
                 }
         }
-        imageStore(Sdf, Texel, vec4(Best));
+        // a settled texel stores nothing: storing the unchanged value is the
+        // no-op it reads as, and where the field already converged the sweep
+        // is read-mostly - the write traffic is what a sweep costs
+        if (Best < Self)
+        {
+                imageStore(Sdf, Texel, vec4(Best));
+        }
 }
