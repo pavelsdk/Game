@@ -22,12 +22,13 @@ layout(std140, set = 1, binding = 0) uniform GiData
 {
         vec4 Origin[3]; // the irradiance probe clip ladder
         vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
-        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Gather; // x: the gather intensity, y: the walked levels' bitmask (the update damps exactly those levels' ages), z: the feed sample budget
         vec4 Feed; // xyz: the punctual feed bound
         vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
-        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the relaxation sweeps
         vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
         vec4 ClearMax[8]; // xyz: the box max
+        vec4 Scroll[3]; // per probe level: the accumulated origin snap in probe cells since the read parity's slab was written (every probe fetch shifts by it)
 } Gi;
 layout(set = 1, binding = 1) uniform sampler3D ProbesA; // the previous frame's grid (the indirect term)
 layout(set = 1, binding = 2) uniform sampler3D ProbesB;
@@ -236,14 +237,28 @@ vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
                 return Frame.Ambient.rgb * 3.14159265;
         }
         float Voxel = Gi.Origin[Level].w;
-        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        // the gather bias: the trilinear cell of a surface parallel to a thin
+        // wall reaches through it into the lit space beyond (the probe grid
+        // knows no occlusion), so the lookup shifts along the normal like the
+        // shadow terms' receiver offset - a grazing gather leans half a probe
+        // voxel into the lit side, a facing one a quarter
+        vec3 ToPoint = WorldPosition - Frame.ViewPosition.xyz;
+        vec3 ToCamera = ToPoint / max(length(ToPoint), 1e-4);
+        float Facing = clamp(dot(WorldNormal, -ToCamera), 0.0, 1.0);
+        vec3 Biased = WorldPosition + WorldNormal * Voxel * mix(0.5, 0.25, Facing);
+        vec3 T = (Biased - Gi.Origin[Level].xyz) / Voxel - 0.5;
         ivec3 Base = ivec3(floor(T));
         vec3 Frac = T - vec3(Base);
+        ivec3 Shift = ivec3(floor(Gi.Scroll[Level].xyz + vec3(0.5))); // the stored content sits at the cell the walk displaced it to
         vec3 E = vec3(0.0);
         float Weight = 0.0;
         for (int Corner = 0; Corner < 8; ++Corner)
         {
-                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                ivec3 Cell = Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2) + Shift;
+                if (any(lessThan(Cell, ivec3(0))) || any(greaterThanEqual(Cell, ivec3(Width))))
+                {
+                        continue; // the history never covered this cell (the walk's exposed slab)
+                }
                 vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
                         (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
                         (Corner >> 2 & 1) != 0 ? Frac.z : 1.0 - Frac.z);
@@ -357,12 +372,13 @@ uint CacheKey(ivec3 Cell)
 }
 
 // The exponential average of an entry (a CAS loop per fp16 half, the age's
-// weight grows with the entry's staleness).
+// weight grows with the entry's staleness - the livelier floor keeps a
+// changed light from trailing its old value into the bounces as a smear).
 
 void CacheBlend(uint Slot, vec3 Radiance, uint Stamp)
 {
         uint Stale = Stamp - atomicAdd(CacheAges[Slot], 0u);
-        float Alpha = clamp(0.125 + float(Stale) / 256.0, 0.125, 1.0);
+        float Alpha = clamp(0.2 + float(Stale) / 256.0, 0.2, 1.0);
         vec3 Bounded = clamp(Radiance, vec3(0.0), vec3(65000.0));
         for (int Retry = 0; Retry < 4; ++Retry)
         {
@@ -469,15 +485,15 @@ void main()
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        // the falloff window: full inside roughly the inner
-                        // eighth of the reach, a smootherstep ease to zero at the
-                        // reach itself (about 90 percent of 1/d^2 at the authored
-                        // meters, the fade spread across the whole outer reach -
-                        // the glTF quartic window saved its drop for the last
-                        // tenth of the range and drew a visible radius ring on
-                        // the walls of a dark interior)
-                        float Fade = clamp((Distance / PositionRadius.w - 0.12) / 0.88, 0.0, 1.0);
-                        float Window = 1.0 - Fade * Fade * Fade * (Fade * (Fade * 6.0 - 15.0) + 10.0);
+                        // the falloff window: the smooth inverse-square reach
+                        // ((1 - (d/R)^4)^2) keeps within a rounding of 1/d^2
+                        // across the reach's inner half and eases to zero with
+                        // a zero slope at the reach itself - no midpoint sag
+                        // darkening the falloff, no last-tenth drop drawing the
+                        // reach as a circle on the walls of a dark interior
+                        float Reach = Distance / PositionRadius.w;
+                        float ReachWindow = 1.0 - Reach * Reach * Reach * Reach;
+                        float Window = ReachWindow * ReachWindow;
                         float Attenuation = Window / (Distance * Distance);
                         vec4 SpotDirection = LightsData[Light].SpotDirection;
                         vec4 SpotParams = LightsData[Light].SpotParams;
@@ -494,6 +510,9 @@ void main()
         // and with them the sky (the grid's miss term is the sky's mean), so
         // adding the flat ambient here would double-count it into every cell
         vec3 Indirect = GridIrradiance(Position, Normal);
+        // the diffuse stays the sigma 0 Lambertian limit of Oren-Nayar: the
+        // request relight lights a cell no receiver views, so the BRDF's
+        // tangent term has no view to read
         vec3 Radiance = Albedo * (NdotL * Frame.SunColor.rgb * SunShadow + Punctual + Indirect)
                 * (1.0 / 3.14159265);
         // the tolerance clamp (the plausible bound without an emission term)

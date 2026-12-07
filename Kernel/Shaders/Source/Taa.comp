@@ -7,11 +7,16 @@
 // transform: camera motion and moving geometry both reproject exactly; the
 // vector's z flags a dynamic pixel, and the resolve halves its history
 // feedback - the neighborhood clamp alone left visible trails on moving
-// geometry). The history color is clamped into the current 3x3 neighborhood
-// box (limits ghosting when the vectors miss) and blended with the feedback.
-// TaaParams.x = 0 disables the history (the pass becomes a copy), y = 0 marks
-// it invalid (the first frame after a resize: the resolve buffer holds no
-// usable image).
+// geometry; 2 flags a pixel the previous frame put behind its camera, whose
+// only honest history is none - the resolve keeps the current color whole,
+// a turned-around camera would otherwise blend the view from before the
+// turn into every freshly revealed pixel as bright outlines). The history
+// color is clamped into the current 3x3 neighborhood box tightened to its
+// own mean +- 1.25 sigma (the variance clip: the plain box spans the whole
+// jitter spread, and the probe grid's slow per-frame changes rode the wide
+// window as smears) and blended with the feedback. TaaParams.x = 0 disables
+// the history (the pass becomes a copy), y = 0 marks it invalid (the first
+// frame after a resize: the resolve buffer holds no usable image).
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -64,6 +69,13 @@ void main()
                 vec2 Texel = 1.0 / vec2(Size);
                 vec2 Uv = (vec2(Pixel) + 0.5) * Texel;
                 vec4 Velocity = texelFetch(VelocitySampler, Pixel, 0);
+                // the behind-camera flag keeps the current color whole: the
+                // previous frame holds nothing trustworthy for this pixel
+                if (Velocity.z > 1.5)
+                {
+                        imageStore(ResolveImage, Pixel, vec4(Current, 1.0));
+                        return;
+                }
                 // the history raster position: the pixel's unjittered position,
                 // back along the motion vector, forward onto the previous
                 // frame's jitter (the vertex stage measured both frames
@@ -73,6 +85,9 @@ void main()
                 {
                         vec3 Min = Current;
                         vec3 Max = Current;
+                        vec3 Mean = Current;
+                        vec3 Squared = Current * Current;
+                        float Count = 1.0;
 
                         for (int Y = -1; Y <= 1; ++Y)
                         {
@@ -86,8 +101,15 @@ void main()
                                         vec3 Color = texelFetch(CurrentSampler, Neighbor, 0).rgb;
                                         Min = min(Min, Color);
                                         Max = max(Max, Color);
+                                        Mean += Color;
+                                        Squared += Color * Color;
+                                        Count += 1.0;
                                 }
                         }
+                        Mean /= Count;
+                        vec3 Sigma = sqrt(max(Squared / Count - Mean * Mean, vec3(0.0)));
+                        Min = max(Min, Mean - Sigma * 1.25);
+                        Max = min(Max, Mean + Sigma * 1.25);
                         vec3 History = clamp(texture(HistorySampler, PrevUv).rgb, Min, Max);
                         // a dynamic pixel reprojects exactly, but its history
                         // still lags the shading of a moving surface: trust it

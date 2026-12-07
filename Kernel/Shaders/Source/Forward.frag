@@ -3,7 +3,7 @@
 // Forward fragment stage of the alpha blended materials (Blender's Alpha
 // Blend): the full material evaluation and the same clustered lighting the
 // deferred pass resolves (ambient, sun and the cluster lights, GGX +
-// Lambert), alpha blended into the HDR target after the deferred lighting
+// Oren-Nayar), alpha blended into the HDR target after the deferred lighting
 // and before the temporal resolve, against the G-buffer's depth (test
 // without writes, the draws run back to front). The exposure applies here
 // exactly like the deferred pass, so a blended surface matches the
@@ -61,8 +61,13 @@ layout(std140, set = 1, binding = 5) uniform GiData // keep in sync with Gi.h's 
 {
         vec4 Origin[3]; // per level: xyz = the min corner (world, snapped), w = the voxel size
         vec4 Params; // x: active, y: the update level, z: the sample count, w: the frame seed
-        vec4 Gather; // x: the gather intensity (1 neutral)
+        vec4 Gather; // x: the gather intensity (1 neutral), y: the walked levels' bitmask, z: the feed sample budget
         vec4 Feed; // xyz: the punctual feed bound (the update pass's outlier clamp reads it), w unused
+        vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the relaxation sweeps
+        vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
+        vec4 ClearMax[8]; // xyz: the box max
+        vec4 Scroll[3]; // per probe level: the accumulated origin snap in probe cells since the pair this pass reads was written
 } Gi;
 layout(set = 1, binding = 6) uniform sampler2DArrayShadow LocalShadowMap; // the local light pages of PhosphorShadows (comparison sampled: hardware PCF)
 layout(std430, set = 1, binding = 7) readonly buffer ClusterShadowMasksBuffer // the PhosphorShadows cluster visibility masks (the cheap tier below full quality)
@@ -108,6 +113,11 @@ layout(location = 0) out vec4 OutColor; // rgb HDR color, a the material opacity
 const uint MaxLightsPerCluster = 32;
 const uint TileSize = 16;
 
+// The Oren-Nayar diffuse (the 1994 interreflectance fit): the roughness is
+// the surface's slope sigma, the A/B pair carries the masked
+// interreflection, and the tangent term T = max(L.V - N.L * N.V, 0) /
+// max(N.L, N.V) is the cos(azimuth) sin(alpha) tan(beta) product of the
+// original paper. Sigma 0 collapses to the Lambertian.
 vec3 Shade(vec3 Albedo, float Metallic, float Roughness, vec3 Normal, vec3 View, vec3 LightDirection, vec3 LightColor)
 {
         vec3 F0 = mix(vec3(0.04), Albedo, Metallic);
@@ -126,7 +136,12 @@ vec3 Shade(vec3 Albedo, float Metallic, float Roughness, vec3 Normal, vec3 View,
         float Gl = NdotL / (NdotL * (1.0 - K) + K);
         vec3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
         vec3 Specular = D * Gv * Gl * F / max(4.0 * NdotV * NdotL, 1e-4);
-        vec3 Diffuse = Albedo / 3.14159265 * (1.0 - Metallic);
+        float Sigma2 = Roughness * Roughness;
+        float A = 1.0 - 0.5 * Sigma2 / (Sigma2 + 0.33);
+        float B = 0.45 * Sigma2 / (Sigma2 + 0.09);
+        float LdotV = max(dot(View, LightDirection), 0.0);
+        float T = max(LdotV - NdotL * NdotV, 0.0) / max(NdotL, NdotV);
+        vec3 Diffuse = Albedo * (1.0 - Metallic) * (A + B * T) * (1.0 / 3.14159265);
         return (Diffuse + Specular) * NdotL * LightColor;
 }
 
@@ -279,14 +294,30 @@ vec3 GiIrradiance(vec3 ViewPosition, vec3 Normal)
                 return Frame.Ambient.rgb * 3.14159265; // beyond the outermost clip: the miss term is the flat ambient, not the edge probes smeared to infinity
         }
         float Voxel = Gi.Origin[Level].w;
-        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        // the gather bias: the trilinear cell of a surface parallel to a thin
+        // wall reaches through it into the lit space beyond (the probe grid
+        // knows no occlusion), so the lookup shifts along the normal like the
+        // shadow terms' receiver offset - a grazing gather leans half a probe
+        // voxel into the lit side, a facing one a quarter
+        vec3 ToPoint = WorldPosition - Frame.ViewPosition.xyz;
+        vec3 ToCamera = ToPoint / max(length(ToPoint), 1e-4);
+        float Facing = clamp(dot(WorldNormal, -ToCamera), 0.0, 1.0);
+        vec3 Biased = WorldPosition + WorldNormal * Voxel * mix(0.5, 0.25, Facing);
+        vec3 T = (Biased - Gi.Origin[Level].xyz) / Voxel - 0.5;
         ivec3 Base = ivec3(floor(T));
         vec3 Frac = T - vec3(Base);
+        // the probe scroll: the stored grid walks with the camera, so the cell
+        // this gather reads sits where the clipmap's origin snaps displaced it
+        ivec3 Shift = ivec3(floor(Gi.Scroll[Level].xyz + vec3(0.5)));
         vec3 E = vec3(0.0);
         float Weight = 0.0;
         for (int Corner = 0; Corner < 8; ++Corner)
         {
-                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                ivec3 Cell = Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2) + Shift;
+                if (any(lessThan(Cell, ivec3(0))) || any(greaterThanEqual(Cell, ivec3(Width))))
+                {
+                        continue; // the pair never covered this cell (the walk's exposed slab)
+                }
                 vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
                         (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
                         (Corner >> 2) != 0 ? Frac.z : 1.0 - Frac.z);
@@ -395,15 +426,15 @@ void main()
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        // the falloff window: full inside roughly the inner
-                        // eighth of the reach, a smootherstep ease to zero at the
-                        // reach itself (about 90 percent of 1/d^2 at the authored
-                        // meters, the fade spread across the whole outer reach -
-                        // the glTF quartic window saved its drop for the last
-                        // tenth of the range and drew a visible radius ring on
-                        // the walls of a dark interior)
-                        float Fade = clamp((Distance / PositionRadius.w - 0.12) / 0.88, 0.0, 1.0);
-                        float Window = 1.0 - Fade * Fade * Fade * (Fade * (Fade * 6.0 - 15.0) + 10.0);
+                        // the falloff window: the smooth inverse-square reach
+                        // ((1 - (d/R)^4)^2) keeps within a rounding of 1/d^2
+                        // across the reach's inner half and eases to zero with
+                        // a zero slope at the reach itself - no midpoint sag
+                        // darkening the falloff, no last-tenth drop drawing the
+                        // reach as a circle on the walls of a dark interior
+                        float Reach = Distance / PositionRadius.w;
+                        float ReachWindow = 1.0 - Reach * Reach * Reach * Reach;
+                        float Window = ReachWindow * ReachWindow;
                         float Attenuation = Window / (Distance * Distance);
                         // the spot cone: the axis dot ramps over the penumbra between the
                         // outer and inner half-angle cosines (Blender's Spot Size and

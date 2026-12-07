@@ -25,12 +25,15 @@
 // request relight pass for the surfaces the camera never saw); a missing or
 // stale cell queues a request and falls back onto the previous frame's
 // grid at the hit, so an unseen surface starts from the ambient-ish estimate
-// and converges as its request lands; a miss (the ray escapes the clip
-// ladder or the step budget ends it) reads the sky term - the analytic
+// and converges as its request lands; a miss reads the sky term - the analytic
 // directional sky of the design's "sky as real light" (a zenith-weighted
 // gradient around the ambient's mean plus the sun's aureole), not the flat
-// ambient the earlier updates carried. The probes no longer gather the
-// screen directly: the view-dependence of the screen-fed v1 is gone, what
+// ambient the earlier updates carried - only when the ray genuinely escapes
+// the clip ladder or the quality's trace distance; a walk the step budget
+// ends inside the ladder never left the observed world, so it reads the
+// previous grid at its end position instead (the sky there would leak through
+// whatever unobserved geometry ended the walk). The probes no longer gather
+// the screen directly: the view-dependence of the screen-fed v1 is gone, what
 // the camera merely looked at a second ago keeps feeding the probes through
 // the cache.
 //
@@ -42,6 +45,7 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(push_constant) uniform PushData
 {
         float Level; // the level to update, -1 clears everything
+        float RayScale; // the dispatch's ray budget scale (the second level of a doubled update traces half)
 } Push;
 
 // set 1: the update pass bindings
@@ -51,12 +55,13 @@ layout(std140, set = 1, binding = 0) uniform GiData
 {
         vec4 Origin[3]; // the probe clip ladder: xyz = the min corner, w = the voxel size
         vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
-        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Gather; // x: the gather intensity, y: the walked levels' bitmask (the update damps exactly those levels' ages), z: the feed sample budget
         vec4 Feed; // xyz: the punctual feed bound
         vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
-        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the relaxation sweeps
         vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
         vec4 ClearMax[8]; // xyz: the box max
+        vec4 Scroll[3]; // per probe level: the accumulated origin snap in probe cells since the read parity's slab was written (the history fetch shifts by it)
 } Gi;
 layout(set = 1, binding = 1, rgba16f) uniform image3D ProbesAStorage; // rgb = the A term, a = the convergence age
 layout(set = 1, binding = 2, rgba16f) uniform image3D ProbesBStorage; // rgb = the B term
@@ -124,6 +129,17 @@ const uint CacheProbeDepth = 4u;
 // sampled level, so an under-propagated field cannot stall the walk).
 const int TraceSteps = 48;
 const float TraceMinStepVoxels = 0.5;
+// The relaxation grows the field by axis steps, so a stored distance is a
+// chamfer (Manhattan) distance: up to sqrt(3) times the euclidean one on
+// diagonals. Stepping the stored value whole overshoots diagonal surfaces
+// and tunnels through them - the classic wall leak of a chamfer field.
+// Stepping at half the stored distance keeps the walk a lower bound
+// (1/2 < 1/sqrt(3)), so a marked sheet always stops the ray. The cap keeps
+// a lying far sentinel (a freshly cleared slab or never observed space)
+// from teleporting the ray through whole rooms: the worst hop is sixteen
+// voxels of the sampled level.
+const float TraceStepSafety = 0.5;
+const float TraceMaxStepVoxels = 16.0;
 // The radiance map's octahedral resolution per axis (the design's 8x8).
 const int MapWidth = 8;
 
@@ -163,6 +179,17 @@ vec3 SkyRadiance(vec3 Direction)
         vec3 Sky = Frame.Ambient.rgb * (0.7 + 0.45 * Direction.y);
         return Sky + Frame.SunColor.rgb * 0.05 * pow(max(dot(Direction, ToSun), 0.0), 32.0);
 }
+
+// The workgroup's request staging: the trace's cache misses land here and
+// one atomic append flushes the whole group - a fresh territory's millions
+// of misses each adding to the single counter word serialized the update
+// pass exactly when new lighting is learned. Four slots per probe (the 64
+// threads of the group); the overflow drops, the rotating jitter covers the
+// rest over frames. Keep the 64 in sync with the local size declaration.
+const uint SharedRequestsMax = 256u;
+shared uint SharedRequestCount;
+shared vec4 SharedRequests[SharedRequestsMax];
+shared uint SharedRequestBase;
 
 uint Hash(uint V)
 {
@@ -225,7 +252,8 @@ float SdfDistance(vec3 Position, int Level)
 
 // The indirect diffuse irradiance of the previous frame's probe grid at a
 // traced hit (the fallback of an unfilled cache cell), the same trilinear
-// gather the shading passes resolve.
+// gather the shading passes resolve - its fetches shift by the level's scroll
+// so the displaced history reads where its content actually sits.
 
 vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
 {
@@ -244,14 +272,28 @@ vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
                 return Frame.Ambient.rgb * 3.14159265; // beyond the outermost clip: the flat ambient's mean irradiance
         }
         float Voxel = Gi.Origin[Level].w;
-        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        // the gather bias: the trilinear cell of a surface parallel to a thin
+        // wall reaches through it into the lit space beyond (the probe grid
+        // knows no occlusion), so the lookup shifts along the normal like the
+        // shadow terms' receiver offset - a grazing gather leans half a probe
+        // voxel into the lit side, a facing one a quarter
+        vec3 ToPoint = WorldPosition - Frame.ViewPosition.xyz;
+        vec3 ToCamera = ToPoint / max(length(ToPoint), 1e-4);
+        float Facing = clamp(dot(WorldNormal, -ToCamera), 0.0, 1.0);
+        vec3 Biased = WorldPosition + WorldNormal * Voxel * mix(0.5, 0.25, Facing);
+        vec3 T = (Biased - Gi.Origin[Level].xyz) / Voxel - 0.5;
         ivec3 Base = ivec3(floor(T));
         vec3 Frac = T - vec3(Base);
+        ivec3 Shift = ivec3(floor(Gi.Scroll[Level].xyz + vec3(0.5))); // the stored content sits at the cell the walk displaced it to
         vec3 E = vec3(0.0);
         float Weight = 0.0;
         for (int Corner = 0; Corner < 8; ++Corner)
         {
-                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                ivec3 Cell = Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2) + Shift;
+                if (any(lessThan(Cell, ivec3(0))) || any(greaterThanEqual(Cell, ivec3(Width))))
+                {
+                        continue; // the history never covered this cell (the walk's exposed slab)
+                }
                 vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
                         (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
                         (Corner >> 2 & 1) != 0 ? Frac.z : 1.0 - Frac.z);
@@ -267,6 +309,14 @@ vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
                 return Frame.Ambient.rgb * 3.14159265;
         }
         return E / Weight * Gi.Gather.x;
+}
+
+// The tolerance bound of the scene's plausible non-specular radiance (the
+// same bound the feed and the relight clamp into).
+
+vec3 PlausibleRadiance()
+{
+        return (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
 }
 
 // The radiance a traced hit brings: the lit surface cache's cell if it holds
@@ -305,26 +355,29 @@ vec3 HitRadiance(vec3 Position, vec3 Direction)
                         break; // the chain's end: the cell was never filled
                 }
         }
-        uint N = atomicAdd(RequestCount, 1u);
-        if (N < RequestsMax)
+        // the request rides the workgroup's shared staging instead of the
+        // global counter: one append per group flushes below, and the staging
+        // bound caps the flood a fresh territory raises
+        uint N = atomicAdd(SharedRequestCount, 1u);
+        if (N < SharedRequestsMax)
         {
-                RequestCells[N] = vec4(Position, 0.0);
+                SharedRequests[N] = vec4(Position, 0.0);
         }
         // the interim estimate: the hit's back-facing normal is the reversed
         // ray direction (the surface the ray landed on faces the probe)
-        vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
-        return clamp(GridIrradiance(Position, -Direction) * (0.5 / 3.14159265), vec3(0.0), Plausible);
+        return clamp(GridIrradiance(Position, -Direction) * (0.5 / 3.14159265), vec3(0.0), PlausibleRadiance());
 }
 
 // The sphere trace of one ray: step through the SDF level by level (the
-// clips are camera-centred and nest), the step the stored distance bounded
-// from below so the walk never stalls, the step budget ending the trace as
-// a miss (the design's slow convergence of unseen regions). A hit lands on
-// the surface voxel the feed marked.
+// clips are camera-centred and nest), the step the stored distance scaled to
+// a lower bound and capped (see the trace constants above) so the walk never
+// stalls and never tunnels, the step budget ending the trace on the previous
+// grid's estimate. A hit lands on the surface voxel the feed marked.
 
 vec3 TraceRay(vec3 Origin, vec3 Direction)
 {
         float Distance = 0.0;
+        vec3 Position = Origin;
         // step out of the surface at the origin: a probe sitting in a wall
         // must not self-hit (the design's tracing note)
         int Level = SdfLevelFor(distance(Origin, Frame.ViewPosition.xyz));
@@ -338,7 +391,7 @@ vec3 TraceRay(vec3 Origin, vec3 Direction)
         }
         for (int Step = 0; Step < TraceSteps; ++Step)
         {
-                vec3 Position = Origin + Direction * Distance;
+                Position = Origin + Direction * Distance;
                 int Level = SdfLevelFor(distance(Position, Frame.ViewPosition.xyz));
                 if (Level < 0)
                 {
@@ -350,67 +403,95 @@ vec3 TraceRay(vec3 Origin, vec3 Direction)
                 {
                         return HitRadiance(Position, Direction);
                 }
-                Distance += max(D, Voxel * TraceMinStepVoxels);
+                Distance += min(max(D * TraceStepSafety, Voxel * TraceMinStepVoxels), Voxel * TraceMaxStepVoxels);
                 if (Distance > Gi.World.y)
                 {
                         return SkyRadiance(Direction); // the trace distance of the quality preset ended the walk
                 }
         }
-        return SkyRadiance(Direction); // the step budget: a miss (an under-propagated field converges over frames)
+        // the step budget ended the walk inside the ladder: the sky term would
+        // leak through whatever unobserved geometry ended it (an
+        // under-propagated field, a fresh slab), so the previous grid at the
+        // walk's end stands in - the same interim estimate a cache miss reads
+        // - and the field converges over frames
+        return clamp(GridIrradiance(Position, -Direction) * (0.5 / 3.14159265), vec3(0.0), PlausibleRadiance());
 }
 
-void main()
+// The update of one probe of the rotating level (main dispatches: the
+// bounds guard must not early-return, the request flush's barriers below
+// need every invocation of the workgroup alive).
+
+void UpdateProbe(int Width, ivec3 Cell, int Level)
 {
-        int Width = textureSize(ProbesA, 0).x; // the probe count per axis
-        ivec3 Cell = ivec3(gl_GlobalInvocationID.xyz);
-
-        // the clear mode: the invocation covers the whole stacked depth of
-        // this update's parity (the pair's other parity stays untouched until
-        // the next update writes it - the concurrent gathers read that one,
-        // and a cross-queue clear of it would race them)
-        if (Push.Level < -0.5)
-        {
-                ivec3 MapBase = ivec3(Cell.x * MapWidth, Cell.y * MapWidth, Cell.z);
-
-                imageStore(ProbesAStorage, Cell, vec4(0.0));
-                imageStore(ProbesBStorage, Cell, vec4(0.0));
-                for (int T = 0; T < MapWidth * MapWidth; ++T)
-                {
-                        imageStore(RadianceStorage, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), vec4(0.0));
-                }
-                return;
-        }
-        int Level = int(Push.Level + 0.5);
-        if (Cell.x >= Width || Cell.y >= Width || Cell.z >= Width)
-        {
-                return;
-        }
         ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
         ivec3 MapBase = ivec3(Cell.x * MapWidth, Cell.y * MapWidth, Texel.z); // the probe's map block: an 8x8 tile at the probe's stacked depth
 
         vec3 Voxel = vec3(Gi.Origin[Level].w);
         vec3 ProbePos = Gi.Origin[Level].xyz + (vec3(Cell) + 0.5) * Voxel;
-        vec4 HistoryA = texelFetch(ProbesA, Texel, 0);
+        // a probe the world model holds as occupied sits inside geometry. Its
+        // trace would start behind the surface it is embedded in and read the
+        // neighbouring room's light through the wall - the classic probe light
+        // bleed, a bright patch on every surface near a wall the probes
+        // straddle. Such a probe reports itself unconverged instead (a zero age
+        // carries no weight in the gathers), and the trilinear cell renormalizes
+        // over the probes that do see the lit space
+        int OccupancyLevel = SdfLevelFor(distance(ProbePos, Frame.ViewPosition.xyz));
+        if (OccupancyLevel >= 0 && SdfDistance(ProbePos, OccupancyLevel) <= 0.0)
+        {
+                imageStore(ProbesAStorage, Texel, vec4(0.0));
+                imageStore(ProbesBStorage, Texel, vec4(0.0));
+                return;
+        }
+        // the walk's scroll: the history sits displaced by every origin snap
+        // accumulated since this level's last update, so its fetches shift by
+        // it and stay attached to the world (a cell the walk newly exposed
+        // has no history - it starts fresh, exactly like a never updated
+        // probe). Without the shift every snap would displace the whole
+        // level's accumulated radiance by a probe voxel until it re-learned,
+        // and walking would smear bright probes into the wrong rooms as
+        // light patches
+        ivec3 Shift = ivec3(floor(Gi.Scroll[Level].xyz + vec3(0.5)));
+        ivec3 HistCell = Cell + Shift;
+        bool HistInside = all(greaterThanEqual(HistCell, ivec3(0))) && all(lessThan(HistCell, ivec3(Width)));
+        ivec3 HistTexel = ivec3(HistCell.x, HistCell.y, HistCell.z + Level * Width);
+        ivec3 HistMapBase = ivec3(HistCell.x * MapWidth, HistCell.y * MapWidth, HistTexel.z);
+        vec4 HistoryA = vec4(0.0);
+        if (HistInside)
+        {
+                HistoryA = texelFetch(ProbesA, HistTexel, 0);
+        }
         float Age = HistoryA.a;
 
-        // the clips walked with the camera this frame: every probe position
-        // is one voxel from its history's, so the history keeps most of its
-        // trust (a quarter of the age) - a single stochastic estimate must
-        // never replace a settled probe wholesale, its variance would smear
-        if (Gi.Gather.y > 0.5)
+        // the levels that walked with the camera this frame (a bitmask): only
+        // a walked level's probes sit one voxel from their history, so only
+        // they damp (a quarter of the age) - the settled levels keep their
+        // trust, a single stochastic estimate must never replace a settled
+        // probe wholesale, its variance would smear
+        if ((uint(Gi.Gather.y + 0.5) & (1u << uint(Level))) != 0u)
         {
                 Age *= 0.25;
         }
         // the age-based blend of the map's texels: a fresh probe takes the
         // traced radiance whole, a settled probe averages - the floor keeps
-        // slow changes propagating
-        float Alpha = clamp(1.0 / (1.0 + Age * 0.5), 0.06, 1.0);
+        // slow changes propagating (a livelier floor trades a little
+        // convergence calm for changes that stop trailing as smears)
+        float Alpha = clamp(1.0 / (1.0 + Age * 0.5), 0.1, 1.0);
 
         // the seed walks per probe and per frame, so every probe traces its
         // own jittered directions and the strided texel subsets rotate
         uint Seed = Hash((uint(Gi.Params.w) ^ 0x9e3779b9u) * 2654435761u
                 + uint(Cell.x) * 1597334677u + uint(Cell.y) * 3812015801u + uint(Cell.z) * 2798796415u);
-        int Rays = int(Gi.Params.z);
+        int Rays = int(Gi.Params.z * clamp(Push.RayScale, 0.25, 1.0) + 0.5);
+        // a settled probe (its history reached the age ceiling) traces a
+        // quarter of the rays: the directional history is the convergence, a
+        // settled sphere in unchanged lighting keeps its value texel by
+        // texel, and the rotating strided subset still refreshes every texel
+        // within a few updates - the freed budget lands where learning
+        // actually happens, the fresh and the walked probes
+        if (HistoryA.a >= 62.5)
+        {
+                Rays = max(Rays / 4, 8);
+        }
         uint Offset = Seed & 63u; // the frame's rotation of the strided texel subset
 
         // the tolerance clamp of the accumulated map: the bounces can never
@@ -418,7 +499,7 @@ void main()
         // and the relight clamp into), and a history some runaway saturated
         // heals within a few updates - the blend alone cannot pull an inf
         // back down
-        vec3 Plausible = (Frame.Ambient.rgb + Gi.Feed.rgb + Frame.SunColor.rgb * 0.31830989) * 4.0 + vec3(1e-4);
+        vec3 Plausible = PlausibleRadiance();
 
         // the map stays in the image: a 64 texel private array with
         // data-dependent indexing spills into local memory (192 floats per
@@ -440,7 +521,11 @@ void main()
                 vec3 P = OctaUvToPoint(Uv);
                 float Length = length(P);
                 float W = 1.0 / (Length * Length * Length);
-                vec3 Old = clamp(texelFetch(Radiance, MapBase + ivec3(TexelXY, 0), 0).rgb, vec3(0.0), Plausible);
+                vec3 Old = vec3(0.0);
+                if (HistInside)
+                {
+                        Old = clamp(texelFetch(Radiance, HistMapBase + ivec3(TexelXY, 0), 0).rgb, vec3(0.0), Plausible);
+                }
                 imageStore(RadianceStorage, MapBase + ivec3(TexelXY, 0), vec4(Old, 0.0));
                 WeightSum += W;
                 AccA += W * Old;
@@ -467,7 +552,11 @@ void main()
                 vec3 P = OctaUvToPoint(UvCenter);
                 float Length = length(P);
                 float W = 1.0 / (Length * Length * Length);
-                vec3 Old = texelFetch(Radiance, MapBase + ivec3(TexelXY, 0), 0).rgb;
+                vec3 Old = vec3(0.0);
+                if (HistInside)
+                {
+                        Old = texelFetch(Radiance, HistMapBase + ivec3(TexelXY, 0), 0).rgb;
+                }
                 vec3 OldClamped = clamp(Old, vec3(0.0), Plausible);
                 vec3 Blended = clamp(mix(Old, TraceRay(ProbePos, Direction), Alpha), vec3(0.0), Plausible);
                 imageStore(RadianceStorage, MapBase + ivec3(TexelXY, 0), vec4(Blended, 0.0));
@@ -488,12 +577,72 @@ void main()
         vec3 NewB = AccB * (0.5 * 12.5663706 / WeightSum);
 
         // the A/B tolerance clamp: the bounces can never exceed the plausible
-        // irradiance of the scene (pi times the radiance bound)
+        // irradiance of the scene (pi times the radiance bound), and the B
+        // term additionally de-rings against A per channel (the radiance
+        // cache's regularisation): the L1 swing that reached past twice its
+        // mean read as the linear term smearing a bright wall's light
+        // through the dark corners around it, while |B| <= A keeps E(n)
+        // non-negative over the whole sphere and the directionality honest
         vec3 Bound = Plausible * 3.14159265;
         vec4 OutA;
         OutA.rgb = clamp(NewA, vec3(0.0), Bound);
         OutA.a = min(Age + 1.0, 63.0); // the convergence age rides the A term's alpha
-        vec3 OutB = clamp(NewB, vec3(-2.0) * Bound, vec3(2.0) * Bound);
+        vec3 OutB = clamp(NewB, -OutA.rgb, OutA.rgb);
         imageStore(ProbesAStorage, Texel, OutA);
         imageStore(ProbesBStorage, Texel, vec4(OutB, 0.0));
+}
+
+void main()
+{
+        int Width = textureSize(ProbesA, 0).x; // the probe count per axis
+        ivec3 Cell = ivec3(gl_GlobalInvocationID.xyz);
+
+        // the shared staging resets before any use: every invocation of the
+        // workgroup reaches both flush barriers (the clear mode returns for
+        // its whole dispatch, the update path keeps the bounds guard off the
+        // return path - the dispatch spans exactly the level's probes)
+        if (gl_LocalInvocationIndex == 0u)
+        {
+                SharedRequestCount = 0u;
+        }
+        barrier();
+        // the clear mode: the invocation covers the whole stacked depth of
+        // this update's parity (the pair's other parity stays untouched until
+        // the next update writes it - the concurrent gathers read that one,
+        // and a cross-queue clear of it would race them)
+        if (Push.Level < -0.5)
+        {
+                ivec3 MapBase = ivec3(Cell.x * MapWidth, Cell.y * MapWidth, Cell.z);
+
+                imageStore(ProbesAStorage, Cell, vec4(0.0));
+                imageStore(ProbesBStorage, Cell, vec4(0.0));
+                for (int T = 0; T < MapWidth * MapWidth; ++T)
+                {
+                        imageStore(RadianceStorage, MapBase + ivec3(T % MapWidth, T / MapWidth, 0), vec4(0.0));
+                }
+                return;
+        }
+        int Level = int(Push.Level + 0.5);
+        if (Cell.x < Width && Cell.y < Width && Cell.z < Width)
+        {
+                UpdateProbe(Width, Cell, Level);
+        }
+        // the staged requests flush as one append per workgroup: a single
+        // global atomic instead of one per miss, the copies bounded by the
+        // queue's capacity (the overflow drops, exactly like the old per-ray
+        // append did past the same capacity)
+        barrier();
+        uint Staged = min(SharedRequestCount, SharedRequestsMax);
+        if (gl_LocalInvocationIndex == 0u)
+        {
+                SharedRequestBase = atomicAdd(RequestCount, Staged);
+        }
+        barrier();
+        for (uint S = gl_LocalInvocationIndex; S < Staged; S += 64u)
+        {
+                if (SharedRequestBase + S < RequestsMax)
+                {
+                        RequestCells[SharedRequestBase + S] = SharedRequests[S];
+                }
+        }
 }

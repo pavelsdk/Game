@@ -40,12 +40,13 @@ layout(std140, set = 1, binding = 0) uniform GiData
 {
         vec4 Origin[3]; // the irradiance probe clip ladder
         vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
-        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Gather; // x: the gather intensity, y: the walked levels' bitmask (the update damps exactly those levels' ages), z: the feed sample budget
         vec4 Feed; // xyz: the punctual feed bound
         vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
-        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the relaxation sweeps
         vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
         vec4 ClearMax[8]; // xyz: the box max
+        vec4 Scroll[3]; // per probe level: the accumulated origin snap in probe cells since the read parity's slab was written (the relight's fetch shifts by it)
 } Gi;
 layout(set = 1, binding = 1, r8) uniform image3D Sdf;
 layout(set = 1, binding = 2, rgba8) uniform image3D AlbedoScene;
@@ -269,14 +270,28 @@ vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
                 return Frame.Ambient.rgb * 3.14159265; // beyond the outermost clip: the flat ambient's mean irradiance
         }
         float Voxel = Gi.Origin[Level].w;
-        vec3 T = (WorldPosition - Gi.Origin[Level].xyz) / Voxel - 0.5;
+        // the gather bias: the trilinear cell of a surface parallel to a thin
+        // wall reaches through it into the lit space beyond (the probe grid
+        // knows no occlusion), so the lookup shifts along the normal like the
+        // shadow terms' receiver offset - a grazing gather leans half a probe
+        // voxel into the lit side, a facing one a quarter
+        vec3 ToPoint = WorldPosition - Frame.ViewPosition.xyz;
+        vec3 ToCamera = ToPoint / max(length(ToPoint), 1e-4);
+        float Facing = clamp(dot(WorldNormal, -ToCamera), 0.0, 1.0);
+        vec3 Biased = WorldPosition + WorldNormal * Voxel * mix(0.5, 0.25, Facing);
+        vec3 T = (Biased - Gi.Origin[Level].xyz) / Voxel - 0.5;
         ivec3 Base = ivec3(floor(T));
         vec3 Frac = T - vec3(Base);
+        ivec3 Shift = ivec3(floor(Gi.Scroll[Level].xyz + vec3(0.5))); // the stored content sits at the cell the walk displaced it to
         vec3 E = vec3(0.0);
         float Weight = 0.0;
         for (int Corner = 0; Corner < 8; ++Corner)
         {
-                ivec3 Cell = clamp(Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2), ivec3(0), ivec3(Width - 1));
+                ivec3 Cell = Base + ivec3(Corner & 1, (Corner >> 1) & 1, Corner >> 2) + Shift;
+                if (any(lessThan(Cell, ivec3(0))) || any(greaterThanEqual(Cell, ivec3(Width))))
+                {
+                        continue; // the history never covered this cell (the walk's exposed slab)
+                }
                 vec3 W = vec3((Corner & 1) != 0 ? Frac.x : 1.0 - Frac.x,
                         (Corner >> 1 & 1) != 0 ? Frac.y : 1.0 - Frac.y,
                         (Corner >> 2 & 1) != 0 ? Frac.z : 1.0 - Frac.z);
@@ -300,14 +315,32 @@ vec3 GridIrradiance(vec3 WorldPosition, vec3 WorldNormal)
 // and the previous frame's grid, clamped to the scene's plausible
 // non-specular radiance.
 
+// The Oren-Nayar diffuse factor of one light direction (the 1994
+// interreflectance fit, sigma the sampled roughness): the feed relights a
+// pixel the camera sees, so the receiver view exists - the request relight
+// of the unseen cells keeps the sigma 0 Lambertian limit (no receiver view).
+float OrenNayar(vec3 Normal, vec3 View, vec3 Direction, float NdotL, float NdotV, float Roughness)
+{
+        float Sigma2 = Roughness * Roughness;
+        float A = 1.0 - 0.5 * Sigma2 / (Sigma2 + 0.33);
+        float B = 0.45 * Sigma2 / (Sigma2 + 0.09);
+        float LdotV = max(dot(View, Direction), 0.0);
+        float T = max(LdotV - NdotL * NdotV, 0.0) / max(NdotL, NdotV);
+        return A + B * T;
+}
+
 vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec3 Emission)
 {
         mat3 InvRotation = transpose(mat3(Frame.View));
         vec3 WorldPosition = Frame.ViewPosition.xyz + InvRotation * ViewPosition;
         vec3 WorldNormal = normalize(InvRotation * Normal);
+        vec3 View = normalize(-ViewPosition);
+        float NdotV = max(dot(Normal, View), 1e-4);
+        float Roughness = clamp(texelFetch(GNormal, Pixel, 0).w, 0.05, 1.0);
         vec3 SunDirection = normalize(-Frame.SunDirection.xyz); // toward the sun, view space
         float NdotL = max(dot(Normal, SunDirection), 0.0);
         float SunShadow = ShadowFactor(ViewPosition, Normal, NdotL);
+        float SunDiffuse = OrenNayar(Normal, View, SunDirection, NdotL, NdotV, Roughness);
         vec3 Punctual = vec3(0.0);
 
         uint GridX = uint(Frame.ClusterGrid.x);
@@ -331,15 +364,15 @@ vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec
                 if (Distance < PositionRadius.w && Distance > 1e-4)
                 {
                         vec3 Direction = ToLight / Distance;
-                        // the falloff window: full inside roughly the inner
-                        // eighth of the reach, a smootherstep ease to zero at the
-                        // reach itself (about 90 percent of 1/d^2 at the authored
-                        // meters, the fade spread across the whole outer reach -
-                        // the glTF quartic window saved its drop for the last
-                        // tenth of the range and drew a visible radius ring on
-                        // the walls of a dark interior)
-                        float Fade = clamp((Distance / PositionRadius.w - 0.12) / 0.88, 0.0, 1.0);
-                        float Window = 1.0 - Fade * Fade * Fade * (Fade * (Fade * 6.0 - 15.0) + 10.0);
+                        // the falloff window: the smooth inverse-square reach
+                        // ((1 - (d/R)^4)^2) keeps within a rounding of 1/d^2
+                        // across the reach's inner half and eases to zero with
+                        // a zero slope at the reach itself - no midpoint sag
+                        // darkening the falloff, no last-tenth drop drawing the
+                        // reach as a circle on the walls of a dark interior
+                        float Reach = Distance / PositionRadius.w;
+                        float ReachWindow = 1.0 - Reach * Reach * Reach * Reach;
+                        float Window = ReachWindow * ReachWindow;
                         float Attenuation = Window / (Distance * Distance);
                         vec4 SpotDirection = LightsData[LightIndex].SpotDirection;
                         vec4 SpotParams = LightsData[LightIndex].SpotParams;
@@ -348,7 +381,8 @@ vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec
                         float LightNdotL = max(dot(Normal, Direction), 0.0);
                         uint PageIndex = floatBitsToUint(SpotParams.z);
                         float Shadow = LocalShadowFactor(ViewPosition, Normal, LightNdotL, ToLight, Distance, PageIndex);
-                        Punctual += ColorIntensity.rgb * ColorIntensity.w * Attenuation * ConeFactor * LightNdotL * Shadow;
+                        float LightDiffuse = OrenNayar(Normal, View, Direction, LightNdotL, NdotV, Roughness);
+                        Punctual += ColorIntensity.rgb * ColorIntensity.w * Attenuation * ConeFactor * LightNdotL * LightDiffuse * Shadow;
                 }
         }
 
@@ -356,7 +390,7 @@ vec3 RelightSample(vec3 ViewPosition, vec3 Normal, ivec2 Pixel, vec3 Albedo, vec
         // and with them the sky (the grid's miss term is the sky's mean), so
         // adding the flat ambient here would double-count it into every cell
         vec3 Indirect = GridIrradiance(WorldPosition, WorldNormal);
-        vec3 Radiance = Emission + Albedo * (NdotL * Frame.SunColor.rgb * SunShadow + Punctual + Indirect)
+        vec3 Radiance = Emission + Albedo * (NdotL * SunDiffuse * Frame.SunColor.rgb * SunShadow + Punctual + Indirect)
                 * (1.0 / 3.14159265);
         vec3 Plausible = Emission + Albedo * (Frame.SunColor.rgb * 0.31830989 + Frame.Ambient.rgb + Gi.Feed.rgb);
         return min(Radiance, Plausible * 4.0 + vec3(1e-4));
@@ -375,12 +409,14 @@ uint CacheKey(ivec3 Cell)
 
 // The exponential average of an entry: a CAS loop per fp16 half (the
 // radiance is bounded into the fp16 range first), the age's blend weight
-// grows with the entry's staleness so slow lighting changes propagate.
+// grows with the entry's staleness so slow lighting changes propagate (the
+// livelier floor keeps a changed light from trailing its old value into
+// the bounces as a smear).
 
 void CacheBlend(uint Slot, vec3 Radiance, uint Stamp)
 {
         uint Stale = Stamp - atomicAdd(CacheAges[Slot], 0u); // wraps with the stamps, the difference stays small
-        float Alpha = clamp(0.125 + float(Stale) / 256.0, 0.125, 1.0);
+        float Alpha = clamp(0.2 + float(Stale) / 256.0, 0.2, 1.0);
         vec3 Bounded = clamp(Radiance, vec3(0.0), vec3(65000.0));
         for (int Retry = 0; Retry < 4; ++Retry)
         {
@@ -469,16 +505,31 @@ bool SdfMark(vec3 Position, int Level)
         return true;
 }
 
-// The depth carving along the view ray in front of the surface: a surface
-// voxel (distance zero) is never erased, near-surface distance values are
-// preserved by the threshold.
+// The depth carving along the view ray in front of the surface: every point
+// of the observed ray is free space, so the distance from a voxel on it to
+// the nearest surface is at least the distance from that voxel to the
+// observed surface. The stored field is a lower bound, so the carve RAISES a
+// voxel that claims a nearer surface than the ray allows - the stale mark of
+// a destroyed or moved object - and leaves a correct distance alone. The
+// earlier carve reset every voxel of the ray past the five texel band to the
+// far sentinel, which threw away the relaxation's work in front of every
+// visible surface: the trace stepped sixteen voxels through that band, spent
+// its budget inside the ladder and read the interim estimate where the
+// surface or the sky should have been. The raise is capped at four texels of
+// the clip: enough to unmark a stale surface, never enough to step over a
+// thin wall the ray merely grazes. The clip's own two texels next to the
+// surface are skipped - the mark of the surface sits in one of them, and a
+// coarse clip's texel is wide.
 
 void SdfCarve(vec3 From, vec3 To, int Levels)
 {
         int Width = imageSize(Sdf).x; // the texels per axis of one clip
-        for (int Step = 1; Step < 16; ++Step)
+        float Length = distance(From, To);
+        float Step = max(Gi.SdfOrigin[0].w * 0.75, Length / 32.0); // voxel scaled near, bounded far
+        for (float Travel = Step; Travel < Length - Gi.SdfOrigin[0].w; Travel += Step)
         {
-                vec3 Position = mix(From, To, float(Step) / 16.0);
+                vec3 Position = From + (To - From) * (Travel / Length);
+                float Remaining = Length - Travel;
                 for (int Level = 0; Level < Levels && Level < 5; ++Level)
                 {
                         vec4 Clip = Gi.SdfOrigin[Level];
@@ -489,9 +540,19 @@ void SdfCarve(vec3 From, vec3 To, int Levels)
                         }
                         ivec3 Texel = ivec3(T);
                         ivec3 Coord = ivec3(Texel.x, Texel.y, Texel.z + Level * Width);
-                        if (imageLoad(Sdf, Coord).r > 0.02)
+                        // the level's own two texels next to the surface stay
+                        // untouched: the mark of the surface sits in one of
+                        // them, and a coarse clip's texel is wide
+                        if (Remaining <= Clip.w * 2.0)
                         {
-                                imageStore(Sdf, Coord, vec4(1.0)); // the far sentinel
+                                continue;
+                        }
+                        // the voxel's own extent discounts the bound (its near
+                        // corner sits closer to the surface than its centre)
+                        float Bound = min(max(Remaining - Clip.w * 0.866, 0.0) / Clip.w, 4.0);
+                        if (imageLoad(Sdf, Coord).r * 255.0 < Bound)
+                        {
+                                imageStore(Sdf, Coord, vec4(Bound / 255.0));
                         }
                 }
         }
@@ -526,12 +587,26 @@ void main()
         int SdfLevels = max(imageSize(Sdf).z / imageSize(Sdf).x, 1);
         uint Stamp = floatBitsToUint(Gi.World.x);
 
-        uint Seed = Hash(floatBitsToUint(Gi.Params.w) * 2654435761u + gl_GlobalInvocationID.x * 1597334677u);
+        // the stratified sample grid: one jittered sample per cell of a screen
+        // covering grid, so the budget spreads evenly over the frame. The
+        // independent random pixels clumped (a Poisson pattern leaves cells of
+        // the screen unsampled for many frames), and an unsampled surface is a
+        // hole in the world model the probes trace through
+        uint Samples = max(uint(Gi.Gather.z + 0.5), 1u);
+        uint Index = gl_GlobalInvocationID.x;
+        uint Width = uint(Frame.Params.z);
+        uint Height = uint(Frame.Params.w);
+        uint CellsX = max(uint(sqrt(float(Samples) * float(Width) / float(Height)) + 0.5), 1u);
+        uint CellsY = max((Samples + CellsX - 1u) / CellsX, 1u);
+        uint CellX = Index % CellsX;
+        uint CellY = min(Index / CellsX, CellsY - 1u);
+        uint Seed = Hash(floatBitsToUint(Gi.Params.w) * 2654435761u + Index * 1597334677u);
+        float JitterX = float(Seed & 0xffffu) * (1.0 / 65536.0);
         Seed = Hash(Seed);
-        uint Px = (Seed >> 8) % uint(Frame.Params.z); // width
-        Seed = Hash(Seed);
-        uint Py = (Seed >> 8) % uint(Frame.Params.w); // height
-        ivec2 Pixel = ivec2(Px, Py);
+        float JitterY = float(Seed & 0xffffu) * (1.0 / 65536.0);
+        vec2 CellSize = vec2(float(Width), float(Height)) / vec2(float(CellsX), float(CellsY));
+        vec2 SamplePosition = (vec2(float(CellX), float(CellY)) + vec2(JitterX, JitterY)) * CellSize;
+        ivec2 Pixel = ivec2(min(SamplePosition, vec2(float(Width - 1), float(Height - 1))));
 
         float Depth = texelFetch(GDepth, Pixel, 0).r;
         if (Depth >= 1.0)
@@ -541,8 +616,10 @@ void main()
         // the dynamic-pixel flag of the design's section 6.7: a pixel of a
         // moving draw never writes into the static world model - its SDF mark
         // would smear along the motion and its cell would light from a place
-        // the surface already left
-        if (texelFetch(GVelocity, Pixel, 0).z > 0.5)
+        // the surface already left. The behind-camera flag (2) is NOT the
+        // dynamic one: the surface is still, it merely entered the view with
+        // the turn, and the world model wants it fed like any other
+        if (texelFetch(GVelocity, Pixel, 0).z > 0.5 && texelFetch(GVelocity, Pixel, 0).z < 1.5)
         {
                 return;
         }

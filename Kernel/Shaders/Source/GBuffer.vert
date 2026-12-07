@@ -15,7 +15,10 @@
 // history, a zero vector flagged dynamic), written into the velocity target
 // for the temporal resolve and the dynamic-pixel flag the GI feed reads. The
 // flag rides the velocity's z (an unused scalar output trips the interface
-// validation on the shared forward pipelines; a vector component does not).
+// validation on the shared forward pipelines; a vector component does not):
+// 1 marks a dynamic draw, 2 marks a point the previous frame put behind its
+// camera (no trustworthy history sample - the resolve keeps the current
+// color, the feed still feeds the still surface).
 
 layout(std140, set = 0, binding = 0) uniform FrameData
 {
@@ -71,7 +74,7 @@ layout(location = 2) out vec4 OutColor;
 #ifdef SHADER_TEXTURES
 layout(location = 3) out vec3 OutViewPosition;
 #endif
-layout(location = 4) out vec3 OutVelocity; // xy the unjittered motion (uv units per frame), z the dynamic flag (1: the draw's transform changed or it has no history)
+layout(location = 4) out vec3 OutVelocity; // xy the unjittered motion (uv units per frame), z the pixel's flag (1: the draw's transform changed or it has no history, 2: the previous frame put the point behind its camera)
 
 void main()
 {
@@ -114,6 +117,14 @@ void main()
         }
         else
         {
-                OutVelocity = vec3(0.0, 0.0, Dynamic); // the previous frame put the point behind its camera: no trustworthy history sample
+                // the previous frame put the point behind its camera: a zero
+                // vector would claim "no motion" and the resolve would blend
+                // the history of THIS screen position - the view from before
+                // the turn - into the freshly revealed one. The distinct
+                // no-history flag (2) tells the resolve to keep the current
+                // color whole; the feed still treats the pixel as static (a
+                // still surface that just entered the view feeds the world
+                // model like any other)
+                OutVelocity = vec3(0.0, 0.0, 2.0);
         }
 }

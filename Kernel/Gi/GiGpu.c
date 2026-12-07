@@ -519,7 +519,7 @@ static Bool GiGpu_CreateObjects()
         if (!GiGpu_CreatePipelineLayout(&GlobalGiGpu.SdfPipelineLayout, GlobalGiGpu.SdfSetLayout, sizeof(F32) * 5) // the clear's mode, box and texel base
                 || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.FeedPipelineLayout, GlobalGiGpu.FeedSetLayout, 0)
                 || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.RelightPipelineLayout, GlobalGiGpu.RelightSetLayout, 0)
-                || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.PipelineLayout, GlobalGiGpu.SetLayout, sizeof(F32)))
+                || !GiGpu_CreatePipelineLayout(&GlobalGiGpu.PipelineLayout, GlobalGiGpu.SetLayout, sizeof(F32) * 2)) // the update level and its ray scale
         {
                 GiGpu_DestroyObjects();
                 GlobalGiGpu.Failed = true;
@@ -630,6 +630,16 @@ void GiGpu_Shutdown()
         }
 }
 
+U32 GiGpu_GetUpdateParity()
+{
+        return GlobalGiGpu.UpdateParity;
+}
+
+U32 GiGpu_GetGatherParity()
+{
+        return GlobalGiGpu.GatherParity;
+}
+
 /* Create the objects on first use (the renderer initializes after the Gi
  * module, so the first record attempt - or the first descriptor update of
  * the shading passes - is the earliest moment they can exist). */
@@ -657,7 +667,7 @@ Bool Gi_GetProbeViews(VkImageView OutViews[2])
         return true;
 }
 
-Bool Gi_GetGatherViews(Bool Async, VkImageView OutViews[2])
+Bool Gi_GetGatherViews(Bool Updated, VkImageView OutViews[2])
 {
         U32 Parity;
 
@@ -665,11 +675,14 @@ Bool Gi_GetGatherViews(Bool Async, VkImageView OutViews[2])
         {
                 return false;
         }
-        // inline, the frame's update records after the gathers, so the last
-        // update's parity is the one to read; async, this frame's update
-        // already recorded onto the compute queue (rewriting the fresh pair
-        // beside the frame's tail), so the gathers read one update back
-        Parity = Async ? (GlobalGiGpu.GatherParity ^ 1u) : GlobalGiGpu.GatherParity;
+        // the gathers read the pair the last completed update wrote - the same
+        // pair the world passes' relight and the update's history read, so the
+        // frame's Scroll describes exactly what they sample. The update that
+        // follows rewrites the other pair of the ping-pong, never this one
+        // (inline it records later in the same command buffer, async it
+        // already recorded onto the compute queue and flipped the parity,
+        // hence the flag: the parity to read is the one the flip left behind)
+        Parity = Updated ? (GlobalGiGpu.GatherParity ^ 1u) : GlobalGiGpu.GatherParity;
         OutViews[0] = GlobalGiGpu.ProbesA[Parity].View;
         OutViews[1] = GlobalGiGpu.ProbesB[Parity].View;
         return true;
@@ -1133,6 +1146,7 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
         GiSettings Settings;
         U32 Slot;
         U32 Pass;
+        I32 Stride;
 
         if (Command == VK_NULL_HANDLE || Frame == NULL || Frame->Width == 0 || Frame->Height == 0
                 || Frame->FrameSlot >= RENDERER_MAX_FRAMES || Frame->FrameSet == VK_NULL_HANDLE
@@ -1309,18 +1323,31 @@ Bool Gi_RecordWorld(VkCommandBuffer Command, const GiGpuFrame* Frame)
                 GiGpu_Barriers(Command, Images, 2, Buffers, 4);
         }
         // the relaxation sweeps of the rotating level: the chamfer
-        // propagation grows the lower-bound field outward from the marks
+        // propagation grows the lower-bound field outward from the marks, the
+        // stride doubling every sweep (the push constant carries it) so the
+        // reach grows exponentially with the quality's sweep count - eight
+        // sweeps span the whole clip in the frame they run in, where the
+        // fixed one voxel stride grew the field by eight texels and left every
+        // level under-propagated for most of its rotation
         BoundSets[1] = GlobalGiGpu.SdfSets[Slot];
+        Stride = 1;
         for (Pass = 0; Pass < Settings.RelaxPasses; ++Pass)
         {
+                F32 RelaxPush[5] = { (F32)Stride, 0.0f, 0.0f, 0.0f, 0.0f };
+
                 Vk.CmdBindPipeline(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.RelaxPipeline);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 0, 1, &BoundSets[0], 0, NULL);
                 Vk.CmdBindDescriptorSets(Command, VK_PIPELINE_BIND_POINT_COMPUTE, GlobalGiGpu.SdfPipelineLayout, 1, 1, &BoundSets[1], 0, NULL);
+                Vk.CmdPushConstants(Command, GlobalGiGpu.SdfPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 5, RelaxPush);
                 Vk.CmdDispatch(Command, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL, GlobalGiGpu.SdfWidth / GI_GPU_LOCAL,
                         GlobalGiGpu.SdfWidth / GI_GPU_LOCAL);
                 GiGpu_ImageBarrier(Command, GlobalGiGpu.Sdf.Image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                if (Stride * 2 <= (I32)GlobalGiGpu.SdfWidth / 2)
+                {
+                        Stride *= 2;
+                }
         }
 
         // the request relight: the cells the previous frame's trace asked
@@ -1353,6 +1380,7 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
         GiSettings Settings;
         GiGpuUniform* Uniform;
         U32 UpdateLevel;
+        U32 UpdateLevels;
         U32 Level;
         U32 Slot;
 
@@ -1414,9 +1442,9 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
                 // the first use defines the content: the clear invocation
                 // spans every level's depth of the stacked textures, and the
                 // ping-pong pair's both parities start defined
-                F32 ClearPush[1] = { -1.0f };
+                F32 ClearPush[2] = { -1.0f, 0.0f };
 
-                Vk.CmdPushConstants(Command, GlobalGiGpu.PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 1, ClearPush);
+                Vk.CmdPushConstants(Command, GlobalGiGpu.PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 2, ClearPush);
                 Vk.CmdDispatch(Command, GlobalGiGpu.Width / GI_GPU_LOCAL, GlobalGiGpu.Width / GI_GPU_LOCAL,
                         GlobalGiGpu.LevelCount * GlobalGiGpu.Width / GI_GPU_LOCAL);
                 GlobalGiGpu.LayoutGeneral = true;
@@ -1438,12 +1466,18 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame)
         // the quality-scaled level budget (the design's "one level rotating
         // per frame" doubling above three quarters quality): the levels of
         // one update write disjoint slabs of the stacked textures, so the
-        // dispatches run back to back without a barrier between them
-        for (Level = 0; Level < Settings.UpdateLevels; ++Level)
+        // dispatches run back to back - a one level ladder would hand both
+        // dispatches the same slab, so the loop stops at the ladder's end. The
+        // second level of a doubled update traces half the rays: it is the
+        // coarser ladder step whose trilinear smoothing drinks the noise
+        // anyway, and the halved budget keeps the doubled update's cost near
+        // the single level's
+        UpdateLevels = Settings.UpdateLevels < GlobalGiGpu.LevelCount ? Settings.UpdateLevels : GlobalGiGpu.LevelCount;
+        for (Level = 0; Level < UpdateLevels; ++Level)
         {
-                F32 LevelPush[1] = { (F32)((UpdateLevel + Level) % GlobalGiGpu.LevelCount) };
+                F32 LevelPush[2] = { (F32)((UpdateLevel + Level) % GlobalGiGpu.LevelCount), Level == 0 ? 1.0f : 0.5f };
 
-                Vk.CmdPushConstants(Command, GlobalGiGpu.PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 1, LevelPush);
+                Vk.CmdPushConstants(Command, GlobalGiGpu.PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(F32) * 2, LevelPush);
                 Vk.CmdDispatch(Command, GlobalGiGpu.Width / GI_GPU_LOCAL, GlobalGiGpu.Width / GI_GPU_LOCAL, GlobalGiGpu.Width / GI_GPU_LOCAL);
         }
 

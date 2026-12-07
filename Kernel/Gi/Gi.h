@@ -198,12 +198,13 @@ typedef struct GiGpuUniform
 {
         F32 Origin[GI_PROBE_CLIPS_MAX][4]; // per probe level: xyz = the min corner (world, snapped to the voxel), w = the voxel size
         F32 Params[4]; // x: active, y: the update level, z: the ray count, w: the frame seed (the jitter)
-        F32 Gather[4]; // x: the gather intensity (1 neutral), y: the clips walked this frame (the update damps the moved probes' age), z,w unused
+        F32 Gather[4]; // x: the gather intensity (1 neutral), y: the walked levels' bitmask (the update damps exactly those levels' probe ages), z: the feed sample budget of the frame (the stratified sample grid), w unused
         F32 Feed[4]; // xyz: the punctual feed bound (the lights' peak diffuse radiance, the relight's outlier clamp), w unused
         F32 SdfOrigin[GI_SDF_CLIPS_GPU_MAX][4]; // per SDF clip: xyz = the min corner, w = the voxel size
-        F32 World[4]; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        F32 World[4]; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the SDF relaxation sweeps of the frame
         F32 Clear[GI_SDF_CLEAR_BOXES][4]; // xyz: the box min, w: the clip level (-1 every level, -2 the empty sentinel)
         F32 ClearMax[GI_SDF_CLEAR_BOXES][4]; // xyz: the box max, w unused
+        F32 Scroll[GI_PROBE_CLIPS_MAX][4]; // per probe level: xyz = the accumulated origin snap in probe cells since the pair the frame reads was written (every probe fetch shifts by it, so the stored probes stay attached to the world as the clipmap walks), w unused - the value of the parity the frame's gathers read
 } GiGpuUniform;
 
 /* One update pass: the frame's images and buffers the pass's relight reads.
@@ -219,7 +220,7 @@ typedef struct GiGpuFrame
         VkBuffer ClusterLights; // the frame's cluster light lists (the relight looks each sample's cluster up)
         VkImageView AlbedoView; // SHADER_READ_ONLY
         VkImageView NormalView; // SHADER_READ_ONLY
-        VkImageView VelocityView; // SHADER_READ_ONLY: the M0 motion vector target, z the dynamic-pixel flag the feed skips (the design's 6.7)
+        VkImageView VelocityView; // SHADER_READ_ONLY: the M0 motion vector target, z the dynamic-pixel flag the feed skips (the design's 6.7; 2 marks a pixel the previous frame put behind its camera - no trustworthy history sample)
         VkImageView DepthView; // SHADER_READ_ONLY
         VkImageView EmissiveView; // SHADER_READ_ONLY: the relight's own emission term
         F32 PunctualPeak[3]; // the lights' peak diffuse radiance (color * intensity * 4 / pi per channel): the feed clamp's punctual bound
@@ -259,13 +260,15 @@ Bool Gi_RecordUpdate(VkCommandBuffer Command, const GiGpuFrame* Frame);
 void Gi_WriteProbeUniform(GiGpuUniform* Out);
 
 /* The probe grid bindings for the shading gathers of the frame being
- * recorded: the last update's pair while the GI records inline (the update
- * follows the gathers in the same command stream), the pair one update back
- * while the GI batch runs async beside the frame's tail (its update rewrites
- * the fresh pair while the gathers still read the previous one - the probe
- * textures ping-pong per update). Returns false when the module is off: the
- * caller binds its own neutral fallbacks instead. */
-Bool Gi_GetGatherViews(Bool Async, VkImageView OutViews[2]);
+ * recorded: the pair the last completed update wrote, the same pair the world
+ * passes' relight and the update's history read (the update rewrites the other
+ * pair of the ping-pong, so the gathers never share a buffer with it, and the
+ * frame's GiGpuUniform.Scroll describes exactly this pair). Updated says
+ * whether this frame's update already recorded and flipped the parity (the
+ * async batch records before the frame's probe bindings, the inline one after
+ * them). Returns false when the module is off: the caller binds its own
+ * neutral fallbacks instead. */
+Bool Gi_GetGatherViews(Bool Updated, VkImageView OutViews[2]);
 
 /* The probe grid bindings for the shading passes (two 3D image views of the
  * level-stacked probe textures, sampled through the renderer's point

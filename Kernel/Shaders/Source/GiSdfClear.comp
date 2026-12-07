@@ -41,12 +41,13 @@ layout(std140, set = 1, binding = 0) uniform GiData
 {
         vec4 Origin[3]; // the irradiance probe clip ladder
         vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
-        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Gather; // x: the gather intensity, y: the walked levels' bitmask (the update damps exactly those levels' ages), z: the feed sample budget
         vec4 Feed; // xyz: the punctual feed bound
         vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner (world, snapped), w = the voxel size
-        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the relaxation sweeps
         vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
         vec4 ClearMax[8]; // xyz: the box max
+        vec4 Scroll[3]; // per probe level: the accumulated origin snap in probe cells since the read parity's slab was written (every probe fetch shifts by it)
 } Gi;
 layout(set = 1, binding = 1, r8) uniform image3D Sdf;
 layout(set = 1, binding = 2, rgba8) uniform image3D AlbedoScene;

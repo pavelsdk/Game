@@ -4,12 +4,11 @@
     <Platform Name="x86" />
   </Configurations>
   <Project Path="Client/Client.vcxproj" Id="e77e2f98-e081-4b65-8bac-021e59d1bac5">
-    <BuildDependency Project="Kernel/Kernel.vcxproj" />
     <BuildDependency Project="GameLogic/GameLogic.vcxproj" />
+    <BuildDependency Project="Kernel/Kernel.vcxproj" />
   </Project>
   <Project Path="GameLogic/GameLogic.vcxproj" Id="6a5c1f2d-8e34-4b07-9d1a-5f2e7c8a9b41">
     <BuildDependency Project="Kernel/Kernel.vcxproj" />
   </Project>
   <Project Path="Kernel/Kernel.vcxproj" Id="2e95d162-ca31-4c34-8cc6-b43d1d3bfee1" />
-  <Project Path="Kernel/GiTests/GiTests.vcxproj" Id="7d3a9c15-8f42-4a21-b6c3-9e0f4b5a2d88" />
 </Solution>

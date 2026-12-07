@@ -69,9 +69,9 @@ Bool GameLogic_Initialize(const GameLogicParams* Params)
         Environment->SunColor[0] = 0.25f;
         Environment->SunColor[1] = 0.23f;
         Environment->SunColor[2] = 0.2f;
-        Environment->AmbientColor[0] = 0.03f; // a rough stand-in for Blender's world lighting (glTF carries no environment): neutral gray - the tone maps' toes boost the saturation of dark pixels, so a tinted ambient would shift every shadow's hue
-        Environment->AmbientColor[1] = 0.03f;
-        Environment->AmbientColor[2] = 0.03f;
+        Environment->AmbientColor[0] = 0.012f; // a faint stand-in for Blender's world lighting (glTF carries no environment): neutral gray, kept dark so the flat fill never washes out the GI's bounces (the tone maps' toes boost the saturation of dark pixels, so a tinted ambient would shift every shadow's hue)
+        Environment->AmbientColor[1] = 0.012f;
+        Environment->AmbientColor[2] = 0.012f;
         Environment->Exposure = 1.0f; // Blender's default exposure (0 EV): the tone map below matches the viewport
         Environment->SunAngularDiameter = 0.0091829f; // Blender's default Sun Angle (0.526 degrees): the shadow penumbra of the cascades
         Environment->ToneMapping = RendererToneMapNeutral; // the Khronos PBR Neutral view transform: PBR content keeps its colour and saturation through the shoulder
@@ -157,7 +157,7 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
                                 }
                                 else
                                 {
-                                        Logging_Write(LoggingLevelInfo, LoggingCategoryAssets, "no scene sun: the engine default drives the sun and the shadows");
+                                        Logging_Write(LoggingLevelInfo, LoggingCategoryAssets, "no scene sun: an interior scene - the sun, the sky and the flat ambient are off");
                                 }
                         }
                 }
@@ -184,6 +184,19 @@ Bool GameLogic_Update(const GameLogicFrame* Frame)
                 {
                         memcpy(Environment.SunDirection, SunDirection, sizeof(SunDirection));
                         memcpy(Environment.SunColor, SunColor, sizeof(SunColor));
+                }
+                else
+                {
+                        // a scene without a directional light is an interior: the
+                        // sun, the sky and their flat ambient go away entirely,
+                        // the punctual lights and the GI bounces carry the scene
+                        memset(Environment.SunDirection, 0, sizeof(Environment.SunDirection));
+                        Environment.SunColor[0] = 0.0f;
+                        Environment.SunColor[1] = 0.0f;
+                        Environment.SunColor[2] = 0.0f;
+                        Environment.AmbientColor[0] = 0.0f;
+                        Environment.AmbientColor[1] = 0.0f;
+                        Environment.AmbientColor[2] = 0.0f;
                 }
         }
         Lights = Scenes_GetLights(&LightCount);

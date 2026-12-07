@@ -664,6 +664,13 @@ static void RendererFrame_WriteShadows(RendererOutput* Output, const RendererCam
         {
                 return; // no sun, or the shadows are switched off
         }
+        // a black sun is no sun (a scene without a directional light is an
+        // interior): the shadow pass, the sun shading and the sky's aureole
+        // all skip it, so nothing of the sun is paid for either
+        if (Environment->SunColor[0] <= 0.0f && Environment->SunColor[1] <= 0.0f && Environment->SunColor[2] <= 0.0f)
+        {
+                return;
+        }
         Length = sqrtf(Environment->SunDirection[0] * Environment->SunDirection[0]
                 + Environment->SunDirection[1] * Environment->SunDirection[1]
                 + Environment->SunDirection[2] * Environment->SunDirection[2]);
@@ -951,7 +958,7 @@ static void RendererFrame_WriteUniforms(RendererOutput* Output, const RendererCa
         Uniform->Jitter[2] = Output->PrevJitter[0];
         Uniform->Jitter[3] = Output->PrevJitter[1];
         memcpy(Uniform->PrevViewProj, Output->PrevViewProj, sizeof(Uniform->PrevViewProj)); // the world-space base of the M0 motion vectors
-        Uniform->TaaParams[0] = Output->AntiAliasing ? 0.9f : 0.0f; // history feedback (0: the resolve copies)
+        Uniform->TaaParams[0] = Output->AntiAliasing ? 0.85f : 0.0f; // history feedback (0: the resolve copies; 0.85 with the variance clip - higher smeared the probe grid's slow changes)
         Uniform->TaaParams[1] = Output->HistoryValid ? 1.0f : 0.0f;
         Uniform->TaaParams[2] = 0.0f;
         Uniform->TaaParams[3] = 0.0f;

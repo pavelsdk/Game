@@ -21,6 +21,13 @@
 #define GI_REFILL_QUEUE_MAX 256
 #define GI_INVALIDATION_QUEUE_MAX 64
 
+/* A scrolled clip's retained texels are stale by the snap amount (the storage
+ * window scrolls with the snapped origin, the data does not move): a snap
+ * past this many voxels fully refills the clip instead of its exposed slabs -
+ * the safety-scaled trace absorbs a small snap's error, a big one (a fast
+ * move) would overshoot surfaces and leak through the stale field. */
+#define GI_REFILL_FULL_SNAP 4
+
 typedef struct GiClip
 {
         F32 VoxelSize;
@@ -46,7 +53,8 @@ typedef struct GiState
         U32 ClipCount;
         GiClip ProbeClips[GI_PROBE_CLIPS_MAX]; // the irradiance probe clipmap ladder: no refill queue, the update pass rotates whole levels, so every level refreshes within LevelCount frames
         U32 ProbeClipCount;
-        Bool ProbesMoved; // a probe clip walked this frame: the update damps the moved probes' age (the history keeps a quarter of its trust)
+        U32 ProbesMovedMask; // the probe clips that walked this frame, one bit per level: the update damps exactly those levels' probe ages (the history keeps a quarter of its trust)
+        I32 ProbeScroll[GI_PROBE_CLIPS_MAX][2][3]; // per probe level and parity: the accumulated origin snap in probe cells since that parity's slab of the level was written (every probe fetch of that parity shifts by it, so the stored probes stay attached to the world as the clipmap walks)
         ContainerArray* Refills; // GiBox elements (the slab refill work)
         ContainerArray* Invalidations; // GiBox elements (the marked boxes)
         U32 RefillHead; // the drained prefix of the refill queue
@@ -62,6 +70,8 @@ static GiState GlobalGi;
 
 // the GPU side's release (GiGpu.c: the probe textures and the update pass)
 void GiGpu_Shutdown();
+U32 GiGpu_GetUpdateParity(); // the pair the next update writes
+U32 GiGpu_GetGatherParity(); // the pair the next update's history and the frame's gathers read
 
 // The pending entries of the drained queues (the helpers live below the
 // frame entry that reads them).
@@ -212,7 +222,7 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
         {
                 return;
         }
-        GlobalGi.ProbesMoved = false;
+        GlobalGi.ProbesMovedMask = 0;
         if (GlobalGi.FullyInvalidated)
         {
                 // a full invalidation refills every clip around the new
@@ -249,8 +259,10 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
                         GiClip* Clip = &GlobalGi.Clips[I];
                         F32 NewOrigin[3];
                         GiClipRefillBox Boxes[GI_CLIP_MAX_REFILL_BOXES];
+                        F32 Snap;
                         U32 BoxCount;
                         U32 B;
+                        U32 K;
 
                         GiClipSnapOrigin(NewOrigin, Frame->ViewPosition, Clip->VoxelSize);
                         if (memcmp(NewOrigin, Clip->Origin, sizeof(NewOrigin)) == 0)
@@ -262,42 +274,92 @@ void Gi_BeginFrame(const GiFrameInfo* Frame)
                                 }
                                 continue;
                         }
-                        BoxCount = GiClipRefillBoxes(Clip->Origin, NewOrigin, Clip->VoxelSize, GlobalGi.Params.SdfWidth, Boxes);
-                        memcpy(Clip->Origin, NewOrigin, sizeof(NewOrigin));
-                        Clip->Snapped = true;
-                        for (B = 0; B < BoxCount; ++B)
+                        // the snap magnitude decides the refill: a small one
+                        // queues the exposed slabs (the retained texels are
+                        // stale by a snap the safety-scaled trace absorbs), a
+                        // big one fully refills - the exposed slabs alone
+                        // would keep a lie the trace leaks through
+                        Snap = 0.0f;
+                        for (K = 0; K < 3; ++K)
                         {
+                                F32 Axis = fabsf(NewOrigin[K] - Clip->Origin[K]);
+
+                                if (Axis > Snap)
+                                {
+                                        Snap = Axis;
+                                }
+                        }
+                        if (Snap > Clip->VoxelSize * (F32)GI_REFILL_FULL_SNAP)
+                        {
+                                GiClipRefillBox Coverage;
                                 GiBox Box;
 
-                                if (GiPendingRefills() >= GI_REFILL_QUEUE_MAX)
-                                {
-                                        break; // bounded: the covered slabs clear when the passes catch up
-                                }
-                                memcpy(&Box, &Boxes[B], sizeof(*Boxes)); // the Min / Max pair; the Level lands next
+                                GiClipCoverageBox(NewOrigin, Clip->VoxelSize, GlobalGi.Params.SdfWidth, &Coverage);
+                                memset(&Box, 0, sizeof(Box));
+                                memcpy(&Box, &Coverage, sizeof(Coverage)); // the Min / Max pair; the Level lands next
                                 Box.Level = I;
-                                if (ContainerArray_Push(GlobalGi.Refills, &Box) == NULL)
+                                if (GiPendingRefills() >= GI_REFILL_QUEUE_MAX
+                                        || ContainerArray_Push(GlobalGi.Refills, &Box) == NULL)
                                 {
+                                        Gi_InvalidateAll(); // the box cannot queue: the documented degradation, every clip refills
+                                        memcpy(Clip->Origin, NewOrigin, sizeof(NewOrigin));
+                                        Clip->Snapped = true;
                                         break;
                                 }
                         }
+                        else
+                        {
+                                BoxCount = GiClipRefillBoxes(Clip->Origin, NewOrigin, Clip->VoxelSize, GlobalGi.Params.SdfWidth, Boxes);
+                                for (B = 0; B < BoxCount; ++B)
+                                {
+                                        GiBox Box;
+
+                                        if (GiPendingRefills() >= GI_REFILL_QUEUE_MAX)
+                                        {
+                                                break; // bounded: the covered slabs clear when the passes catch up
+                                        }
+                                        memcpy(&Box, &Boxes[B], sizeof(*Boxes)); // the Min / Max pair; the Level lands next
+                                        Box.Level = I;
+                                        if (ContainerArray_Push(GlobalGi.Refills, &Box) == NULL)
+                                        {
+                                                break;
+                                        }
+                                }
+                        }
+                        memcpy(Clip->Origin, NewOrigin, sizeof(NewOrigin));
+                        Clip->Snapped = true;
                 }
         }
         // the irradiance probe clipmap walks with the camera the same way (the
         // snapped origins ride the GPU uniform; the update pass rotates whole
         // levels, so a moved clip needs no refill queue - its slabs' probes
-        // blend toward the fresh lighting within the rotation)
+        // blend toward the fresh lighting within the rotation). A walked
+        // level's stored history sits displaced by the snap: the displacement
+        // accumulates per level and per parity until a rewrite of that parity
+        // consumes it into its fetches (the probe scroll) - both parities
+        // accumulate, because the pair a frame reads alternates while a
+        // level's two slabs are one rotation apart in age
         for (I = 0; I < GlobalGi.ProbeClipCount; ++I)
         {
                 GiClip* Clip = &GlobalGi.ProbeClips[I];
                 F32 NewOrigin[3];
+                U32 K;
 
                 GiClipSnapOrigin(NewOrigin, Frame->ViewPosition, Clip->VoxelSize);
                 if (memcmp(NewOrigin, Clip->Origin, sizeof(NewOrigin)) != 0)
                 {
                         // the clip walked with the camera: every probe position
-                        // is one voxel from its history's, the update below
-                        // dampens the aged history instead of discarding it
-                        GlobalGi.ProbesMoved = true;
+                        // of THIS level is one voxel from its history's, the
+                        // update dampens exactly the walked levels' aged
+                        // history instead of discarding it
+                        GlobalGi.ProbesMovedMask |= 1u << I;
+                        for (K = 0; K < 3; ++K)
+                        {
+                                I32 Snap = (I32)floorf((NewOrigin[K] - Clip->Origin[K]) / Clip->VoxelSize + 0.5f);
+
+                                GlobalGi.ProbeScroll[I][0][K] += Snap;
+                                GlobalGi.ProbeScroll[I][1][K] += Snap;
+                        }
                 }
                 memcpy(Clip->Origin, NewOrigin, sizeof(NewOrigin));
                 Clip->Snapped = true;
@@ -420,7 +482,8 @@ void Gi_WriteProbeUniform(GiGpuUniform* Out)
                 memcpy(&Out->World[0], &Stamp, sizeof(F32)); // the frame stamp as its bit pattern
                 Out->World[1] = Settings.TraceDistance;
                 Out->World[2] = (F32)GI_CACHE_ENTRIES_GPU;
-                Out->World[3] = 0.0f;
+                Out->World[3] = (F32)Settings.RelaxPasses;
+                Out->Gather[2] = (F32)Settings.FeedPixels;
         }
         for (I = 0; I < GI_SDF_CLEAR_BOXES; ++I)
         {
@@ -447,7 +510,41 @@ void Gi_WriteProbeUniform(GiGpuUniform* Out)
                 }
         }
         Out->Gather[0] = 1.0f; // the gather intensity, 1 neutral
-        Out->Gather[1] = GlobalGi.ProbesMoved ? 1.0f : 0.0f; // the clips walked: the update damps the moved probes' age
+        Out->Gather[1] = (F32)GlobalGi.ProbesMovedMask; // the walked levels' bitmask: the update damps exactly those levels' probe ages
+        // the per-level probe scroll rides the uniform's tail: the value is
+        // the parity the frame's gathers read (the pair the last update
+        // wrote - the same pair the relight and the update's history read),
+        // and exactly the levels this frame's rotation updates reset the
+        // accumulator of the parity they rewrite: that parity's content
+        // becomes fresh, the read parity's keeps accumulating until its own
+        // rewrite. Every consumer of the grid - the shading gathers, the
+        // relight and the update's history - reads that one pair, so one
+        // accumulator per level and parity describes them all
+        {
+                GiSettings Settings;
+                U32 UpdateLevel;
+                U32 ReadParity = GiGpu_GetGatherParity();
+                U32 WriteParity = GiGpu_GetUpdateParity();
+                U32 Level;
+
+                Gi_GetSettings(&Settings);
+                UpdateLevel = (U32)Out->Params[1]; // the rotation this uniform carries
+                for (I = 0; I < GlobalGi.ProbeClipCount && I < GI_PROBE_CLIPS_MAX; ++I)
+                {
+                        Out->Scroll[I][0] = (F32)GlobalGi.ProbeScroll[I][ReadParity][0];
+                        Out->Scroll[I][1] = (F32)GlobalGi.ProbeScroll[I][ReadParity][1];
+                        Out->Scroll[I][2] = (F32)GlobalGi.ProbeScroll[I][ReadParity][2];
+                        Out->Scroll[I][3] = 0.0f;
+                }
+                for (Level = 0; Level < Settings.UpdateLevels; ++Level)
+                {
+                        U32 Rotating = (UpdateLevel + Level) % GlobalGi.ProbeClipCount;
+
+                        GlobalGi.ProbeScroll[Rotating][WriteParity][0] = 0;
+                        GlobalGi.ProbeScroll[Rotating][WriteParity][1] = 0;
+                        GlobalGi.ProbeScroll[Rotating][WriteParity][2] = 0;
+                }
+        }
 }
 
 // The active switch

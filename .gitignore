@@ -5,3 +5,5 @@ CompiledGame/
 *.db
 *.exe
 x64/
+/Resources
+/Resources

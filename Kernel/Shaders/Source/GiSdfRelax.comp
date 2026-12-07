@@ -1,34 +1,58 @@
 #version 450
 
 // GiSdfRelax.comp - one relaxation sweep of the world SDF (the PhosphorGI
-// design document, section 6.2): every texel of the rotating clip level
-// (the frame stamp modulo the level count, the same discipline the probe
-// update rotates its clipmap levels) takes the minimum of its own distance
-// and each neighbour's distance plus one voxel step, the chamfer propagation
-// that grows the lower-bound distance field outward from the surfaces the
-// G-buffer feed marked. A handful of sweeps per level per round is all the
-// design asks for: an under-propagated field is a safe (conservative) lower
-// bound, sphere tracing simply steps smaller and converges over frames.
+// design document, section 6.2): every texel of the rotating clip level (the
+// frame stamp modulo the level count, the same discipline the probe update
+// rotates its clipmap levels) takes the minimum of its own distance and each
+// neighbour's distance plus the sweep's stride, the chamfer propagation that
+// grows the lower-bound distance field outward from the surfaces the G-buffer
+// feed marked.
+//
+// The stride is the push constant's and the record path doubles it every
+// sweep (1, 2, 4, ... texels), so the field's reach grows exponentially with
+// the quality's sweep count: the eight sweeps of the top quality span a whole
+// 128 texel clip in the frame they run in, where the fixed one texel stride
+// grew the field by eight texels and left every level under-propagated for
+// most of its rotation (a trace walking such a field spent its step budget
+// inside the ladder and read the interim estimate where it should have
+// reached the sky or the lit surface behind). A handful of sweeps is still all
+// the design asks for: an under-propagated field is a safe (conservative)
+// lower bound, sphere tracing simply steps smaller and converges over frames.
+//
 // The sweep is deliberately in place: invocations read neighbours another
 // invocation of the same dispatch is writing - the min propagation is
-// monotone, so any interleaving of the racy reads converges (the coherent
-// qualifier keeps the loads honest about it).
+// monotone, so any interleaving of the racy reads converges, and a load that
+// misses a neighbour's fresh value can only keep a higher (still valid) bound,
+// never invent a lower one. The image is deliberately not coherent: the
+// qualifier forces every load through to memory, which is what made a sweep
+// cost a full pass of write traffic, and the monotone min needs no more
+// visibility than a plain load gives. The slab has no border: a texel at the
+// storage edge has no neighbour on the wrapped side (the storage window
+// scrolls with the snapped origin, so the texel across the edge is a world
+// region a full window away - propagating across it grew phantom surfaces at
+// the coverage edges, a light leak and patch source).
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(push_constant) uniform PushData
+{
+        float Stride; // the sweep's neighbour stride in texels
+} Push;
 
 // Keep the block in sync with Gi.h's GiGpuUniform.
 layout(std140, set = 1, binding = 0) uniform GiData
 {
         vec4 Origin[3]; // the irradiance probe clip ladder
         vec4 Params; // x: active, y: the update level, z: the ray count, w: the frame seed
-        vec4 Gather; // x: the gather intensity, y: the clips walked this frame
+        vec4 Gather; // x: the gather intensity, y: the walked levels' bitmask (the update damps exactly those levels' ages), z: the feed sample budget
         vec4 Feed; // xyz: the punctual feed bound
         vec4 SdfOrigin[5]; // the SDF clip ladder: xyz = the min corner, w = the voxel size
-        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w unused
+        vec4 World; // x: the frame stamp (u32 bits), y: the trace distance, z: the cache entries, w: the relaxation sweeps
         vec4 Clear[8]; // xyz: the box min, w: the clip level (-1: every level, -2: the empty sentinel)
         vec4 ClearMax[8]; // xyz: the box max
+        vec4 Scroll[3]; // per probe level: the accumulated origin snap in probe cells since the read parity's slab was written
 } Gi;
-layout(set = 1, binding = 1, r8) coherent uniform image3D Sdf;
+layout(set = 1, binding = 1, r8) uniform image3D Sdf;
 
 void main()
 {
@@ -41,28 +65,38 @@ void main()
         }
         uint Stamp = floatBitsToUint(Gi.World.x);
         int Level = int(Stamp % uint(Levels)); // the rotating relax level
-        int LocalZ = Cell.z;
-        ivec3 Texel = ivec3(Cell.x, Cell.y, LocalZ + Level * Width);
+        int Step = int(Push.Stride + 0.5);
+        ivec3 Texel = ivec3(Cell.x, Cell.y, Cell.z + Level * Width);
 
-        // the wrapped neighbour coordinates of the level's toroidal slab (the
-        // wrap is the toroidal addressing: the neighbour of the last texel is
-        // the first, the slab has no border)
+        // the neighbour coordinates of the level's slab: the wrapped sides
+        // have no neighbour (see the header note - a wrapped index is a
+        // different world region, not the adjacent texel)
         ivec3 Neighbor[6];
-        Neighbor[0] = ivec3((Cell.x + 1) % Width, Cell.y, LocalZ + Level * Width);
-        Neighbor[1] = ivec3((Cell.x + Width - 1) % Width, Cell.y, LocalZ + Level * Width);
-        Neighbor[2] = ivec3(Cell.x, (Cell.y + 1) % Width, LocalZ + Level * Width);
-        Neighbor[3] = ivec3(Cell.x, (Cell.y + Width - 1) % Width, LocalZ + Level * Width);
-        Neighbor[4] = ivec3(Cell.x, Cell.y, (LocalZ + 1) % Width + Level * Width);
-        Neighbor[5] = ivec3(Cell.x, Cell.y, (LocalZ + Width - 1) % Width + Level * Width);
+        bool NeighborValid[6];
+        NeighborValid[0] = Cell.x + Step < Width;
+        Neighbor[0] = ivec3(Cell.x + Step, Cell.y, Cell.z + Level * Width);
+        NeighborValid[1] = Cell.x - Step >= 0;
+        Neighbor[1] = ivec3(Cell.x - Step, Cell.y, Cell.z + Level * Width);
+        NeighborValid[2] = Cell.y + Step < Width;
+        Neighbor[2] = ivec3(Cell.x, Cell.y + Step, Cell.z + Level * Width);
+        NeighborValid[3] = Cell.y - Step >= 0;
+        Neighbor[3] = ivec3(Cell.x, Cell.y - Step, Cell.z + Level * Width);
+        NeighborValid[4] = Cell.z + Step < Width;
+        Neighbor[4] = ivec3(Cell.x, Cell.y, Cell.z + Step + Level * Width);
+        NeighborValid[5] = Cell.z - Step >= 0;
+        Neighbor[5] = ivec3(Cell.x, Cell.y, Cell.z - Step + Level * Width);
 
         float Self = imageLoad(Sdf, Texel).r; // the self distance in voxel units / 255
         float Best = Self;
         for (int N = 0; N < 6; ++N)
         {
-                float NeighborDistance = imageLoad(Sdf, Neighbor[N]).r + 1.0 / 255.0; // one voxel of travel
-                if (NeighborDistance < Best)
+                if (NeighborValid[N])
                 {
-                        Best = NeighborDistance;
+                        float NeighborDistance = imageLoad(Sdf, Neighbor[N]).r + float(Step) / 255.0; // the stride's voxels of travel
+                        if (NeighborDistance < Best)
+                        {
+                                Best = NeighborDistance;
+                        }
                 }
         }
         // a settled texel stores nothing: storing the unchanged value is the
